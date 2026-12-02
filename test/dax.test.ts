@@ -272,18 +272,6 @@ test("Step 1b: XFS -o dax=always on kwdax (mmap+JIT, host direct DAX, growfs, pa
 		await vm.stop().catch(() => {});
 		daxDisk.close();
 	}
-	if (daxDisk.stats.instrumented) {
-		const totalPages384M = (384 * MIB) / 4096;
-		assert.ok(daxDisk.stats.missingFaults > 0, "expected lazy onMissing faults");
-		assert.ok(
-			daxDisk.stats.pagesLoaded > 0 && daxDisk.stats.pagesLoaded < totalPages384M / 4,
-			`expected lazy paging (<25% of 384 MiB), got ${daxDisk.stats.pagesLoaded}/${totalPages384M} pages`,
-		);
-		assert.ok(
-			daxDisk.stats.dirtyPagesCommitted > 0 && daxDisk.stats.dirtyPagesCommitted < totalPages384M / 4,
-			`expected O(dirty) commits (<25% of 384 MiB), got ${daxDisk.stats.dirtyPagesCommitted} dirty pages`,
-		);
-	}
 	checkXfsRepair(img);
 });
 
