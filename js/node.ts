@@ -25,6 +25,8 @@ import { nodePlatform } from "./node/platform.ts";
 
 export * from "./core/index.ts";
 export { FileBase, FileDisk, createImageFromKwsparse, openDisk, openDistroDisk } from "./node/disk.ts";
+export { FileDaxDisk } from "./node/dax.ts";
+export type { FileDaxDiskOptions, FileDaxDiskStats } from "./node/dax.ts";
 export { DistroFetchError, RELEASE_REPO, defaultCacheDir } from "./node/distro-fetch.ts";
 export type { FetchDistroOptions, FetchDistroProgress } from "./node/distro-fetch.ts";
 export type { OpenDiskOptions } from "./node/disk.ts";
