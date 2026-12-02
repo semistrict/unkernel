@@ -164,7 +164,7 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/Kbuild                         |    1 +
- arch/wasm/Kconfig                        |  119 +++
+ arch/wasm/Kconfig                        |  129 +++
  arch/wasm/Kconfig.debug                  |    1 +
  arch/wasm/Makefile                       |   64 ++
  arch/wasm/include/asm/Kbuild             |   11 +
@@ -182,7 +182,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/futex.h            |   70 ++
  arch/wasm/include/asm/hwcap.h            |   25 +
  arch/wasm/include/asm/io.h               |   23 +
- arch/wasm/include/asm/irq.h              |   59 ++
+ arch/wasm/include/asm/irq.h              |   60 ++
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
  arch/wasm/include/asm/kw_emu.h           |  246 +++++
@@ -191,7 +191,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/linkage.h          |   15 +
  arch/wasm/include/asm/mmu.h              |   10 +
  arch/wasm/include/asm/mmu_context.h      |   33 +
- arch/wasm/include/asm/page.h             |   78 ++
+ arch/wasm/include/asm/page.h             |   86 ++
  arch/wasm/include/asm/panic.h            |   15 +
  arch/wasm/include/asm/park.h             |   77 ++
  arch/wasm/include/asm/pgalloc.h          |   42 +
@@ -201,6 +201,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/random.h           |    8 +
  arch/wasm/include/asm/seccomp.h          |   17 +
  arch/wasm/include/asm/smp.h              |   57 ++
+ arch/wasm/include/asm/sparsemem.h        |   11 +
  arch/wasm/include/asm/spinlock.h         |   97 ++
  arch/wasm/include/asm/stacktrace.h       |   16 +
  arch/wasm/include/asm/string.h           |   30 +
@@ -240,13 +241,13 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/irq.c                   |  307 ++++++
  arch/wasm/kernel/irqflags.c              |   10 +
  arch/wasm/kernel/kwemu_stub.c            |   51 +
- arch/wasm/kernel/park.c                  | 1158 ++++++++++++++++++++++
+ arch/wasm/kernel/park.c                  | 1165 ++++++++++++++++++++++
  arch/wasm/kernel/process.c               |  500 ++++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
  arch/wasm/kernel/ptrace.c                |  263 +++++
  arch/wasm/kernel/random.c                |   19 +
  arch/wasm/kernel/reboot.c                |   46 +
- arch/wasm/kernel/setup.c                 |   70 ++
+ arch/wasm/kernel/setup.c                 |   94 ++
  arch/wasm/kernel/signal.c                |  324 ++++++
  arch/wasm/kernel/smp.c                   |  204 ++++
  arch/wasm/kernel/sync.c                  |   35 +
@@ -262,14 +263,14 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/lib/multi3.c                   |   25 +
  arch/wasm/mm/Makefile                    |    6 +
  arch/wasm/mm/fault.c                     |  348 +++++++
- arch/wasm/mm/init.c                      |   47 +
+ arch/wasm/mm/init.c                      |   62 ++
  arch/wasm/mm/sigpage.c                   |   63 ++
  arch/wasm/mm/tlb.c                       |  391 ++++++++
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10441 insertions(+)
+ 107 files changed, 10517 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -308,6 +309,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  create mode 100644 arch/wasm/include/asm/random.h
  create mode 100644 arch/wasm/include/asm/seccomp.h
  create mode 100644 arch/wasm/include/asm/smp.h
+ create mode 100644 arch/wasm/include/asm/sparsemem.h
  create mode 100644 arch/wasm/include/asm/spinlock.h
  create mode 100644 arch/wasm/include/asm/stacktrace.h
  create mode 100644 arch/wasm/include/asm/string.h
@@ -384,7 +386,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/Kconfig
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,129 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +menu "Wasm-specific options"
@@ -427,6 +429,7 @@ new file mode 100644
 +	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
 +	select ARCH_HAS_PTE_SPECIAL
 +	select HAVE_PAGE_SIZE_4KB
++	select ARCH_ENABLE_MEMORY_HOTPLUG
 +	select VMALLOC_FLAT
 +	select HAVE_ARCH_MMAP_RND_BITS
 +	select LOCK_MM_AND_FIND_VMA
@@ -502,6 +505,15 @@ new file mode 100644
 +config PGTABLE_LEVELS
 +	int
 +	default 4
++
++config ARCH_FLATMEM_ENABLE
++	def_bool y
++
++config ARCH_SPARSEMEM_ENABLE
++	def_bool y
++
++config ARCH_SELECT_MEMORY_MODEL
++	def_bool y
 +
 +endmenu
 diff --git a/arch/wasm/Kconfig.debug b/arch/wasm/Kconfig.debug
@@ -1286,7 +1298,7 @@ diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/irq.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_IRQ_H
@@ -1309,6 +1321,7 @@ new file mode 100644
 +#define WASM_IRQ_SERIAL			12	/* host: a kwserial port has events (data, room, signals, errors) */
 +#define WASM_IRQ_USB			13	/* host: kwusb transfers completed, or a port changed */
 +#define WASM_IRQ_BT			14	/* host: kwbt packets received, room to send, or a controller attached or detached */
++#define WASM_IRQ_DAX			15	/* host: kwdax async completions or online resize */
 +
 +/*
 + * SMP: inter-processor interrupts are bits of the target CPU's pending word
@@ -1936,7 +1949,7 @@ diff --git a/arch/wasm/include/asm/page.h b/arch/wasm/include/asm/page.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/page.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,86 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PAGE_H
@@ -2005,9 +2018,17 @@ new file mode 100644
 +
 +extern unsigned long memory_start;
 +extern unsigned long memory_end;
++extern unsigned long wasm_linear_end;
 +
++#ifdef CONFIG_SPARSEMEM
++#define virt_addr_valid(kaddr)	({ \
++	unsigned long __addr = (unsigned long)(kaddr); \
++	__addr >= memory_start && pfn_valid(virt_to_pfn(__addr)); \
++})
++#else
 +#define virt_addr_valid(kaddr)	((unsigned long)(kaddr) >= memory_start && \
 +				 (unsigned long)(kaddr) < memory_end)
++#endif
 +
 +#include <asm-generic/memory_model.h>
 +#include <asm-generic/getorder.h>
@@ -2981,6 +3002,22 @@ new file mode 100644
 +#endif
 +
 +#endif /* _ASM_WASM_SMP_H */
+diff --git a/arch/wasm/include/asm/sparsemem.h b/arch/wasm/include/asm/sparsemem.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/sparsemem.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_SPARSEMEM_H
++#define _ASM_WASM_SPARSEMEM_H
++
++#ifdef CONFIG_SPARSEMEM
++#define MAX_PHYSMEM_BITS	40
++#define SECTION_SIZE_BITS	27
++#endif
++
++#endif /* _ASM_WASM_SPARSEMEM_H */
 diff --git a/arch/wasm/include/asm/spinlock.h b/arch/wasm/include/asm/spinlock.h
 new file mode 100644
 --- /dev/null
@@ -5984,7 +6021,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/park.c
-@@ -0,0 +1,1158 @@
+@@ -0,0 +1,1165 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Parking: bring every task to a point where all of its state is in guest
@@ -6539,6 +6576,10 @@ new file mode 100644
 +	bitmap_zero(kw_park_free_map, kw_park_free_bits);
 +	drain_local_pages(NULL);
 +	for_each_populated_zone(zone) {
++#ifdef CONFIG_ZONE_DEVICE
++		if (zone_idx(zone) == ZONE_DEVICE)
++			continue;
++#endif
 +		spin_lock_irqsave(&zone->lock, flags);
 +		for_each_free_list(list, zone, order) {
 +			list_for_each_entry(page, list, buddy_list) {
@@ -7056,8 +7097,11 @@ new file mode 100644
 +		WRITE_ONCE(kw_park_drop_req, 0);
 +		if (kw_park_snap && !kw_park_free_map) {
 +			/* Without it the host saves the free pages too. */
-+			kw_park_free_bits = max_pfn;
-+			kw_park_free_map = kvcalloc(BITS_TO_LONGS(max_pfn),
++			unsigned long ram_pfns = min_t(unsigned long, max_pfn,
++						       PFN_DOWN(memory_end));
++
++			kw_park_free_bits = ram_pfns;
++			kw_park_free_map = kvcalloc(BITS_TO_LONGS(ram_pfns),
 +						    sizeof(long), GFP_KERNEL);
 +		}
 +		kw_park_cycle();
@@ -8314,7 +8358,7 @@ diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/setup.c
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,94 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/init.h>
@@ -8323,6 +8367,7 @@ new file mode 100644
 +#include <linux/module.h>
 +#include <linux/mm.h>
 +#include <linux/sched/task.h>
++#include <linux/sizes.h>
 +#include <asm/processor.h>
 +#include <asm/random.h>
 +#include <asm/sections.h>
@@ -8334,6 +8379,21 @@ new file mode 100644
 +
 +unsigned long memory_end;
 +EXPORT_SYMBOL(memory_end);
++
++/* Full Wasm linear memory size in bytes (may exceed guest RAM when DAX windows sit >= 4 GiB). */
++unsigned long wasm_linear_end;
++EXPORT_SYMBOL(wasm_linear_end);
++
++static unsigned long mem_limit __initdata;
++
++static int __init early_mem(char *p)
++{
++	if (!p)
++		return -EINVAL;
++	mem_limit = memparse(p, &p);
++	return 0;
++}
++early_param("mem", early_mem);
 +
 +__visible unsigned long wasm_memory_size(void)
 +{
@@ -8351,9 +8411,17 @@ new file mode 100644
 +
 +	setup_initial_init_mm(_stext, _etext, _edata, _end);
 +
++	wasm_linear_end = memory_end;
++
 +	wasm_setup_cmdline();
 +	*cmdline_p = boot_command_line;
 +	parse_early_param();
++
++	if (mem_limit && mem_limit < memory_end)
++		memory_end = PAGE_ALIGN_DOWN(mem_limit);
++	/* Guest RAM stays below 4 GiB so WASI preview-1 pointers stay 32-bit. */
++	if (memory_end > SZ_4G)
++		memory_end = SZ_4G;
 +
 +	memblock_add(memory_start, memory_end - memory_start);
 +	memblock_reserve(memory_start, kernel_end - memory_start);
@@ -10619,12 +10687,13 @@ diff --git a/arch/wasm/mm/init.c b/arch/wasm/mm/init.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/init.c
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,62 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/linkage.h>
 +#include <linux/init.h>
 +#include <linux/memblock.h>
++#include <linux/memory_hotplug.h>
 +#include <linux/mm.h>
 +#include <linux/export.h>
 +#include <asm/page.h>
@@ -10641,6 +10710,20 @@ new file mode 100644
 +void __init paging_init(void)
 +{
 +}
++
++#ifdef CONFIG_MEMORY_HOTPLUG
++/* Linear memory is already directly mapped (__va(p) == (void *)p). */
++int arch_add_memory(int nid, u64 start, u64 size, struct mhp_params *params)
++{
++	return add_pages(nid, start >> PAGE_SHIFT, size >> PAGE_SHIFT, params);
++}
++
++void arch_remove_memory(u64 start, u64 size, struct vmem_altmap *altmap,
++			struct dev_pagemap *pgmap)
++{
++	__remove_pages(start >> PAGE_SHIFT, size >> PAGE_SHIFT, altmap, pgmap);
++}
++#endif
 +
 +pgd_t *pgd_alloc(struct mm_struct *mm)
 +{

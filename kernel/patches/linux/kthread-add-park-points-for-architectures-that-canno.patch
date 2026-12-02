@@ -37,6 +37,7 @@ Without CONFIG_KW_PARK all helpers are empty inlines.
  drivers/tty/hvc/hvc_console.c |  2 +
  fs/ext4/super.c               |  4 ++
  fs/jbd2/journal.c             | 25 +++++++++--
+ fs/xfs/xfs_trans_ail.c        | 28 +++++++++---
  include/linux/kw_park.h       | 80 +++++++++++++++++++++++++++++++++++
  kernel/kthread.c              | 11 +++++
  kernel/rcu/tree.c             | 32 +++++++++++---
@@ -45,7 +46,7 @@ Without CONFIG_KW_PARK all helpers are empty inlines.
  mm/compaction.c               | 23 ++++++++--
  mm/oom_kill.c                 |  5 ++-
  mm/vmscan.c                   | 19 ++++++++-
- 12 files changed, 202 insertions(+), 15 deletions(-)
+ 13 files changed, 225 insertions(+), 20 deletions(-)
  create mode 100644 include/linux/kw_park.h
 
 diff --git a/drivers/base/devtmpfs.c b/drivers/base/devtmpfs.c
@@ -183,6 +184,69 @@ diff --git a/fs/jbd2/journal.c b/fs/jbd2/journal.c
  	jbd2_debug(1, "commit_sequence=%u, commit_request=%u\n",
  		journal->j_commit_sequence, journal->j_commit_request);
  
+diff --git a/fs/xfs/xfs_trans_ail.c b/fs/xfs/xfs_trans_ail.c
+--- a/fs/xfs/xfs_trans_ail.c
++++ b/fs/xfs/xfs_trans_ail.c
+@@ -17,6 +17,7 @@
+ #include "xfs_errortag.h"
+ #include "xfs_error.h"
+ #include "xfs_log.h"
++#include <linux/kw_park.h>
+ #include "xfs_log_priv.h"
+ 
+ #ifdef DEBUG
+@@ -652,17 +653,15 @@ xfsaild_push(
+ }
+ 
+ static int
+-xfsaild(
++xfsaild_loop(
+ 	void		*data)
+ {
+ 	struct xfs_ail	*ailp = data;
+ 	long		tout = 0;	/* milliseconds */
+-	unsigned int	noreclaim_flag;
+-
+-	noreclaim_flag = memalloc_noreclaim_save();
+-	set_freezable();
+ 
+ 	while (1) {
++		kw_park_point(xfsaild_loop, ailp);
++
+ 		/*
+ 		 * Long waits of 50ms or more occur when we've run out of items
+ 		 * to push, so we only want uninterruptible state if we're
+@@ -719,11 +718,30 @@ xfsaild(
+ 
+ 		__set_current_state(TASK_RUNNING);
+ 
++		if (kw_park_pending()) {
++			tout = 0;
++			continue;
++		}
++
+ 		try_to_freeze();
+ 
+ 		tout = xfsaild_push(ailp);
+ 	}
+ 
++	return 0;
++}
++
++static int
++xfsaild(
++	void		*data)
++{
++	unsigned int	noreclaim_flag;
++
++	noreclaim_flag = memalloc_noreclaim_save();
++	set_freezable();
++
++	xfsaild_loop(data);
++
+ 	memalloc_noreclaim_restore(noreclaim_flag);
+ 	return 0;
+ }
 diff --git a/include/linux/kw_park.h b/include/linux/kw_park.h
 new file mode 100644
 --- /dev/null

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 2 Dec 2026 01:29:39 +0000
+Subject: [PATCH] xfs: support VMALLOC_FLAT buffers and Wasm __this_address
+
+Under CONFIG_VMALLOC_FLAT, __vmalloc() returns direct-mapped kmalloc()
+memory for which is_vmalloc_addr() is false. Mark vmalloc-backed XFS
+buffers with _XBF_KMEM so xfs_buf_free_backing_mem() frees them with
+kfree() rather than calling folio_put() on a slab pointer.
+
+On CONFIG_WASM, avoid taking the address of a local label in
+__this_address (LLVM WebAssembly does not implement BlockAddress) and
+use _THIS_IP_ instead.
+---
+ fs/xfs/xfs_buf.c      | 2 ++
+ fs/xfs/xfs_platform.h | 4 ++++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/fs/xfs/xfs_buf.c b/fs/xfs/xfs_buf.c
+--- a/fs/xfs/xfs_buf.c
++++ b/fs/xfs/xfs_buf.c
+@@ -211,6 +211,8 @@ xfs_buf_alloc_vmalloc(
+ 		memalloc_retry_wait(gfp_mask);
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_VMALLOC_FLAT))
++		xfs_buf_set_flags(bp, _XBF_KMEM);
+ 	trace_xfs_buf_backing_vmalloc(bp, _RET_IP_);
+ 	return 0;
+ }
+diff --git a/fs/xfs/xfs_platform.h b/fs/xfs/xfs_platform.h
+--- a/fs/xfs/xfs_platform.h
++++ b/fs/xfs/xfs_platform.h
+@@ -141,7 +141,11 @@ typedef __u32			xfs_nlink_t;
+  * won't reorder code to refactor the error jumpouts into a single
+  * return, which throws off the reported address.
+  */
++#ifdef CONFIG_WASM
++#define __this_address	((void *)_THIS_IP_)
++#else
+ #define __this_address	({ __label__ __here; __here: barrier(); &&__here; })
++#endif
+ 
+ #define howmany(x, y)	(((x)+((y)-1))/(y))
+ 
