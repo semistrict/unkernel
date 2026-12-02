@@ -215,7 +215,8 @@ export class DaxHost {
 		const totalBytes = this.entries.length
 			? Math.max(...this.entries.map((e) => e.physBase + e.windowLen))
 			: memory.buffer.byteLength;
-		for (const e of this.entries) {
+		for (let i = 0; i < this.entries.length; i++) {
+			const e = this.entries[i]!;
 			e.device.attachMemory?.(memory, {
 				...(ramBytes !== undefined ? { ramBytes } : {}),
 				ramLimit,
@@ -223,15 +224,20 @@ export class DaxHost {
 				windowLen: e.windowLen,
 				totalBytes,
 			});
-			e.device.attach?.(new Uint8Array(memory.buffer, e.physBase, e.windowLen));
+			if (e.device.attach) e.device.attach(this.window(i));
 		}
 	}
 
-	/** Live Uint8Array view of DAX window `idx`. */
+	/** Live Uint8Array view of DAX window `idx` (empty view when an attachMemory backend keeps DAX outside memory.buffer). */
 	window(idx: number): Uint8Array {
 		const e = this.entries[idx];
 		if (!e || !this.#memory) throw new Error(`dax: device ${idx} is not attached`);
-		return new Uint8Array(this.#memory.buffer, e.physBase, e.windowLen);
+		const buf = this.#memory.buffer;
+		if (e.physBase + e.windowLen > buf.byteLength) {
+			if (e.device.attachMemory) return new Uint8Array(0);
+			throw new RangeError(`dax: window [${e.physBase}, ${e.physBase + e.windowLen}) exceeds memory.buffer (${buf.byteLength})`);
+		}
+		return new Uint8Array(buf, e.physBase, e.windowLen);
 	}
 
 	/**
@@ -245,7 +251,7 @@ export class DaxHost {
 			throw new Error(`dax: invalid resize ${newSize} for kwdax${idx} (current ${e.device.diskSize}, window ${e.windowLen}, page ${e.pageSize})`);
 		const win = this.window(idx);
 		const oldSize = e.device.diskSize;
-		if (!e.device.resize) win.fill(0, oldSize, newSize);
+		if (!e.device.resize && win.byteLength >= newSize) win.fill(0, oldSize, newSize);
 		e.device.diskSize = newSize;
 		e.device.resize?.(newSize, win);
 		this.changedMask |= 1 << idx;
@@ -347,7 +353,7 @@ export class DaxHost {
 				h.stats.unmaps++;
 				const win = h.window(idx);
 				if (!e.device.unmap) {
-					win.fill(0, o, o + l);
+					if (win.byteLength >= o + l) win.fill(0, o, o + l);
 					return 0;
 				}
 				try {

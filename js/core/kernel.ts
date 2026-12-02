@@ -1352,9 +1352,9 @@ export class Kernel {
 					memory64 = !memory64;
 				} else throw e;
 				try {
-					const totalBytes = pages * 65536;
+					const totalBytes = this.dax.enabled && memory64 ? this.dax.requiredBytes(this.ramBytes) : pages * 65536;
 					this.memory = (this.dax.enabled && memory64 ? this.dax.createMemory(this.ramBytes, totalBytes, shared) : undefined)
-						?? Kernel.newMemory(pages, memory64, shared);
+						?? Kernel.newMemory(Math.ceil(totalBytes / 65536), memory64, shared);
 				} catch {
 					throw e;
 				}

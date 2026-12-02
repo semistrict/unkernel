@@ -134,6 +134,59 @@ describe("DaxHost", () => {
 		assert.deepEqual(order, ["createMemory", "attachMemory", "attach", "close"]);
 	});
 
+	it("supports attachMemory backends whose memory.buffer exposes only guest RAM", async () => {
+		const ramBytes = 65536 * 4;
+		const ramOnlyMem = new WebAssembly.Memory({ initial: 4n, maximum: 4n, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
+		const calls: string[] = [];
+		const dev: DaxDevice = {
+			windowLen: 4096 * 8,
+			diskSize: 4096 * 4,
+			attachMemory(_mem, layout) {
+				assert.equal(layout.ramBytes, ramBytes);
+				assert.equal(layout.physBase, DAX_DEFAULT_BASE);
+				assert.equal(layout.windowLen, 4096 * 8);
+				calls.push("attachMemory");
+			},
+			commit(win, diskSize) {
+				assert.equal(win.byteLength, 0);
+				calls.push(`commit:${diskSize}`);
+			},
+			unmap(win, off, len) {
+				assert.equal(win.byteLength, 0);
+				calls.push(`unmap:${off}+${len}`);
+			},
+			resize(newSize, win) {
+				assert.equal(win.byteLength, 0);
+				calls.push(`resize:${newSize}`);
+			},
+		};
+		const { k } = fakeKernel(ramOnlyMem);
+		const host = new DaxHost(k, [dev]);
+		host.attach(ramOnlyMem, ramBytes);
+
+		assert.equal(host.window(0).byteLength, 0);
+		const imps = host.imports() as {
+			wasm_driver_dax_commit: (idx: number, tag: bigint) => number;
+			wasm_driver_dax_unmap: (idx: number, off: bigint, len: bigint, tag: bigint) => number;
+		};
+		assert.equal(imps.wasm_driver_dax_commit(0, 1n), 0);
+		assert.equal(imps.wasm_driver_dax_unmap(0, 4096n, 4096n, 2n), 0);
+		await host.commitAll();
+		host.resize(0, 4096 * 8);
+		assert.deepEqual(calls, [
+			"attachMemory",
+			"commit:16384",
+			"unmap:4096+4096",
+			"commit:16384",
+			"resize:32768",
+		]);
+
+		// Without attachMemory, window() must still reject a buffer that does not cover the DAX window.
+		const plain = new MemoryDaxDisk({ diskSize: 4096 * 4, windowLen: 4096 * 8 });
+		const plainHost = new DaxHost(k, [plain]);
+		assert.throws(() => plainHost.attach(ramOnlyMem, ramBytes), RangeError);
+	});
+
 	it("handles async commit completions via reap and IRQ_DAX", async () => {
 		let resolveCommit!: () => void;
 		const dev = {
