@@ -218,7 +218,8 @@ pub fn countGenWord(cpu: *Cpu, raw: u32, from_jit: bool) void {
     if (!stats_on) return;
     const t = &cpu.priv.stats.jit.gen_words;
     const key = @as(u64, raw & 0xffff_fc00) | 1 << 32;
-    var i: usize = @intCast(((raw >> 10) *% 0x9e37_79b1) >> 23);
+    const hash = (raw >> 10) *% 0x9e37_79b1;
+    var i: usize = @intCast(hash >> @clz(@as(u32, gen_words_n - 1)));
     var probes: usize = 0;
     while (true) : (probes += 1) {
         if (probes == 16) {

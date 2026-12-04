@@ -208,7 +208,7 @@ export function jitFma(): boolean {
 		return false;
 	}
 }
-/** The engine's tail calls are cheap (V8, SpiderMonkey; not JavaScriptCore): kwemu may tail-call between its functions and modules. */
+/** Tail calls between kwemu's functions and modules pay on this engine (jitTail()). */
 const CAP_TAIL = 128;
 /** Regions in module format v2 (one function per cluster of members). */
 const CAP_V2 = 256;
@@ -216,11 +216,22 @@ const CAP_V2 = 256;
 const CAP_CHAIN = 512;
 /** A module whose function is `return_call 0`: engines without tail calls do not validate it. */
 const TAIL_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]);
-/** Whether this engine has cheap tail calls (cap bit 7): it validates them and is not JavaScriptCore (3-7.5 ns per hop there). */
+/**
+ * Whether tail calls pay on this engine (cap bit 7): it validates them, and
+ * it is not JavaScriptCore on a phone or in Bun. Measured with
+ * /jit-probe.html on 2026-12-01 (chaining on against off, Perl kernels):
+ * Safari 27.2 on an M4 10-16% faster on five of six and none slower; Safari
+ * 27.3 on an iPhone 2-11% faster on five but the regex kernel 13% slower
+ * (a hop costs 7.5 ns there against 3.3 on the Mac), so phones stay off.
+ */
 export function jitTail(): boolean {
 	const g = globalThis as { Bun?: unknown; navigator?: { userAgent?: string } };
 	const ua = g.navigator?.userAgent ?? "";
-	if (g.Bun !== undefined || (/AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|Edg\/|Firefox\//.test(ua))) return false;
+	// KW_JIT_TAIL=1 or 0 (a host environment variable, or a global of the same name set before the boot:
+	// web/src/jit-probe.ts) answers instead of the engine test, to measure chaining on an engine.
+	const pin = (globalThis as { KW_JIT_TAIL?: string }).KW_JIT_TAIL ?? hostEnv("KW_JIT_TAIL");
+	if (pin === "0") return false;
+	if (pin !== "1" && (g.Bun !== undefined || (/AppleWebKit/.test(ua) && /Mobile\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|Firefox\//.test(ua)))) return false;
 	try {
 		return WebAssembly.validate(TAIL_PROBE);
 	} catch {

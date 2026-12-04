@@ -41,7 +41,7 @@ const {
 // the URLs stay relative to dist/cli.mjs; in a source checkout js/ has a
 // symlink to vendor/build/bundle/unkernel.wasm), and the package root.
 const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
-const fetchDistro = distroFetcher(new URL("..", import.meta.url));
+const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
 const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
        [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME]

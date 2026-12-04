@@ -113,6 +113,8 @@ pub const EmitExt = struct {
     /// through `sync`) loads them first, so a run of generic ops spills and
     /// reloads once.
     stale: bool = false,
+    member: []const Op = &.{},
+    scalar_end: usize = 0,
     alu: alu.Ext = .{},
     bits: bits.Ext = .{},
     mem: mem.Ext = .{},
@@ -279,6 +281,8 @@ pub fn blockUse(o: []const Op) Use {
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
+    e.x.member = o;
+    e.x.scalar_end = 0;
     e.x.stale = false; // a member is entered with its locals current
     vec.beginMember(e);
     alu.beginMember(e, o);
@@ -592,7 +596,7 @@ fn genFp(r: std.Random, out: []u32, pc: u64) usize {
     const vm = v.reg(r);
     const ftype: u32 = r.uintLessThan(u32, 2) << 22; // single, double
     const x9: u32 = 9;
-    switch (r.uintLessThan(u32, 18)) {
+    switch (r.uintLessThan(u32, 20)) {
         0, 1, 2 => { // an edge value into Vd: top 16 bits by MOVZ, low bits by MOVK
             const dbl = r.boolean();
             const exps = [_]u32{ 0, 1, 2, 3, 579, 580, 581, 0x3fe, 0x3ff, 0x400, 0x433, 0x434, 1459, 1460, 1461, 0x7fd, 0x7fe, 0x7ff };
@@ -673,6 +677,8 @@ fn genFp(r: std.Random, out: []u32, pc: u64) usize {
             return 2;
         },
         15 => out[0] = 0x1e22_0000 | (r.uintLessThan(u32, 2) << 31) | ftype | (r.uintLessThan(u32, 2) << 16) | ((if (r.boolean()) x9 else kt.anyReg(r)) << 5) | vd, // scvtf, ucvtf
+        18 => out[0] = 0x1e20_0400 | ftype | (vm << 16) | (r.uintLessThan(u32, 16) << 12) | (vn << 5) | r.uintLessThan(u32, 32), // fccmp/e
+        19 => out[0] = 0x1e24_0000 | (r.uintLessThan(u32, 2) << 16) | (vn << 5) | kt.anyReg(r), // fcvtas/u Wd, Sn
         else => out[0] = 0x1e38_0000 | (r.uintLessThan(u32, 2) << 31) | ftype | (r.uintLessThan(u32, 2) << 16) | (vn << 5) | (if (r.uintLessThan(u32, 8) == 0) 31 else kt.dst(r)), // fcvtzs, fcvtzu
     }
     // Half the time the flags of this op alone: FPSR into a register, then
