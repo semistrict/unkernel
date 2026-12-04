@@ -733,6 +733,22 @@ index b41816f4ba6..ac944719db2 100644
      static const char* execDirectory = g_getenv("WEBKIT_EXEC_PATH");
      if (execDirectory) {
          String processPath = FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(execDirectory), StringView::fromLatin1(processName));
+diff --git a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
+index 2229f088a68..8a5c347f465 100644
+--- a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
++++ b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
+@@ -2545,6 +2545,11 @@ void webkitWebViewBaseCreateWebPage(WebKitWebViewBase* webkitWebViewBase, Ref<AP
+ {
+     WebKitWebViewBasePrivate* priv = webkitWebViewBase->priv;
+ 
++    // Ensure SystemSettingsManagerProxy is initialized before creating the web
++    // page and running refreshInternalScaling(), even when DMABUF and sandbox
++    // paths never touch Display::singleton().
++    Display::singleton();
++
+     WebProcessPool& processPool = configuration->processPool();
+     priv->pageProxy = processPool.createWebPage(*priv->pageClient, WTF::move(configuration));
+     priv->pageProxy->setIntrinsicDeviceScaleFactor(gtk_widget_get_scale_factor(GTK_WIDGET(webkitWebViewBase)));
 diff --git a/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp b/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp
 index 8f66506956a..a59b38cc158 100644
 --- a/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp

@@ -23,7 +23,7 @@ mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc
 if [ ! -e /proc/sys/fs/binfmt_misc/wasi ]; then
 	printf ':wasi:M::\\x00asm\\x01\\x00\\x00\\x00::/usr/lib/kw/kwwasi:P' > /proc/sys/fs/binfmt_misc/register
 fi
-if [ ! -f /opt/epiphany-wasm/.ready-shared ] || [ -f dist/epiphany-shared.tar.zst ]; then
+if [ ! -f /opt/epiphany-wasm/.ready-shared-v2 ] || [ -f dist/epiphany-shared.tar.zst ]; then
 	if [ ! -f dist/epiphany-shared.tar.zst ]; then
 		echo "epiphany-wasm: bundle not found in dist/ (start the Vite dev server with vendor/build/epiphany-wali64-bundle built)" >&2
 		exit 1
@@ -34,19 +34,15 @@ if [ ! -f /opt/epiphany-wasm/.ready-shared ] || [ -f dist/epiphany-shared.tar.zs
 	zstd -dc dist/epiphany-shared.tar.zst | tar -xf - -C /opt/epiphany-wasm
 	chmod 755 /opt/epiphany-wasm/epiphany /opt/epiphany-wasm/WebKitNetworkProcess /opt/epiphany-wasm/WebKitWebProcess
 	rm -f dist/epiphany-shared.tar.zst
-	touch /opt/epiphany-wasm/.ready-shared
+	touch /opt/epiphany-wasm/.ready-shared-v2
 fi
 `;
 
 const LAUNCH_SH = `#!/bin/sh
 set -e
 PROF="$HOME/.local/share/epiphany-wasm-prof"
-mkdir -p "$PROF" "$PROF/config/gtk-4.0"
+mkdir -p "$PROF"
 [ -f "$PROF/.migrated" ] || echo 38 > "$PROF/.migrated"
-# Pin GTK's Xft DPI to 96 (96 * 1024 = 98304) so WebKitGTK does not fall back
-# to raw wl_output physical DPI (~220 DPI on HiDPI) and double-zoom web pages.
-printf '[Settings]\\ngtk-xft-dpi=98304\\n' > "$PROF/config/gtk-4.0/settings.ini"
-export XDG_CONFIG_HOME="$PROF/config"
 export LD_LIBRARY_PATH=/opt/epiphany-wasm/lib
 export GDK_BACKEND=wayland
 export GSK_RENDERER=cairo
@@ -77,7 +73,7 @@ export default {
 	waylandIds: ["epiphany"],
 	bundle: {
 		path: "dist",
-		unless: "test -f /opt/epiphany-wasm/.ready-shared && test -x /opt/epiphany-wasm/epiphany",
+		unless: "test -f /opt/epiphany-wasm/.ready-shared-v2 && test -x /opt/epiphany-wasm/epiphany",
 		async files() {
 			const res = await fetch("/_wali/epiphany/manifest.json", { cache: "no-store" });
 			if (!res.ok) throw new Error(`GNOME Web (Wasm) bundle unavailable (HTTP ${res.status})`);
