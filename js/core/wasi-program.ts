@@ -58,6 +58,9 @@
 // program (wasi-exec.ts, WorkerPool).
 // Universal: no node: imports, no DOM.
 
+import { type CompiledDso, DylinkLinker, type DylinkMeta, parseDylink, type ThreadDylinkState } from "./dylink.ts";
+import { createWaliImports, WALI_MEM_BYTES, waliAllocPages } from "./wali.ts";
+
 /** @internal kwwasi.c's protocol version and the frames the owner handles. */
 export const WASI_PROTOCOL_VERSION = 3;
 export const OP_START = 1;
@@ -98,9 +101,43 @@ const R_SEND = 41;
 const R_SHUTDOWN = 42;
 const R_SPAWN = 43;
 const R_ALLOCATE = 44;
+// Extended POSIX/Linux ops (kw_posix import namespace).
+const R_GETCWD = 48;
+const R_CHDIR = 49;
+const R_GETIDS = 50;
+const R_READFILE = 51;
+const R_WRITEFILE = 52;
+const R_STATPATH = 53;
+const R_REALPATH = 54;
+const R_READDIR_PATH = 55;
+const R_OPEN_PATH = 56;
+const R_MKDIR_PATH = 57;
+const R_RM_PATH = 58;
+const R_RENAME_PATH = 59;
+const R_SYMLINK_PATH = 60;
+const R_READLINK_PATH = 61;
+const R_CHMOD = 62;
+const R_ACCESS = 63;
+const R_MKDTEMP = 64;
+const R_PIPE2 = 65;
+const R_DUP2 = 66;
+const R_SOCK_OPEN = 67;
+const R_SOCK_CONNECT = 68;
+const R_SOCK_BIND = 69;
+const R_SOCK_LISTEN = 70;
+const R_SOCK_ACCEPT_PEER = 71;
+const R_SOCK_GETSOCKNAME = 72;
+const R_DNS_LOOKUP = 73;
+const R_PROC_SPAWN = 74;
+const R_PROC_WAITPID = 75;
+const R_PROC_KILL = 76;
+const R_TTY_WINSIZE = 77;
+const R_UNAME = 78;
 
 /** @internal The import modules a program may use: WASI preview 1, and preview 0 (adapted). */
 export const WASI_MODULES = ["wasi_snapshot_preview1", "wasi_unstable"];
+/** @internal Optional paravirtualized import namespaces for unkernel universal binaries. */
+export const KW_EXTRA_MODULES = ["kw_posix", "kw_jit", "kw_crypto", "kw_zlib", "wali"];
 /**
  * @internal wasi-threads: a module imports this function and a shared
  * memory (WASI_MEMORY), and exports `wasi_thread_start(tid, start_arg)`.
@@ -130,6 +167,84 @@ export const CH_REQ = 0, CH_REP = 1, CH_LEN = 2, CH_SLEEP = 3, CH_CPU0 = 4;
  * the caller's (u64 ns), the finished ones' and the running ones' now.
  */
 export const H_CPU = 256;
+/** @internal Host-side WebCrypto digest/HMAC over the shared channel (owner runs crypto.subtle). */
+export const H_CRYPTO = 257;
+/** @internal Host-side CompressionStream/DecompressionStream over the shared channel. */
+export const H_ZLIB = 258;
+
+const CRYPTO_ALGS = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"] as const;
+const ZLIB_MODES: ReadonlyArray<readonly [boolean, CompressionFormat]> = [
+	[true, "gzip"], [false, "gzip"],
+	[true, "deflate"], [false, "deflate"],
+	[true, "deflate-raw"], [false, "deflate-raw"],
+];
+
+/** @internal Execute a paravirtualized WebCrypto digest/HMAC request (universal: Node + browsers). */
+export async function runHostCrypto(payload: Uint8Array): Promise<{ err: number; data: Uint8Array }> {
+	if (payload.length < 8) return { err: 22, data: new Uint8Array() };
+	const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+	const subop = dv.getUint32(0, true);
+	const algId = dv.getUint32(4, true);
+	const alg = CRYPTO_ALGS[algId];
+	if (!alg || typeof crypto === "undefined" || !crypto.subtle) return { err: 38, data: new Uint8Array() };
+	try {
+		if (subop === 0) {
+			const data = new Uint8Array(payload.subarray(8));
+			const res = await crypto.subtle.digest(alg, data);
+			return { err: 0, data: new Uint8Array(res) };
+		}
+		if (subop === 1) {
+			if (payload.length < 12) return { err: 22, data: new Uint8Array() };
+			const keyLen = dv.getUint32(8, true);
+			if (12 + keyLen > payload.length) return { err: 22, data: new Uint8Array() };
+			const keyBytes = new Uint8Array(payload.subarray(12, 12 + keyLen));
+			const data = new Uint8Array(payload.subarray(12 + keyLen));
+			const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: alg }, false, ["sign"]);
+			const res = await crypto.subtle.sign("HMAC", key, data);
+			return { err: 0, data: new Uint8Array(res) };
+		}
+		return { err: 22, data: new Uint8Array() };
+	} catch {
+		return { err: 5, data: new Uint8Array() };
+	}
+}
+
+/** @internal Execute a paravirtualized CompressionStream/DecompressionStream request (universal: Node + browsers). */
+export async function runHostZlib(payload: Uint8Array): Promise<{ err: number; data: Uint8Array }> {
+	if (payload.length < 4) return { err: 22, data: new Uint8Array() };
+	const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+	const mode = dv.getUint32(0, true);
+	const spec = ZLIB_MODES[mode];
+	if (!spec) return { err: 22, data: new Uint8Array() };
+	const [compress, fmt] = spec;
+	if (compress ? typeof CompressionStream === "undefined" : typeof DecompressionStream === "undefined")
+		return { err: 38, data: new Uint8Array() };
+	try {
+		const stream = compress ? new CompressionStream(fmt) : new DecompressionStream(fmt);
+		const writer = stream.writable.getWriter();
+		const reader = stream.readable.getReader();
+		const input = new Uint8Array(payload.subarray(4));
+		const writeP = writer.write(input).then(() => writer.close());
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		for (;;) {
+			const r = await reader.read();
+			if (r.done) break;
+			chunks.push(r.value);
+			total += r.value.length;
+		}
+		await writeP;
+		const out = new Uint8Array(total);
+		let at = 0;
+		for (const c of chunks) {
+			out.set(c, at);
+			at += c.length;
+		}
+		return { err: 0, data: out };
+	} catch {
+		return { err: 22, data: new Uint8Array() };
+	}
+}
 /**
  * @internal A threaded program's CPU words ("start"'s `cpu`, 16 bytes):
  * BigInt64 CPU_DONE, the CPU time of its threads that returned (ns), and
@@ -169,9 +284,9 @@ export function channelRoom(sab: SharedArrayBuffer, bytes: number): boolean {
 const SPIN_MS = 0.2;
 const pause: (() => void) | undefined = (Atomics as { pause?: () => void }).pause;
 
-type Maybe<T> = T | Promise<T>;
-/** f(x), after x settles if it is a promise: one body for the shared (sync) and the message (JSPI) path. */
-function then<T, U>(x: Maybe<T>, f: (v: T) => Maybe<U>): Maybe<U> {
+export type Maybe<T> = T | Promise<T>;
+/** @internal f(x), after x settles if it is a promise: one body for the shared (sync) and the message (JSPI) path. */
+export function then<T, U>(x: Maybe<T>, f: (v: T) => Maybe<U>): Maybe<U> {
 	return x instanceof Promise ? x.then(f) : f(x);
 }
 
@@ -315,6 +430,10 @@ class ProcExit extends Error {
 		this.code = code;
 	}
 }
+/** Single pthread exit (`SYS_exit` on a worker thread). */
+class ThreadExit extends Error {
+	constructor() { super("thread_exit"); }
+}
 
 /** @internal Little-endian frame builder. */
 export class Enc {
@@ -385,16 +504,28 @@ export type WasiToProgram =
 		/** env.memory when the module imports a shared one (the owner made it; every thread gets it). */
 		memory?: WebAssembly.Memory;
 		/** env.memory's limits when the module imports one that is not shared (made here). */
-		memoryType?: { initial: number; maximum?: number };
+		memoryType?: { initial: number; maximum?: number; memory64?: boolean };
+		/** True when the module uses 64-bit memory/pointers (wasm64 WALI). */
+		memory64?: boolean;
+		/** Maximum pages of env.memory (for kw_jit child module import matching). */
+		memoryMax?: number;
 		/** A wasi-threads thread: call `wasi_thread_start(tid, arg)` instead of `_start`. */
 		thread?: { tid: number; arg: number };
 		/** The program's clocks (every thread gets the same). */
 		clock: ProgramClock;
 		/** A threaded program's CPU words (CPU_DONE, CPU_LIVE). */
 		cpu?: SharedArrayBuffer;
+		/** Shared WALI allocator state (WALI_MEM_BYTES) across threads of a WALI program. */
+		waliMem?: SharedArrayBuffer;
+		/** Parsed dylink.0 metadata for a dynamically linked wasm64 (--pie) executable. */
+		dylink?: DylinkMeta;
+		/** Snapshot of loaded DSOs for spawning a worker thread of a dynamically linked program. */
+		dylinkState?: ThreadDylinkState;
 	}
 	/** kwwasi's REPLY to the last request: i32 Linux errno, then the result. */
-	| { t: "reply"; body: Uint8Array };
+	| { t: "reply"; body: Uint8Array }
+	/** Response to a cross-process DSO module cache lookup. */
+	| { t: "dso-got"; reqId: number; module?: WebAssembly.Module; meta?: DylinkMeta };
 
 /** What a program's worker sends its owner. */
 export type WasiFromProgram =
@@ -404,6 +535,12 @@ export type WasiFromProgram =
 	| { t: "exit"; code: number; msg: string; failed: boolean }
 	/** A thread's `wasi_thread_start` returned (the program goes on); `cpu`: its CPU time (ns), where the engine tells it. */
 	| { t: "done"; cpu?: bigint }
+	/** Dynamic linker snapshot updated by the main thread (startup or dlopen) for worker threads. */
+	| { t: "dylink-state"; state: ThreadDylinkState }
+	/** Look up a compiled shared object (.so) in the owner's cross-process cache. */
+	| { t: "dso-get"; reqId: number; key: string }
+	/** Store a freshly compiled shared object (.so) in the owner's cross-process cache. */
+	| { t: "dso-put"; key: string; module: WebAssembly.Module; meta: DylinkMeta; bytes: number }
 	| { t: "log"; msg: string };
 
 /** The owner's handle on a program's worker (WasiExecOptions.spawn). */
@@ -448,17 +585,46 @@ export function serveWasiProgram(port: WasiProgramPort): void {
 			});
 		} else if (msg.t === "reply") {
 			prog?.reply(msg.body);
+		} else if (msg.t === "dso-got") {
+			prog?.dsoGot(msg.reqId, msg.module, msg.meta);
 		}
 	});
 }
 
-interface Reply {
+export interface Reply {
 	err: number;
 	data: Uint8Array;
 }
 
+/** Probe Wasm fixed-width SIMD support once per worker. */
+let cachedJitCaps: number | undefined;
+function probeJitCaps(): number {
+	if (cachedJitCaps !== undefined) return cachedJitCaps;
+	let caps = 1; // bit 0: JIT available
+	// Minimal v128.const module to probe Wasm SIMD.
+	const simdMod = new Uint8Array([
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+		0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+		0x03, 0x02, 0x01, 0x00,
+		0x0a, 0x16, 0x01, 0x14, 0x00, 0xfd, 0x0c,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1a, 0x0b,
+	]);
+	try {
+		if (WebAssembly.validate(simdMod)) caps |= 2;
+	} catch {}
+	cachedJitCaps = caps;
+	return caps;
+}
+
 class Program {
 	memory: WebAssembly.Memory | undefined;
+	#table: WebAssembly.Table | undefined;
+	#jitOriginals = new Map<number, unknown>();
+	#jitLive = new Map<number, WebAssembly.Module>();
+	#jitRetained = 0;
+	#jitFin = typeof FinalizationRegistry === "function"
+		? new FinalizationRegistry<number>(() => { this.#jitRetained = Math.max(0, this.#jitRetained - 1); })
+		: undefined;
 	#port: WasiProgramPort;
 	#args: Uint8Array[];
 	#env: Uint8Array[];
@@ -483,6 +649,13 @@ class Program {
 	#cpuOthers = 0n;
 	#cpuAsked = -Infinity;
 	#cpuLast = 0n;
+	#waliMem: ArrayBuffer | SharedArrayBuffer | undefined;
+	#dylink: DylinkLinker | undefined;
+	#dsoPending = new Map<number, (hit: { module: WebAssembly.Module; meta: DylinkMeta } | null) => void>();
+	#dsoSeq = 0;
+	#memory64 = false;
+	#memoryMax = 0;
+	#isThread = false;
 
 	constructor(port: WasiProgramPort, args: Uint8Array[], env: Uint8Array[], preopens: Map<number, Uint8Array>, channel?: SharedArrayBuffer) {
 		this.#port = port;
@@ -505,6 +678,10 @@ class Program {
 	async run(start: Extract<WasiToProgram, { t: "start" }>): Promise<void> {
 		const { module, name, thread } = start;
 		this.#clock = start.clock;
+		this.#waliMem = start.waliMem ?? new ArrayBuffer(WALI_MEM_BYTES);
+		this.#memory64 = !!start.memory64;
+		this.#memoryMax = start.memoryMax ?? 0;
+		this.#isThread = !!thread;
 		this.#realBase = originNs + start.clock.real;
 		this.#monoBase = Number(originNs + start.clock.mono);
 		this.#runStart = hostClockNs();
@@ -516,10 +693,51 @@ class Program {
 			if (this.#ch && threadCpuUs) Atomics.store(new BigInt64Array(this.#ch, 0, CH_DATA / 8), CH_CPU0, BigInt(this.#cpu0));
 		}
 		let instance: WebAssembly.Instance;
+		let dylinkThreadStart: ((tid: number, arg: number | bigint) => void) | undefined;
 		try {
 			// env.memory: the owner's shared one, or one of this program's own.
-			this.memory = start.memory ?? (start.memoryType && new WebAssembly.Memory(start.memoryType));
-			instance = await WebAssembly.instantiate(module, this.imports(module));
+			this.memory = start.memory ?? (start.memoryType && new WebAssembly.Memory((start.memoryType.memory64
+				? { address: "i64", initial: BigInt(start.memoryType.initial), maximum: start.memoryType.maximum !== undefined ? BigInt(start.memoryType.maximum) : undefined }
+				: start.memoryType) as unknown as WebAssembly.MemoryDescriptor));
+			if (thread && start.dylinkState) {
+				const hasLibcThreadStart = start.dylinkState.modules.some((m) =>
+					WebAssembly.Module.exports(m.module).some((e) => e.name === "__wasm_thread_start_libc" && e.kind === "function"),
+				);
+				let stackPtr = 0n;
+				if (!hasLibcThreadStart) {
+					const stackPages = 16; // 1 MiB stack for raw wasi_thread_start workers
+					const base = waliAllocPages(this.#waliMem, this.memory!, this.#memory64, stackPages);
+					if (base < 0) throw new Error("dylink(thread): failed to allocate worker stack");
+					stackPtr = BigInt((base >>> 0) + stackPages * 65536);
+				}
+				const allocTls = this.#makeBumpAlloc(0, 0);
+				const res = DylinkLinker.instantiateForThread(
+					start.dylinkState,
+					this.memory!,
+					stackPtr,
+					(m) => this.imports(m) as Record<string, Record<string, WebAssembly.ImportValue>>,
+					allocTls,
+				);
+				instance = res.mainInstance;
+				dylinkThreadStart = res.threadStart;
+				this.#table = res.table;
+			} else if (start.dylink) {
+				const stackTop = 0x810000n; // 64 KiB null guard + 8 MiB main stack
+				const allocData = this.#makeBumpAlloc(Number(stackTop), this.memory!.buffer.byteLength);
+				const linker = new DylinkLinker(this.memory!, stackTop, allocData, this.#searchPaths());
+				this.#dylink = linker;
+				instance = await linker.loadExecutable(
+					module,
+					start.dylink,
+					name,
+					(spec, dirs) => this.#loadDsoCached(spec, dirs),
+					(m) => this.imports(m) as Record<string, Record<string, WebAssembly.ImportValue>>,
+				);
+				this.#table = linker.table;
+				this.#port.post({ t: "dylink-state", state: linker.exportThreadState() });
+			} else {
+				instance = await WebAssembly.instantiate(module, this.imports(module));
+			}
 		} catch (e) {
 			return this.#exit(126, `kwwasi: ${name}: ${(e as Error)?.message ?? e}`);
 		}
@@ -528,10 +746,48 @@ class Program {
 			if (!(memory instanceof WebAssembly.Memory)) return this.#exit(126, `kwwasi: ${name}: exports no memory`);
 			this.memory = memory;
 		}
+		if (!this.#table && instance.exports.__indirect_function_table instanceof WebAssembly.Table) {
+			this.#table = instance.exports.__indirect_function_table;
+		}
 		try {
 			if (thread) {
 				// Threads run only on the shared path (the owner checked), so this blocks as `_start` does.
-				(instance.exports.wasi_thread_start as (tid: number, arg: number) => void)(thread.tid, thread.arg);
+				if (dylinkThreadStart) {
+					if (this.#memory64) {
+						try {
+							dylinkThreadStart(thread.tid, BigInt(thread.arg >>> 0));
+						} catch (e) {
+							if (e instanceof TypeError) dylinkThreadStart(thread.tid, thread.arg);
+							else throw e;
+						}
+					} else {
+						dylinkThreadStart(thread.tid, thread.arg);
+					}
+				} else if (instance.exports.wasi_thread_start) {
+					const entry = instance.exports.wasi_thread_start as (tid: number, arg: number | bigint) => void;
+					if (this.#memory64) {
+						try {
+							entry(thread.tid, BigInt(thread.arg >>> 0));
+						} catch (e) {
+							if (e instanceof TypeError) entry(thread.tid, thread.arg);
+							else throw e;
+						}
+					} else {
+						entry(thread.tid, thread.arg);
+					}
+				} else {
+					const entry = instance.exports.__wasm_thread_start_libc as (tid: number, arg: number | bigint) => void;
+					if (this.#memory64) {
+						entry(thread.tid, BigInt(thread.arg >>> 0));
+					} else {
+						try {
+							entry(thread.tid, thread.arg);
+						} catch (e) {
+							if (e instanceof TypeError) entry(thread.tid, BigInt(thread.arg >>> 0));
+							else throw e;
+						}
+					}
+				}
 				this.#port.post({ t: "done", cpu: threadCpuUs ? this.#threadCpu() : undefined });
 				return;
 			}
@@ -541,9 +797,241 @@ class Program {
 			else await WebAssembly.promising(start)();
 			this.#exit(0);
 		} catch (e) {
+			if (e instanceof ThreadExit) {
+				this.#port.post({ t: "done", cpu: threadCpuUs ? this.#threadCpu() : undefined });
+				return;
+			}
 			if (e instanceof ProcExit) return this.#exit(e.code);
 			const msg = e instanceof WebAssembly.RuntimeError ? `wasm trap: ${e.message}` : `${(e as Error)?.message ?? e}`;
-			this.#exit(134, `kwwasi: ${name}: ${msg}${thread ? ` (in thread ${thread.tid})` : ""}`, true);
+			const stack = e instanceof WebAssembly.RuntimeError && e.stack ? `\n${e.stack.split("\n").slice(0, 18).join("\n")}` : "";
+			this.#exit(134, `kwwasi: ${name}: ${msg}${thread ? ` (in thread ${thread.tid})` : ""}${stack}`, true);
+		} finally {
+			this.#jitCleanup();
+		}
+	}
+
+	#searchPaths(): string[] {
+		const dec = new TextDecoder();
+		const paths: string[] = [];
+		for (const e of this.#env) {
+			const s = dec.decode(e);
+			if (s.startsWith("LD_LIBRARY_PATH=")) {
+				for (const part of s.slice("LD_LIBRARY_PATH=".length).split(":")) {
+					if (part) paths.push(part);
+				}
+			}
+		}
+		paths.push("/usr/lib", "/lib");
+		return paths;
+	}
+
+	#makeBumpAlloc(initialStart: number, initialEnd: number): (size: number, align: number) => bigint {
+		let cur = initialStart >>> 0;
+		let end = initialEnd >>> 0;
+		return (size: number, align: number): bigint => {
+			const a = Math.max(16, align);
+			const mask = a - 1;
+			let p = (cur + mask) & ~mask;
+			if (p + size > end) {
+				const pages = Math.max(1, Math.ceil((size + a) / 65536));
+				const base = waliAllocPages(this.#waliMem!, this.memory!, this.#memory64, pages);
+				if (base < 0) throw new Error(`dylink: out of memory allocating ${size} bytes`);
+				cur = base >>> 0;
+				end = (cur + pages * 65536) >>> 0;
+				p = (cur + mask) & ~mask;
+			}
+			cur = (p + size) >>> 0;
+			return BigInt(p >>> 0);
+		};
+	}
+
+	#readGuestFile(path: string): Maybe<Uint8Array | null> {
+		const pbytes = new TextEncoder().encode(path);
+		return then(this.#callRaw(R_OPEN_PATH, new Enc().u32(0).u32(0).bytes(pbytes)), (r) => {
+			if (r.err) return null;
+			const fd = this.#u32(r);
+			const chunks: Uint8Array[] = [];
+			let total = 0;
+			const readMore = (): Maybe<Uint8Array | null> =>
+				then(this.#callRaw(R_READ, new Enc().u32(fd).u32(MAX_IO)), (rr) => {
+					if (rr.err) {
+						return then(this.#callRaw(R_CLOSE, new Enc().u32(fd)), () => null);
+					}
+					if (rr.data.length === 0) {
+						return then(this.#callRaw(R_CLOSE, new Enc().u32(fd)), () => {
+							const out = new Uint8Array(total);
+							let at = 0;
+							for (const c of chunks) {
+								out.set(c, at);
+								at += c.length;
+							}
+							return out;
+						});
+					}
+					chunks.push(rr.data.slice());
+					total += rr.data.length;
+					return readMore();
+				});
+			return readMore();
+		});
+	}
+
+	dsoGot(reqId: number, module?: WebAssembly.Module, meta?: DylinkMeta): void {
+		const cb = this.#dsoPending.get(reqId);
+		if (!cb) return;
+		this.#dsoPending.delete(reqId);
+		cb(module && meta ? { module, meta } : null);
+	}
+
+	#dsoCacheGet(key: string): Promise<{ module: WebAssembly.Module; meta: DylinkMeta } | null> {
+		const reqId = ++this.#dsoSeq;
+		return new Promise((resolve) => {
+			this.#dsoPending.set(reqId, resolve);
+			this.#port.post({ t: "dso-get", reqId, key });
+		});
+	}
+
+	#statGuestKey(path: string): Maybe<string | null> {
+		const pbytes = new TextEncoder().encode(path);
+		return then(this.#callRaw(R_STATPATH, new Enc().u32(1).bytes(pbytes)), (r) => {
+			if (r.err || r.data.length < 60) return null;
+			const st = decodeStat(r.data);
+			return `${st.dev}:${st.ino}:${st.size}:${st.mtim}`;
+		});
+	}
+
+	#candidatePaths(spec: string, dirs: string[]): string[] {
+		if (spec.includes("/")) return [spec];
+		return dirs.map((d) => (d === "/" ? `/${spec}` : `${d}/${spec}`));
+	}
+
+	/** Startup loader: uses owner's cross-process WebAssembly.Module cache keyed by guest file stat identity. */
+	async #loadDsoCached(spec: string, dirs: string[]): Promise<CompiledDso | null> {
+		for (const full of this.#candidatePaths(spec, dirs)) {
+			const key = await this.#statGuestKey(full);
+			if (!key) continue;
+			const hit = await this.#dsoCacheGet(key);
+			if (hit) return { path: full, module: hit.module, meta: hit.meta };
+			const bytes = await this.#readGuestFile(full);
+			if (!bytes) continue;
+			const meta = parseDylink(bytes);
+			if (!meta) throw new Error(`"${full}" has no dylink.0 section`);
+			const module = await WebAssembly.compile(bytes as BufferSource);
+			this.#port.post({ t: "dso-put", key, module, meta, bytes: bytes.length });
+			return { path: full, module, meta };
+		}
+		return null;
+	}
+
+	/** Runtime dlopen loader: sync on shared channel (or async on JSPI), populates owner cache on miss. */
+	#loadDsoDirect(spec: string, dirs: string[]): Maybe<CompiledDso | null> {
+		const cands = this.#candidatePaths(spec, dirs);
+		const step = (i: number): Maybe<CompiledDso | null> => {
+			if (i >= cands.length) return null;
+			const full = cands[i]!;
+			return then(this.#statGuestKey(full), (key) => {
+				if (!key) return step(i + 1);
+				return then(this.#readGuestFile(full), (bytes) => {
+					if (!bytes) return step(i + 1);
+					const meta = parseDylink(bytes);
+					if (!meta) throw new Error(`"${full}" is not a valid wasm dylink.0 shared object`);
+					const module = new WebAssembly.Module(bytes as BufferSource);
+					this.#port.post({ t: "dso-put", key, module, meta, bytes: bytes.length });
+					return { path: full, module, meta };
+				});
+			});
+		};
+		return step(0);
+	}
+
+	#jitCleanup(): void {
+		if (this.#table) {
+			const isTable64 = typeof (this.#table.length as number | bigint) === "bigint";
+			for (const [slot, orig] of this.#jitOriginals) {
+				try {
+					(this.#table.set as (i: number | bigint, v: unknown) => void)(isTable64 ? BigInt(slot) : slot, orig);
+				} catch {}
+			}
+		}
+		this.#jitOriginals.clear();
+		this.#jitLive.clear();
+		this.#table = undefined;
+	}
+
+	#jitCompile(ptr: number, len: number, slot: number, flags: number): number {
+		const table = this.#table, mem = this.memory;
+		if (!table || !mem || slot < 0 || slot >= Number(table.length) || len <= 0 || len > (16 << 20)) return -1;
+		if (this.#jitRetained >= 2048) return -3;
+		if (this.#jitRetained >= 256) {
+			try {
+				new ArrayBuffer(64 << 20);
+			} catch {}
+		}
+		try {
+			const bytes = this.#u8.slice(ptr, ptr + len);
+			const mod = new WebAssembly.Module(bytes);
+			const inst = new WebAssembly.Instance(mod, { env: { memory: mem, table } });
+			const fn = inst.exports.f;
+			if (typeof fn !== "function") return -2;
+			if (!this.#jitOriginals.has(slot)) this.#jitOriginals.set(slot, table.get(slot));
+			const prev = this.#jitLive.get(slot);
+			if (prev && this.#jitFin) {
+				this.#jitRetained++;
+				this.#jitFin.register(prev, 0);
+			}
+			this.#jitLive.set(slot, mod);
+			table.set(slot, fn);
+			if (flags & 1) {
+				try {
+					(fn as (...a: number[]) => number)(0, 0, 0, 0, 0, 0);
+				} catch {}
+			}
+			return 0;
+		} catch {
+			return -2;
+		}
+	}
+
+	/** Compile a wasm64 child module on the shared memory64 + growable table64, returning its table64 slot (0n on error). */
+	#jitCompile64(ptr: bigint, len: bigint): bigint {
+		const table = this.#table, mem = this.memory;
+		const p = Number(ptr) >>> 0, l = Number(len) >>> 0;
+		if (!table || !mem || l <= 0 || l > (16 << 20)) return 0n;
+		if (this.#jitRetained >= 4096) return 0n;
+		try {
+			const bytes = this.#u8.slice(p, p + l);
+			const mod = new WebAssembly.Module(bytes);
+			const inst = new WebAssembly.Instance(mod, { env: { memory: mem, table } });
+			const fn = inst.exports.f;
+			if (typeof fn !== "function") return 0n;
+			const isTable64 = typeof (table.length as number | bigint) === "bigint";
+			const grow = table.grow as (delta: number | bigint, value?: unknown) => number | bigint;
+			const slot = Number(grow.call(table, isTable64 ? 1n : 1, fn));
+			this.#jitOriginals.set(slot, null);
+			this.#jitLive.set(slot, mod);
+			return BigInt(slot);
+		} catch (e) {
+			this.#port.post({ t: "log", msg: `[kw_jit64] compile failed: ${(e as Error)?.message ?? e}` });
+			return 0n;
+		}
+	}
+
+	#jitFree(slot: number): void {
+		const table = this.#table;
+		const isTable64 = table ? typeof (table.length as number | bigint) === "bigint" : false;
+		const orig = this.#jitOriginals.get(slot);
+		if (table && orig !== undefined) {
+			try {
+				(table.set as (i: number | bigint, v: unknown) => void)(isTable64 ? BigInt(slot) : slot, orig);
+			} catch {}
+		}
+		const prev = this.#jitLive.get(slot);
+		if (prev) {
+			this.#jitLive.delete(slot);
+			if (this.#jitFin) {
+				this.#jitRetained++;
+				this.#jitFin.register(prev, 0);
+			}
 		}
 	}
 
@@ -568,15 +1056,14 @@ class Program {
 	 * the payload (a write's data, views of the program's memory), copied
 	 * once, into the channel or the frame.
 	 */
-	#call(op: number, req: Enc, tail?: Uint8Array[]): Maybe<Reply> {
+	#callRaw(op: number, req: Enc, tail?: Uint8Array[]): Maybe<Reply> {
 		const toReply = (body: Uint8Array): Reply => {
 			const err = new DataView(body.buffer, body.byteOffset, body.byteLength).getInt32(0, true);
-			return { err: err ? wasiErrno(err) : 0, data: body.subarray(4) };
+			return { err, data: body.subarray(4) };
 		};
 		const ch = this.#ch, ctl = this.#ctl;
 		if (!ch || !ctl) {
 			if (tail) for (const t of tail) req.bytes(t);
-			// The Enc's buffer goes with the message: this request is its only use.
 			const frame = req.frame(op);
 			return new Promise<Uint8Array>((resolve) => {
 				this.#pending = resolve;
@@ -585,7 +1072,7 @@ class Program {
 		}
 		const more = tail ? tail.reduce((n, t) => n + t.length, 0) : 0;
 		const head = req.frame(op, more);
-		if (!channelRoom(ch, head.length + more)) return { err: E.NAMETOOLONG, data: new Uint8Array() };
+		if (!channelRoom(ch, head.length + more)) return { err: 36, data: new Uint8Array() }; // ENAMETOOLONG
 		const area = new Uint8Array(ch, CH_DATA, head.length + more);
 		area.set(head);
 		if (tail) {
@@ -605,6 +1092,9 @@ class Program {
 		}
 		for (let rep; (rep = Atomics.load(ctl, CH_REP)) !== seq;) Atomics.wait(ctl, CH_REP, rep);
 		return toReply(new Uint8Array(ch, CH_DATA, Atomics.load(ctl, CH_LEN)));
+	}
+	#call(op: number, req: Enc, tail?: Uint8Array[]): Maybe<Reply> {
+		return then(this.#callRaw(op, req, tail), (r) => ({ err: r.err ? wasiErrno(r.err) : 0, data: r.data }));
 	}
 	/** Sleep `ms` (poll_oneoff with only clocks). */
 	#sleep(ms: number): Maybe<void> {
@@ -1041,8 +1531,299 @@ class Program {
 				throw new ProcExit(code);
 			},
 		};
+		const kwPosix: Record<string, (...a: any[]) => Maybe<number>> = {
+			getcwd: (buf: number, cap: number) =>
+				then(this.#callRaw(R_GETCWD, new Enc()), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length + 1 > cap) return -34; // ERANGE
+					this.#u8.set(r.data, buf);
+					this.#u8[buf + r.data.length] = 0;
+					return r.data.length;
+				}),
+			chdir: (path: number, plen: number) =>
+				then(this.#callRaw(R_CHDIR, new Enc().bytes(this.#bytes(path, plen))), (r) => -r.err),
+			getids: (outPtr: number) =>
+				then(this.#callRaw(R_GETIDS, new Enc()), (r) => {
+					if (r.err) return -r.err;
+					this.#u8.set(r.data.subarray(0, 24), outPtr);
+					return 0;
+				}),
+			read_file: (path: number, plen: number, buf: number, cap: number, outTotal: number) =>
+				then(this.#callRaw(R_READFILE, new Enc().u32(cap).bytes(this.#bytes(path, plen))), (r) => {
+					if (r.err) return -r.err;
+					const total = this.#u32(r);
+					if (outTotal) this.#dv.setUint32(outTotal, total, true);
+					const data = r.data.subarray(4);
+					const take = Math.min(cap, data.length);
+					this.#u8.set(data.subarray(0, take), buf);
+					return take;
+				}),
+			write_file: (path: number, plen: number, data: number, dlen: number, flags: number, mode: number) =>
+				then(this.#callRaw(R_WRITEFILE, new Enc().u32(flags).u32(mode).str(this.#bytes(path, plen)), [this.#u8.subarray(data, data + dlen)]), (r) =>
+					r.err ? -r.err : this.#u32(r)),
+			stat_path: (path: number, plen: number, follow: number, outPtr: number) =>
+				then(this.#callRaw(R_STATPATH, new Enc().u32(follow).bytes(this.#bytes(path, plen))), (r) => {
+					if (r.err) return -r.err;
+					this.#u8.set(r.data.subarray(0, 60), outPtr);
+					return 0;
+				}),
+			realpath: (path: number, plen: number, buf: number, cap: number) =>
+				then(this.#callRaw(R_REALPATH, new Enc().bytes(this.#bytes(path, plen))), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length + 1 > cap) return -34;
+					this.#u8.set(r.data, buf);
+					this.#u8[buf + r.data.length] = 0;
+					return r.data.length;
+				}),
+			readdir_path: (path: number, plen: number, buf: number, cap: number) =>
+				then(this.#callRaw(R_READDIR_PATH, new Enc().bytes(this.#bytes(path, plen))), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length > cap) return -34;
+					this.#u8.set(r.data, buf);
+					return r.data.length;
+				}),
+			open_path: (path: number, plen: number, flags: number, mode: number) =>
+				then(this.#callRaw(R_OPEN_PATH, new Enc().u32(flags).u32(mode).bytes(this.#bytes(path, plen))), (r) =>
+					r.err ? -r.err : this.#u32(r)),
+			mkdir_path: (path: number, plen: number, mode: number, rec: number) =>
+				then(this.#callRaw(R_MKDIR_PATH, new Enc().u32(mode).u32(rec).bytes(this.#bytes(path, plen))), (r) => -r.err),
+			rm_path: (path: number, plen: number, flags: number) =>
+				then(this.#callRaw(R_RM_PATH, new Enc().u32(flags).bytes(this.#bytes(path, plen))), (r) => -r.err),
+			rename_path: (op: number, ol: number, np: number, nl: number) =>
+				then(this.#callRaw(R_RENAME_PATH, new Enc().str(this.#bytes(op, ol)).str(this.#bytes(np, nl))), (r) => -r.err),
+			symlink_path: (tp: number, tl: number, lp: number, ll: number) =>
+				then(this.#callRaw(R_SYMLINK_PATH, new Enc().str(this.#bytes(tp, tl)).str(this.#bytes(lp, ll))), (r) => -r.err),
+			readlink_path: (path: number, plen: number, buf: number, cap: number) =>
+				then(this.#callRaw(R_READLINK_PATH, new Enc().bytes(this.#bytes(path, plen))), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length + 1 > cap) return -34;
+					this.#u8.set(r.data, buf);
+					this.#u8[buf + r.data.length] = 0;
+					return r.data.length;
+				}),
+			chmod_path: (path: number, plen: number, mode: number) =>
+				then(this.#callRaw(R_CHMOD, new Enc().u32(mode).bytes(this.#bytes(path, plen))), (r) => -r.err),
+			access_path: (path: number, plen: number, mode: number) =>
+				then(this.#callRaw(R_ACCESS, new Enc().u32(mode).bytes(this.#bytes(path, plen))), (r) => -r.err),
+			mkdtemp: (path: number, plen: number, buf: number, cap: number) =>
+				then(this.#callRaw(R_MKDTEMP, new Enc().bytes(this.#bytes(path, plen))), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length + 1 > cap) return -34;
+					this.#u8.set(r.data, buf);
+					this.#u8[buf + r.data.length] = 0;
+					return r.data.length;
+				}),
+			pipe2: (outPtr: number, flags: number) =>
+				then(this.#callRaw(R_PIPE2, new Enc().u32(flags)), (r) => {
+					if (r.err) return -r.err;
+					this.#u8.set(r.data.subarray(0, 8), outPtr);
+					return 0;
+				}),
+			dup2: (a: number, b: number) =>
+				then(this.#callRaw(R_DUP2, new Enc().u32(a).u32(b)), (r) => r.err ? -r.err : this.#u32(r)),
+			poll: (fdsPtr: number, nfds: number, timeoutMs: number) => {
+				if (nfds === 0) {
+					if (timeoutMs > 0) return then(this.#sleep(timeoutMs), () => 0);
+					return 0;
+				}
+				const dv = this.#dv;
+				const req = new Enc().u32(timeoutMs).u32(nfds);
+				for (let i = 0; i < nfds; i++) {
+					req.u32(dv.getInt32(fdsPtr + i * 12, true));
+					req.u32(dv.getInt32(fdsPtr + i * 12 + 4, true));
+				}
+				return then(this.#callRaw(R_POLL, req), (r) => {
+					if (r.err) return -r.err;
+					const rv = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+					const outDv = this.#dv;
+					let ready = 0;
+					for (let i = 0; i < nfds; i++) {
+						const ev = rv.getUint32(i * 4, true);
+						outDv.setInt32(fdsPtr + i * 12 + 8, ev, true);
+						if (ev) ready++;
+					}
+					return ready;
+				});
+			},
+			sock_open: (dom: number, typ: number, proto: number) =>
+				then(this.#callRaw(R_SOCK_OPEN, new Enc().u32(dom).u32(typ).u32(proto)), (r) => r.err ? -r.err : this.#u32(r)),
+			sock_connect: (fd: number, fam: number, port: number, addr: number, alen: number) =>
+				then(this.#callRaw(R_SOCK_CONNECT, new Enc().u32(fd).u32(((port & 0xffff) << 16) | (fam & 0xffff)).bytes(this.#bytes(addr, alen))), (r) => -r.err),
+			sock_bind: (fd: number, fam: number, port: number, addr: number, alen: number) =>
+				then(this.#callRaw(R_SOCK_BIND, new Enc().u32(fd).u32(((port & 0xffff) << 16) | (fam & 0xffff)).bytes(this.#bytes(addr, alen))), (r) => -r.err),
+			sock_listen: (fd: number, backlog: number) =>
+				then(this.#callRaw(R_SOCK_LISTEN, new Enc().u32(fd).u32(backlog)), (r) => -r.err),
+			sock_accept: (fd: number, flags: number, outPeer: number, cap: number) =>
+				then(this.#callRaw(R_SOCK_ACCEPT_PEER, new Enc().u32(fd).u32(flags)), (r) => {
+					if (r.err) return -r.err;
+					const nfd = this.#u32(r);
+					const peer = r.data.subarray(4);
+					if (outPeer && cap > 0) this.#u8.set(peer.subarray(0, Math.min(cap, peer.length)), outPeer);
+					return nfd;
+				}),
+			sock_name: (fd: number, peer: number, outPtr: number, cap: number) =>
+				then(this.#callRaw(R_SOCK_GETSOCKNAME, new Enc().u32(fd).u32(peer)), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length > cap) return -34;
+					this.#u8.set(r.data, outPtr);
+					return r.data.length;
+				}),
+			dns_lookup: (fam: number, host: number, hlen: number, outPtr: number, cap: number) =>
+				then(this.#callRaw(R_DNS_LOOKUP, new Enc().u32(fam).bytes(this.#bytes(host, hlen))), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length > cap) return -34;
+					this.#u8.set(r.data, outPtr);
+					return r.data.length;
+				}),
+			proc_spawn: (specPtr: number, specLen: number, outRes: number) =>
+				then(this.#callRaw(R_PROC_SPAWN, new Enc(), [this.#u8.subarray(specPtr, specPtr + specLen)]), (r) => {
+					if (r.err) return -r.err;
+					this.#u8.set(r.data.subarray(0, 16), outRes);
+					return 0;
+				}),
+			proc_waitpid: (pid: number, flags: number, outStatus: number) =>
+				then(this.#callRaw(R_PROC_WAITPID, new Enc().u32(pid).u32(flags)), (r) => {
+					if (r.err) return -r.err;
+					const rv = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+					const got = rv.getInt32(0, true);
+					if (outStatus) this.#dv.setInt32(outStatus, rv.getInt32(4, true), true);
+					return got;
+				}),
+			proc_kill: (pid: number, sig: number) =>
+				then(this.#callRaw(R_PROC_KILL, new Enc().u32(pid).u32(sig)), (r) => -r.err),
+			tty_winsize: (fd: number, outPtr: number) =>
+				then(this.#callRaw(R_TTY_WINSIZE, new Enc().u32(fd)), (r) => {
+					if (r.err) return -r.err;
+					this.#dv.setUint32(outPtr, this.#u32(r), true);
+					return 0;
+				}),
+			uname: (outPtr: number, cap: number) =>
+				then(this.#callRaw(R_UNAME, new Enc()), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length > cap) return -34;
+					this.#u8.set(r.data, outPtr);
+					return r.data.length;
+				}),
+			fd_read: (fd: number, buf: number, len: number) =>
+				then(this.#callRaw(R_READ, new Enc().u32(fd).u32(Math.min(len, MAX_IO))), (r) => {
+					if (r.err) return -r.err;
+					this.#u8.set(r.data, buf);
+					return r.data.length;
+				}),
+			fd_write: (fd: number, buf: number, len: number) =>
+				then(this.#callRaw(R_WRITE, new Enc().u32(fd), [this.#u8.subarray(buf, buf + Math.min(len, MAX_IO))]), (r) =>
+					r.err ? -r.err : this.#u32(r)),
+			fd_close: (fd: number) =>
+				then(this.#callRaw(R_CLOSE, new Enc().u32(fd)), (r) => -r.err),
+			fd_set_nonblock: (fd: number, nb: number) =>
+				then(this.#callRaw(R_SETFL, new Enc().u32(fd).u32(nb ? O_NONBLOCK : 0)), (r) => -r.err),
+		};
+
+		const hostOp = (op: number, req: Enc, tail?: Uint8Array[]): Maybe<Reply> => {
+			if (this.#ch) return this.#callRaw(op, req, tail);
+			if (tail) for (const t of tail) req.bytes(t);
+			const payload = req.frame(op).subarray(8);
+			return (op === H_CRYPTO ? runHostCrypto(payload) : runHostZlib(payload));
+		};
+		const kwCrypto: Record<string, (...a: any[]) => Maybe<number>> = {
+			digest: (alg: number, inPtr: number, inLen: number, outPtr: number, outCap: number) =>
+				then(hostOp(H_CRYPTO, new Enc().u32(0).u32(alg), [this.#u8.subarray(inPtr, inPtr + inLen)]), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length > outCap) return -34;
+					this.#u8.set(r.data, outPtr);
+					return r.data.length;
+				}),
+			hmac: (alg: number, kPtr: number, kLen: number, inPtr: number, inLen: number, outPtr: number, outCap: number) =>
+				then(hostOp(H_CRYPTO, new Enc().u32(1).u32(alg).u32(kLen), [this.#u8.subarray(kPtr, kPtr + kLen), this.#u8.subarray(inPtr, inPtr + inLen)]), (r) => {
+					if (r.err) return -r.err;
+					if (r.data.length > outCap) return -34;
+					this.#u8.set(r.data, outPtr);
+					return r.data.length;
+				}),
+			random: (buf: number, len: number) => {
+				const u8 = this.#u8;
+				const shared = typeof SharedArrayBuffer !== "undefined" && u8.buffer instanceof SharedArrayBuffer;
+				for (let at = 0; at < len; at += 65536) {
+					const part = u8.subarray(buf + at, buf + Math.min(len, at + 65536));
+					if (shared) part.set(crypto.getRandomValues(new Uint8Array(part.length)));
+					else crypto.getRandomValues(part);
+				}
+				return len;
+			},
+		};
+		const kwZlib: Record<string, (...a: any[]) => Maybe<number>> = {
+			transform: (mode: number, inPtr: number, inLen: number, outPtr: number, outCap: number, outTotal: number) =>
+				then(hostOp(H_ZLIB, new Enc().u32(mode), [this.#u8.subarray(inPtr, inPtr + inLen)]), (r) => {
+					if (r.err) return -r.err;
+					if (outTotal) this.#dv.setUint32(outTotal, r.data.length, true);
+					if (r.data.length > outCap) return -34;
+					this.#u8.set(r.data, outPtr);
+					return r.data.length;
+				}),
+		};
+		const kwJit: Record<string, (...a: any[]) => number | bigint | void> = {
+			caps: () => (this.#table ? (probeJitCaps() | (this.#memory64 ? 0x10 : 0)) : 0),
+			mem_max: () => this.#memoryMax,
+			compile: (ptr: number, len: number, slot: number, flags: number) => this.#jitCompile(ptr, len, slot, flags),
+			compile64: (ptr: bigint, len: bigint) => this.#jitCompile64(ptr, len),
+			free: (slot: number | bigint) => this.#jitFree(Number(slot)),
+		};
+
 		const out: Record<string, Record<string, unknown>> = {};
+		let waliAdded = false;
 		for (const imp of WebAssembly.Module.imports(module)) {
+			if (imp.module === "wali" && imp.kind === "function") {
+				if (!waliAdded) {
+					waliAdded = true;
+					out.wali = createWaliImports({
+						args: this.#args,
+						env: this.#env,
+						sharedChannel: !!this.#ch,
+						memory64: this.#memory64,
+						memState: this.#waliMem ?? new ArrayBuffer(WALI_MEM_BYTES),
+						dylink: this.#dylink ? {
+							dlopen: (path, flags) => then(
+								this.#dylink!.dlopen(
+									path,
+									flags,
+									(spec, dirs) => this.#loadDsoDirect(spec, dirs),
+									(m) => this.imports(m) as Record<string, Record<string, WebAssembly.ImportValue>>,
+								),
+								(handle) => {
+									if (handle > 0n) {
+										this.#port.post({ t: "dylink-state", state: this.#dylink!.exportThreadState() });
+									}
+									return handle;
+								},
+							),
+							dlsym: (handle, name) => this.#dylink!.dlsym(handle, name),
+							dlclose: (handle) => this.#dylink!.dlclose(handle),
+							dlerror: () => this.#dylink!.dlerror(),
+							runCtors: () => this.#dylink!.runPendingCtors(),
+						} : undefined,
+						memory: () => this.memory!,
+						callRaw: (op, req, tail) => this.#callRaw(op, req, tail),
+						sleep: (ms) => this.#sleep(ms),
+						clockNow: (clk) => {
+							if (clk === 0 || clk === 5) return this.#now(0);
+							if (clk === 1 || clk === 4 || clk === 6 || clk === 7) return this.#now(1);
+							if (clk === 2) return this.#now(2);
+							if (clk === 3) return this.#now(3);
+							return undefined;
+						},
+						clockRes: (clk) => (clk === 2 || clk === 3) && threadCpuUs ? 1000n : nowResolution(),
+						exit: (code) => { throw new ProcExit(code); },
+						threadExit: this.#isThread ? (() => { throw new ThreadExit(); }) : undefined,
+						spawnThread: (arg) => {
+							if (!this.#ch) return -95; // -EOPNOTSUPP
+							const r = this.#callRaw(R_SPAWN, new Enc().u32(arg)) as Reply;
+							return r.err ? -r.err : this.#u32(r) | 0;
+						},
+						log: (msg) => this.#port.post({ t: "log", msg }),
+					}, module);
+				}
+				continue;
+			}
 			if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") {
 				(out[imp.module] ??= {})[imp.name] = this.memory;
 				continue;
@@ -1054,6 +1835,20 @@ class Program {
 					const r = this.#call(R_SPAWN, new Enc().u32(arg)) as Reply;
 					return r.err ? -r.err : this.#u32(r) | 0;
 				};
+				continue;
+			}
+			if (imp.kind === "function" && imp.module === "kw_jit") {
+				const fn = kwJit[imp.name];
+				(out[imp.module] ??= {})[imp.name] = fn ?? (() => -38);
+				continue;
+			}
+			if (imp.kind === "function" && (imp.module === "kw_posix" || imp.module === "kw_crypto" || imp.module === "kw_zlib")) {
+				const tab = imp.module === "kw_posix" ? kwPosix : imp.module === "kw_crypto" ? kwCrypto : kwZlib;
+				const fn = tab[imp.name];
+				const ns = (out[imp.module] ??= {});
+				if (!fn) ns[imp.name] = () => -38;
+				else if (imp.module === "kw_crypto" && imp.name === "random") ns[imp.name] = fn;
+				else ns[imp.name] = this.#ch ? fn : new WebAssembly.Suspending(fn as (...a: any[]) => Promise<number>);
 				continue;
 			}
 			if (!WASI_MODULES.includes(imp.module) || imp.kind !== "function") continue;

@@ -243,8 +243,13 @@ export const DEFAULT_DISTRO = DISTROS_OFFERED.find((d) => d.name === "debian")?.
  * from a CORS-enabled mirror with the same paths under the base: Debian's
  * apt sources. ?routes=0 turns them off.
  */
+const envDebMirror = import.meta.env?.VITE_DEB_MIRROR as string | undefined;
+const debMirrorBase = envDebMirror
+	? (envDebMirror.startsWith("/") && typeof location !== "undefined" ? `${location.origin}${envDebMirror}` : envDebMirror)
+	: "https://mirror.unkernel.dev/deb";
+
 export const DEFAULT_ROUTES: Readonly<Record<string, string>> = Object.freeze({
-	"deb.debian.org": "https://mirror.unkernel.dev/deb",
+	"deb.debian.org": debMirrorBase,
 	// The mirror's other paths, under its own name: /github/OWNER/REPO/releases/download/TAG/ASSET
 	// (llama.cpp's and Ollama's) and /ollama/v2/library/NAME/{manifests/TAG,blobs/sha256:HEX}
 	// (Ollama's registry), which the llama.cpp and Ollama apps' scripts ask first (apps/agents), and
