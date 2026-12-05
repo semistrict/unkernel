@@ -11,7 +11,7 @@
 # distros.json (guest/build.sh distro).
 # ./setup.sh at the repository root checks the prerequisites and runs `all`.
 #
-#   kernel/build.sh [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|patches|all]  (default: all)
+#   kernel/build.sh [toolchain|binaryen|kernel|smp|dax|lower|datadisk|base|distro|stats|patches|all]  (default: all)
 #
 # `patches` exports the commits of the kernel tree ($KSRC, what it has
 # checked out) on $LINUX_BASE to kernel/patches/linux
@@ -129,6 +129,7 @@ kout="${KOUT:-$build/kernel}"
 base_out="$(realpath -m "${KW_BASE_OUT:-$build/initramfs}")"
 distro_out="$(realpath -m "${KW_DISTRO_OUT:-$build/distro}")"
 kout_smp="${KOUT_SMP:-$build/kernel-smp}"
+kout_dax="${KOUT_DAX:-$build/kernel-dax}"
 toolchain="$vendor/toolchain/bin"
 
 need_clang() {
@@ -336,6 +337,9 @@ build_kernel() {
 	if [ "$variant" = smp ]; then
 		out="$kout_smp"
 		frags+=(kw_smp.config)
+	elif [ "$variant" = dax ]; then
+		out="$kout_dax"
+		frags+=(kw_dax.config)
 	fi
 	[ -x "$toolchain/wasm-ld" ] || build_toolchain
 	prepare_kernel_tree
@@ -358,7 +362,9 @@ build_kernel() {
 	fi
 	"${make_cmd[@]}" -j"$jobs" vmlinux
 	echo "kernel ($variant): $out/vmlinux"
-	lower_kernel "$out"
+	if [ "$variant" != dax ]; then
+		lower_kernel "$out"
+	fi
 }
 
 # Binaryen release binaries (wasm-opt) into vendor/toolchain/binaryen.
@@ -546,6 +552,7 @@ toolchain) build_toolchain ;;
 binaryen) fetch_binaryen ;;
 kernel) build_kernel up; refresh_bundle ;;
 smp) build_kernel smp; refresh_bundle ;;
+dax) build_kernel dax ;;
 lower)
 	lower_kernel "$kout"
 	if [ -f "$kout_smp/vmlinux" ]; then lower_kernel "$kout_smp"; fi
@@ -571,5 +578,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|kernel|smp|dax|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
 esac

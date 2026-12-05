@@ -12,6 +12,7 @@ import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import type { BlockDevice } from "./core/block.ts";
+import type { DaxDevice } from "./core/dax.ts";
 import type { DiskSpec, NetSpec } from "./core/devices.ts";
 import type { TailscaleEvent } from "./core/tailscale/client.ts";
 import type { DisplayMode } from "./core/display.ts";
@@ -32,7 +33,7 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 // 2026-11-22). Not in the SDK: only this entry turns it on.
 nodeModule.enableCompileCache?.();
 const {
-	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
+	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, FileDaxDisk, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
@@ -311,6 +312,7 @@ const flag = (name: string) => args.includes(`--${name}`);
 
 const positional = args[0] && !args[0].startsWith("--") ? args[0] : undefined;
 const diskSpecs = args.flatMap((a, i) => (a === "--disk" ? [args[i + 1]!] : []));
+const daxSpecs = args.flatMap((a, i) => (a === "--dax" ? [args[i + 1]!] : []));
 const initrdArg = opt("initrd");
 const appendArg = opt("append");
 const restorePath = opt("restore");
@@ -480,6 +482,23 @@ process.stderr.write(`[host] kernel ${rel(kernelPath)}, initrd ${useBundle ? "bu
 // Inline the disks are opened here; with --worker they cross as specs and the worker opens them.
 const disks: BlockDevice[] = [];
 const diskSpecsOut: DiskSpec[] = [];
+const daxDisks: DaxDevice[] = [];
+if (daxSpecs.length && worker) {
+	process.stderr.write("[host] --dax is not supported in worker mode (--worker / --cpus > 1)\n");
+	process.exit(1);
+}
+for (const rawSpec of daxSpecs) {
+	const ro = rawSpec.endsWith(":ro") && !existsSync(rawSpec);
+	const body = ro ? rawSpec.slice(0, -3) : rawSpec;
+	let filePath = body;
+	let windowLen: number | undefined;
+	const winMatch = !existsSync(body) ? /^(.+):(\d+)[mM]$/.exec(body) : null;
+	if (winMatch) {
+		filePath = winMatch[1]!;
+		windowLen = Number(winMatch[2]) * 1024 * 1024;
+	}
+	daxDisks.push(new FileDaxDisk(filePath, { readOnly: ro, windowLen }));
+}
 // IMG:ro is IMG read-only (unless a file of that whole name exists).
 const addDisk = async (arg: string) => {
 	const ro = arg.endsWith(":ro") && !existsSync(arg);
@@ -694,7 +713,7 @@ try {
 		shared: workerTransport === "messages" ? false : workerTransport === "shared" ? true : undefined,
 		transferRestore: true,
 	})
-		: await createKernelOn(nodePlatform(bundledKernelUrl), { ...common, disks, net: net ?? netSpec });
+		: await createKernelOn(nodePlatform(bundledKernelUrl), { ...common, disks, dax: daxDisks.length ? daxDisks : undefined, net: net ?? netSpec });
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });

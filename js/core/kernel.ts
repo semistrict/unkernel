@@ -33,6 +33,7 @@
 // transport (KernelConfig.consoleRing) and by this host otherwise.
 
 import { BlockHost, type BlockDevice, type DiskSnapshotState } from "./block.ts";
+import { DAX_REQUIRED_IMPORTS, DaxHost, type DaxDevice } from "./dax.ts";
 import { ConsoleRing, ConsoleRingReader, newConsoleRing, type ConsoleFull } from "./console-ring.ts";
 import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit, type CpuLimit, type CpuLimitReason, type CpuMessage } from "./cpu.ts";
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
@@ -45,7 +46,7 @@ import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
 import { IRQ_USB, UsbDevice } from "./usb.ts";
-import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDaxMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import { SMP_PATCH_SECTION } from "./kpatch.ts";
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
@@ -158,6 +159,8 @@ export interface KernelConfig {
 	onStage?: (stage: BootStage, detail?: MemoryStage | ExitResult) => void;
 	/** kwblk disks: /dev/wda, wdb, ... */
 	disks?: BlockDevice[];
+	/** kwdax DAX-backed block devices inside memory64 linear memory: /dev/kwdax0, ... */
+	dax?: DaxDevice[];
 	/** kwnet device; without one the guest has no network interface. */
 	net?: NetDevice;
 	/**
@@ -326,6 +329,84 @@ function moduleIsSharedMemory(module: WebAssembly.Module): boolean {
 	return moduleFeature(module, "atomics") ?? false;
 }
 
+const COMMAND_LINE_SIZE = 512;
+const MIN_KERNEL_RAM_BYTES = 16 * 1024 * 1024;
+
+function parseLinuxMemSize(raw: string): number | null {
+	const m = /^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgGtTpPeE])?$/.exec(raw);
+	if (!m) return null;
+	const numStr = m[1]!;
+	const base = numStr.startsWith("0x") || numStr.startsWith("0X") ? 16 : numStr.startsWith("0") && numStr.length > 1 ? 8 : 10;
+	const n = Number.parseInt(numStr, base);
+	if (!Number.isFinite(n) || n <= 0) return null;
+	const suffix = m[2]?.toLowerCase();
+	const shift = suffix === "k" ? 10 : suffix === "m" ? 20 : suffix === "g" ? 30 : suffix === "t" ? 40 : suffix === "p" ? 50 : suffix === "e" ? 60 : 0;
+	const bytes = n * (2 ** shift);
+	return Number.isSafeInteger(bytes) ? bytes : null;
+}
+
+/**
+ * Split a Linux command line into kernel-visible tokens before standalone `--`,
+ * mirroring Linux's `next_arg()` double-quote handling (whitespace inside `"`
+ * stays in the token; surrounding `"` are stripped).
+ */
+function splitLinuxKernelArgs(cmdline: string): Array<{ text: string; hadQuotes: boolean }> {
+	const out: Array<{ text: string; hadQuotes: boolean }> = [];
+	let i = 0;
+	const n = cmdline.length;
+	while (i < n) {
+		while (i < n && /\s/.test(cmdline[i]!)) i++;
+		if (i >= n) break;
+		let tok = "";
+		let inQuote = false;
+		let hadQuotes = false;
+		while (i < n && (inQuote || !/\s/.test(cmdline[i]!))) {
+			const ch = cmdline[i++]!;
+			if (ch === "\"") {
+				inQuote = !inQuote;
+				hadQuotes = true;
+			} else {
+				tok += ch;
+			}
+		}
+		if (tok === "--" && !hadQuotes) break;
+		out.push({ text: tok, hadQuotes });
+	}
+	return out;
+}
+
+/**
+ * Ensure the Linux kernel's RAM ceiling stays within `ramBytes` when DAX
+ * windows live above guest RAM: parse kernel-visible arguments with Linux
+ * quoting rules, reject any user-supplied `mem=` token before `--` that is
+ * quoted, invalid, too small (< 16 MiB), or exceeds `ramBytes`, prepend
+ * `mem=<K>K` at the front so neither `--` nor truncation can drop it, and
+ * enforce `COMMAND_LINE_SIZE`.
+ */
+export function applyDaxMemLimit(cmdline: string, ramBytes: number): string {
+	const trimmed = cmdline.trim();
+	for (const { text: tok, hadQuotes } of splitLinuxKernelArgs(trimmed)) {
+		if (!tok.startsWith("mem=")) continue;
+		const raw = tok.slice(4);
+		if (hadQuotes) {
+			throw new RangeError(`cmdline quoted mem=${raw} is not allowed with DAX`);
+		}
+		const parsed = parseLinuxMemSize(raw);
+		if (parsed === null || parsed > ramBytes) {
+			throw new RangeError(`cmdline mem=${raw} exceeds allocated guest RAM (${ramBytes} bytes)`);
+		}
+		if (parsed < MIN_KERNEL_RAM_BYTES) {
+			throw new RangeError(`cmdline mem=${raw} is below minimum guest RAM (${MIN_KERNEL_RAM_BYTES} bytes)`);
+		}
+	}
+	const prefix = `mem=${Math.floor(ramBytes / 1024)}K`;
+	const out = trimmed ? `${prefix} ${trimmed}` : prefix;
+	if (new TextEncoder().encode(out).byteLength >= COMMAND_LINE_SIZE) {
+		throw new RangeError(`cmdline with ${prefix} exceeds arch/wasm COMMAND_LINE_SIZE (${COMMAND_LINE_SIZE})`);
+	}
+	return out;
+}
+
 /**
  * The root file system, command line and data disk template bundled into
  * the module by kernel/tools/bundle.mjs (custom sections "unkernel.initrd",
@@ -386,6 +467,8 @@ export class Kernel {
 	result: ExitResult | undefined;
 	stats: KernelStats;
 	block: BlockHost;
+	/** kwdax's host side (dax.ts): DAX windows at >= 4 GiB in memory64 linear memory. */
+	dax: DaxHost;
 	/** kwemu's JIT host (kw_host_jit_* imports); counters in jit.stats. */
 	jit: JitHost;
 	netRx: Uint8Array[];
@@ -412,6 +495,8 @@ export class Kernel {
 	/** kwusb's kernel end (usb.ts): the URBs in flight, their completions and the port status; the devices are UsbHost's. */
 	usb: UsbDevice;
 	memory!: WebAssembly.Memory;
+	/** Guest RAM bytes (below 4 GiB; equals memory.buffer.byteLength unless DAX windows sit above it). */
+	ramBytes = 0;
 	memory64 = false;
 	/** The module imports a shared memory (a kernel linked with --shared-memory). */
 	sharedMemory = false;
@@ -504,6 +589,7 @@ export class Kernel {
 		}));
 		this.stats = { switches: 0, idles: 0, yields: 0 };
 		this.block = new BlockHost(this, opts.disks ?? []);
+		this.dax = new DaxHost(this, opts.dax ?? []);
 		const smp = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start");
 		const cpus = Math.max(1, Math.floor(opts.cpus ?? 1));
 		let limit: CpuLimitReason | undefined;
@@ -556,6 +642,7 @@ export class Kernel {
 		void this.exited.then(() => {
 			this.vsock.close();
 			this.shm.close();
+			this.dax.close();
 			for (const c of this.secondaries) c.terminate();
 		});
 		this.exports = undefined;
@@ -872,14 +959,19 @@ export class Kernel {
 	 */
 	requestSync({ timeout = 3000 }: { timeout?: number } = {}): Promise<boolean> {
 		const disks = this.block.disks.filter((d) => d.persistent && typeof d.whenFlushed === "function");
-		if (!disks.length) return Promise.resolve(true);
+		const hasDax = this.dax.hasWritableCommit();
+		if (!disks.length && !hasDax) return Promise.resolve(true);
 		if (this.irqAddr === undefined || this.result) {
-			// Not running: nothing can become dirty; wait for saves in flight.
-			return Promise.all(disks.map((d) => d.saving?.catch(() => {}))).then(() => true);
+			// Not running: nothing can become dirty; wait for saves in flight and flush writable DAX devices.
+			return Promise.all([
+				...disks.map((d) => d.saving?.catch(() => {})),
+				hasDax ? this.dax.commitAll().then(() => true, () => false) : Promise.resolve(true),
+			]).then((r) => Boolean(r.at(-1)));
 		}
 		// Held at a snapshot point: the disks were sealed there and nothing has run since.
 		if (this.snapshotHeld && this.heldDurable) return this.heldDurable;
 		const marks = disks.map((d) => d.flushSeq ?? 0);
+		const daxMarks = hasDax ? this.dax.commitMarks() : [];
 		this.setIrqBits(1 << IRQ_SYNC);
 		this.wake();
 		return new Promise((resolve) => {
@@ -887,9 +979,12 @@ export class Kernel {
 				if (!this.result) this.clearIrqBits(1 << IRQ_SYNC);
 				resolve(false);
 			}, timeout);
-			void Promise.all(disks.map((d, i) => d.whenFlushed!(marks[i]!))).then(() => {
+			void Promise.all([
+				Promise.all(disks.map((d, i) => d.whenFlushed!(marks[i]!))).then(() => true),
+				this.dax.whenCommitted(daxMarks),
+			]).then(([blkOk, daxOk]) => {
 				clearTimeout(timer);
-				resolve(true);
+				resolve(blkOk && daxOk);
 			});
 		});
 	}
@@ -955,7 +1050,7 @@ export class Kernel {
 		// Overwrites the data segments that instantiation applied; the
 		// kernel then enters at kw_resume, never at _start.
 		const end = this.exports._end;
-		restoreSnapshotMemory(this.u8(), s.memory, end instanceof WebAssembly.Global ? Number(end.value) : undefined);
+		restoreSnapshotMemory(this.u8().subarray(0, this.ramBytes), s.memory, end instanceof WebAssembly.Global ? Number(end.value) : undefined);
 		// Requests raised before the snapshot are gone; a console of another
 		// size makes hvc_wasm read the new one.
 		const resized = !!this.consoleSize && this.consoleSize !== s.consoleSize;
@@ -985,6 +1080,7 @@ export class Kernel {
 		if (this.serial.enabled) d.serial = this.serial.probed ? this.serial.saveState() : null;
 		if (this.bluetooth.enabled) d.bluetooth = this.bluetooth.probed ? this.bluetooth.saveState() : null;
 		if (this.usb.enabled) d.usb = this.usb.probed ? this.usb.saveState() : null;
+		if (this.dax.enabled) d.dax = this.dax.saveGeometry();
 		return d;
 	}
 
@@ -1029,11 +1125,22 @@ export class Kernel {
 			return 0;
 		}
 		const busy = [this.block.inflight || this.block.done.length ? "block requests" : "",
+			this.dax.inflight || this.dax.done.length || this.dax.changedMask ? "dax requests" : "",
 			this.netRx.length ? "network frames" : "", this.vsock.blocker(),
 			this.shm.busy ? "shm requests" : "", this.virtio.blocker()].filter(Boolean);
 		if (busy.length) {
 			w.reject(new Error(`snapshot: ${busy.join(", ")} in flight`));
 			return -EBUSY;
+		}
+		// Preflight DAX snapshot support before sealing any block disks so an
+		// unsupported DAX device never leaves an in-flight block seal unobserved.
+		if (this.dax.enabled) {
+			try {
+				this.dax.checkSnapshotSupport();
+			} catch (e) {
+				w.reject(new Error(`snapshot: ${(e as Error).message}`));
+				return -EBUSY;
+			}
 		}
 		// The disks' content at this point (no request in flight) becomes
 		// durable; their next writes start a new generation.
@@ -1041,6 +1148,7 @@ export class Kernel {
 		try {
 			for (const d of this.block.disks) sealed.push(d.snapshotSeal!());
 		} catch (e) {
+			for (const s of sealed) s.done.catch(() => {});
 			w.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + sealed.length)}: ${(e as Error).message}`));
 			return -EBUSY;
 		}
@@ -1049,19 +1157,58 @@ export class Kernel {
 		pending.reduce((off, c) => (input.set(c, off), off + c.length), 0);
 		const snap: KernelSnapshot = {
 			version: 1, fingerprint: this.fingerprint, cpus: this.cpus, memory64: this.memory64,
-			...copySnapshotMemory(this.u8(), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0)),
+			...copySnapshotMemory(this.u8().subarray(0, this.ramBytes), freeBits ? this.u8().subarray(Number(freeMap), Number(freeMap) + Math.ceil(Number(freeBits) / 8)) : null, Number(freeBits ?? 0)),
 			monotonicMs: this.wasi.monotonicMs(),
 			consoleSize: this.consoleSize, input, disks: sealed.map((s) => s.state),
 			devices: this.saveDevices(),
 		};
+		// Freeze DAX resizes across the commit hold window once RAM & geometry are captured.
+		if (this.dax.enabled) this.snapshotHeld = true;
+		const daxDone = this.dax.enabled ? this.dax.commitAll() : null;
+		const durable = sealed.map((s) => s.done);
+		if (daxDone) durable.push(daxDone);
 		try {
 			this.onSnapshot?.(snap);
 		} catch {}
-		if (w.commit) return this.holdForCommit(w, snap, sealed.map((s) => s.done));
+		if (w.commit) return this.holdForCommit(w, snap, durable, daxDone);
+		// Hold the snapshot point until DAX commits finish so a resumed guest
+		// cannot mutate the live DAX window during an async commit, and record
+		// the post-commit DAX backing identity before resolving.
+		if (this.dax.enabled) return this.#holdForDaxCommit(w, snap, durable, daxDone!);
 		// The kernel ends at its next suspension point, before any task runs.
 		if (w.stop) this.stop({ reason: "stopped after a snapshot" });
-		Promise.all(sealed.map((s) => s.done)).then(() => w.resolve(snap),
+		Promise.all(durable).then(() => w.resolve(snap),
 			(e) => w.reject(new Error(`snapshot: saving a disk failed: ${(e as Error)?.message ?? e}`)));
+		return 0;
+	}
+
+	async #holdForDaxCommit(w: SnapshotWaiter, snap: KernelSnapshot, durable: Promise<void>[], daxDone: Promise<void>): Promise<number> {
+		this.snapshotHeld = true;
+		const heldAt = { wall: this.wallClock(), mono: performance.now() };
+		const settled = Promise.allSettled(durable);
+		const sealed = settled.then((results) => {
+			const bad = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+			if (bad) throw bad.reason;
+		});
+		this.heldDurable = sealed.then(() => true, () => false);
+		try {
+			await sealed;
+			snap.devices.dax = this.dax.saveState(true);
+		} catch (e) {
+			await daxDone.catch(() => {});
+			this.#leaveHold(heldAt);
+			w.reject(new Error(`snapshot: saving a disk failed: ${(e as Error)?.message ?? e}`));
+			return 0;
+		}
+		if (w.stop) {
+			this.snapshotHeld = false;
+			this.heldDurable = null;
+			this.stop({ reason: "stopped after a snapshot" });
+			w.resolve(snap);
+			return stackDropped();
+		}
+		this.#leaveHold(heldAt);
+		w.resolve(snap);
 		return 0;
 	}
 
@@ -1077,10 +1224,14 @@ export class Kernel {
 	 * stop. Host events meanwhile (frames, input, vsock packets, sync
 	 * requests) only queue or set IRQ bits, as while the kernel is busy.
 	 */
-	async holdForCommit(w: SnapshotWaiter, snap: KernelSnapshot, durable: Promise<void>[]): Promise<number> {
+	async holdForCommit(w: SnapshotWaiter, snap: KernelSnapshot, durable: Promise<void>[], daxDone: Promise<void> | null = null): Promise<number> {
 		this.snapshotHeld = true;
 		const heldAt = { wall: this.wallClock(), mono: performance.now() };
-		const sealed = Promise.all(durable);
+		const settled = Promise.allSettled(durable);
+		const sealed = settled.then((results) => {
+			const bad = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+			if (bad) throw bad.reason;
+		});
 		this.heldDurable = sealed.then(() => true, () => false);
 		const ac = new AbortController();
 		let timedOut = false;
@@ -1094,10 +1245,13 @@ export class Kernel {
 			await Promise.race([sealed.catch((e: unknown) => {
 				throw new Error(`saving a disk failed: ${(e as Error)?.message ?? e}`);
 			}), given]);
+			if (this.dax.enabled) snap.devices.dax = this.dax.saveState(true);
 			await Promise.race([Promise.resolve().then(() => w.commit!(snap, ac.signal)), given]);
 		} catch (e) {
 			cancel();
 			if (!ac.signal.aborted) ac.abort(e);
+			// Never resume the guest while an async DAX writeback is still reading the live window.
+			if (daxDone) await daxDone.catch(() => {});
 			this.#leaveHold(heldAt);
 			const why = (e as Error)?.message ?? String(e);
 			w.reject(new SnapshotCommitError(`snapshot: not committed (${why}); ${this.result ? `the kernel has ended (${this.result.reason})` : "the kernel runs on"}`, { timedOut, cause: e }));
@@ -1208,6 +1362,7 @@ export class Kernel {
 		};
 
 		Object.assign(unkernel, this.block.imports());
+		Object.assign(unkernel, this.dax.imports());
 		Object.assign(unkernel, this.netImports());
 		Object.assign(unkernel, this.display.imports());
 		Object.assign(unkernel, this.evdev.imports());
@@ -1267,10 +1422,16 @@ export class Kernel {
 		const want = [memoryMiB, ...(this.opts.memoryFallbackMiB ?? []).filter((m) => m < memoryMiB)];
 		const failures: string[] = [];
 		for (const mib of want) {
-			const pages = Math.ceil((mib * 1024 * 1024) / 65536);
+			const ramBytes = Math.ceil((mib * 1024 * 1024) / 65536) * 65536;
 			try {
+				if (this.dax.enabled && !this.memory64)
+					throw new RangeError("DAX windows require the wasm64 (memory64) kernel");
+				const totalBytes = this.dax.enabled ? this.dax.requiredBytes(ramBytes) : ramBytes;
+				const pages = Math.ceil(totalBytes / 65536);
 				if (!this.memory64 && pages > 65536) throw new RangeError("more than 4 GiB needs the wasm64 (memory64) kernel");
-				const memory = Kernel.newMemory(pages, this.memory64, this.sharedMemory);
+				const memory = (this.dax.enabled ? this.dax.createMemory(ramBytes, totalBytes, this.sharedMemory) : undefined)
+					?? Kernel.newMemory(pages, this.memory64, this.sharedMemory);
+				this.ramBytes = ramBytes;
 				if (failures.length) this.log(`[host] allocated ${mib} MiB after failing: ${failures.join("; ")}`);
 				this.onStage("memory", { mib, requestedMiB: memoryMiB, failures, memory64: this.memory64 });
 				return memory;
@@ -1294,6 +1455,7 @@ export class Kernel {
 			// A disk that changed since the snapshot would not match the restored caches.
 			const why = snapshotCpuMismatch(restore, this.cpus)
 				?? snapshotDiskMismatch(restore.disks ?? [], this.block.disks)
+				?? snapshotDaxMismatch(restore.devices?.dax, this.dax.saveState())
 				?? snapshotDeviceMismatch(restore.devices ?? {}, this.devicesPresent(), this.opts.net?.mac)
 				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null);
 			if (why) throw new Error(`snapshot: ${why}`);
@@ -1301,18 +1463,32 @@ export class Kernel {
 		const memoryMiB = restore ? restore.memory.byteLength / 1048576 : this.opts.memoryMiB ?? 2048;
 		const bundled = bundledBoot(module);
 		const initrd = restore ? null : this.opts.initrd === undefined ? bundled.initrd : this.opts.initrd;
-		const cmdline = this.opts.cmdline ?? bundled.cmdline ?? "";
-		const memImport = WebAssembly.Module.imports(module).find((i) => i.kind === "memory");
+		let cmdline = this.opts.cmdline ?? bundled.cmdline ?? "";
+		const imports = WebAssembly.Module.imports(module);
+		const memImport = imports.find((i) => i.kind === "memory");
 		if (!memImport) throw new Error("vmlinux must import its memory");
+		if (this.dax.enabled) {
+			const missing = DAX_REQUIRED_IMPORTS.filter((name) => !imports.some((i) => i.module === "unkernel" && i.name === name));
+			if (missing.length)
+				throw new Error(`DAX devices require a kwdax-capable kernel (missing imports: ${missing.join(", ")})`);
+		}
 		const guessed = this.opts.memory64 === undefined && !restore;
 		this.memory64 = restore ? restore.memory64 : guessed ? moduleIsMemory64(module) : !!this.opts.memory64;
 		this.sharedMemory = moduleIsSharedMemory(module);
 		if (restore) {
 			// No fallback sizes: the kernel sized RAM from this memory at boot.
-			this.memory = Kernel.newMemory(restore.memory.byteLength / 65536, this.memory64, this.sharedMemory);
+			if (this.dax.enabled && !this.memory64)
+				throw new RangeError("DAX windows require the wasm64 (memory64) kernel");
+			this.ramBytes = restore.memory.byteLength;
+			const totalBytes = this.dax.enabled ? this.dax.requiredBytes(this.ramBytes) : this.ramBytes;
+			this.memory = (this.dax.enabled ? this.dax.createMemory(this.ramBytes, totalBytes, this.sharedMemory) : undefined)
+				?? Kernel.newMemory(Math.ceil(totalBytes / 65536), this.memory64, this.sharedMemory);
 			this.onStage("memory", { mib: memoryMiB, requestedMiB: memoryMiB, failures: [], memory64: this.memory64 });
 		} else {
 			this.memory = this.allocateMemory(memoryMiB, initrd?.length ?? 0);
+		}
+		if (this.dax.enabled && !restore) {
+			cmdline = applyDaxMemLimit(cmdline, this.ramBytes);
 		}
 		// The kernel reads its command line (argv[1]) and initrd (/initrd in
 		// the preopened "/") through WASI (arch/wasm/kernel/wasi.c).
@@ -1344,7 +1520,9 @@ export class Kernel {
 					memory64 = !memory64;
 				} else throw e;
 				try {
-					this.memory = Kernel.newMemory(pages, memory64, shared);
+					const totalBytes = this.dax.enabled && memory64 ? this.dax.requiredBytes(this.ramBytes) : pages * 65536;
+					this.memory = (this.dax.enabled && memory64 ? this.dax.createMemory(this.ramBytes, totalBytes, shared) : undefined)
+						?? Kernel.newMemory(Math.ceil(totalBytes / 65536), memory64, shared);
 				} catch {
 					throw e;
 				}
@@ -1362,17 +1540,34 @@ export class Kernel {
 
 		this.irqAddr = addr("wasm_host_irqs");
 		this.fingerprint = ex.linux_banner instanceof WebAssembly.Global ? this.cstr(addr("linux_banner"), 512).trim() : "";
+		// _end (Linux's linker script); a kernel linked without one exports wasm-ld's __heap_base.
+		const kernelEnd = ex._end instanceof WebAssembly.Global ? addr("_end") : addr("__heap_base");
+		// Verify guest RAM exceeds the kernel image end even without an initrd on
+		// DAX boots so early_mem() never ignores the host's prepended mem= ceiling.
+		if (this.dax.enabled && !restore) {
+			const minRam = Math.ceil(kernelEnd / 4096) * 4096 + 32 * 1024 * 1024;
+			if (this.ramBytes < minRam)
+				throw new Error(`not enough guest RAM for DAX kernel (have ${this.ramBytes / 1048576} MiB, need at least ${Math.ceil(minRam / 1048576)} MiB)`);
+		}
+
 		// kwemu asks for the JIT in kw_cpu_init, early in _start (and in
 		// kw_host_reset after a restore).
 		this.jit.attach(ex);
+		if (this.dax.enabled) {
+			this.dax.attach(this.memory, this.ramBytes);
+			if (restore) {
+				// Re-verify DAX backing identity against the exact bytes attached/loaded
+				// into linear memory (closes TOCTOU between preflight and attach).
+				const postWhy = snapshotDaxMismatch(restore.devices?.dax, this.dax.saveState(true));
+				if (postWhy) throw new Error(`snapshot: ${postWhy}`);
+			}
+		}
 
 		// The kernel copies the initrd into memory it allocates (top-down);
 		// refuse to boot early if that cannot leave the kernel 32 MiB.
 		if (initrd?.length) {
-			const memSize = this.memory.buffer.byteLength;
+			const memSize = this.ramBytes;
 			const start = Math.floor((memSize - initrd.length) / 4096) * 4096;
-			// _end (Linux's linker script); a kernel linked without one exports wasm-ld's __heap_base.
-			const kernelEnd = ex._end instanceof WebAssembly.Global ? addr("_end") : addr("__heap_base");
 			if (start < kernelEnd + 32 * 1024 * 1024)
 				throw new Error(`not enough memory for the ${(initrd.length / 1048576).toFixed(1)} MiB initrd ` +
 					`(have ${memSize / 1048576} MiB, need at least ${Math.ceil((kernelEnd + 32 * 1048576 + initrd.length) / 1048576) + 1} MiB)`);

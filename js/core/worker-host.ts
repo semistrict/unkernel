@@ -68,6 +68,8 @@ export function checkWorkerOptions(platform: Platform, opts: CreateKernelOptions
 		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice or NetBackend object, which cannot cross to the worker; ${NET_HINT}`);
 	if (typeof opts.vsock === "object" && opts.vsock.raw)
 		throw new BootError("support", "createKernel({ worker: true }): vsock.raw (the guest's packets in a callback) is inline only; use vm.vsock, which works in worker mode");
+	if (opts.dax?.length)
+		throw new BootError("support", "createKernel({ worker: true }): dax is inline only");
 }
 
 /** Disk specs as they cross: template bytes copied into buffers to transfer, relative URLs made absolute. */

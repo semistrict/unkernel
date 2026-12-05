@@ -18,6 +18,7 @@
 
 import type { BlockDevice, DiskSnapshotState } from "./block.ts";
 import type { CameraSnapshot } from "./camera.ts";
+import type { DaxDeviceSnapshot } from "./dax.ts";
 import { MAX_CPUS } from "./cpu.ts";
 import type { DisplaySnapshot } from "./display.ts";
 import type { InputSnapshot } from "./input.ts";
@@ -73,6 +74,13 @@ export interface DeviceSnapshots {
 	 * the restoring machine (not one of DeviceKind).
 	 */
 	usb?: UsbSnapshot | null;
+	/**
+	 * kwdax: geometry (physBase, windowLen, diskSize, pageSize, readOnly) of
+	 * each DAX device at the snapshot point. A restore must attach matching
+	 * DAX devices so guest ZONE_DEVICE PFNs and capacities match (checked by
+	 * snapshotDaxMismatch).
+	 */
+	dax?: DaxDeviceSnapshot[];
 }
 
 /** The devices of DeviceSnapshots that a restore must find configured, or not, as saved. */
@@ -282,6 +290,43 @@ export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDev
 			return `disk ${diskName(i)} (${now.name}) was written after the snapshot (generation ${now.gen}, the snapshot has ${s.gen})`;
 		if ((now.stamp ?? "") !== (s.stamp ?? ""))
 			return `disk ${diskName(i)} (${now.name}) was changed by another program after the snapshot (${s.stamp ?? "-"}, now ${now.stamp ?? "-"})`;
+	}
+	return null;
+}
+
+/**
+ * Why `current` DAX devices cannot resume `saved` (a snapshot's DAX geometry
+ * and backing identity), or null if they can: the same number of devices, each
+ * with the same physBase, windowLen, diskSize, pageSize, readOnly flag, and
+ * backing identity/generation.
+ */
+export function snapshotDaxMismatch(saved: DaxDeviceSnapshot[] | undefined, current: DaxDeviceSnapshot[]): string | null {
+	const s = saved ?? [];
+	if (s.length !== current.length) {
+		if (!current.length) return `the snapshot has ${s.length} DAX device(s), which this machine is not given`;
+		if (!s.length) return `the snapshot has no DAX devices, but this machine is given ${current.length}`;
+		return `the snapshot has ${s.length} DAX device(s), this machine has ${current.length}`;
+	}
+	for (let i = 0; i < s.length; i++) {
+		const a = s[i]!, b = current[i]!;
+		if (b.physBase !== a.physBase)
+			return `DAX device kwdax${i} physBase is 0x${b.physBase.toString(16)}, the snapshot has 0x${a.physBase.toString(16)}`;
+		if (b.windowLen !== a.windowLen)
+			return `DAX device kwdax${i} windowLen is ${b.windowLen}, the snapshot has ${a.windowLen}`;
+		if (b.diskSize !== a.diskSize)
+			return `DAX device kwdax${i} diskSize is ${b.diskSize}, the snapshot has ${a.diskSize}`;
+		if (b.pageSize !== a.pageSize)
+			return `DAX device kwdax${i} pageSize is ${b.pageSize}, the snapshot has ${a.pageSize}`;
+		if (b.readOnly !== a.readOnly)
+			return `DAX device kwdax${i} readOnly is ${b.readOnly}, the snapshot has ${a.readOnly}`;
+		if (a.identity === undefined)
+			return `DAX device kwdax${i} snapshot has no backing identity and cannot be verified`;
+		if (b.identity === undefined)
+			return `DAX device kwdax${i} cannot be checked against the snapshot (no snapshotState)`;
+		if (b.identity !== a.identity)
+			return `DAX device kwdax${i} backing contents/identity (${b.identity}) do not match the snapshot (${a.identity})`;
+		if ((b.gen ?? 0) !== (a.gen ?? 0))
+			return `DAX device kwdax${i} generation is ${b.gen ?? 0}, the snapshot has ${a.gen ?? 0}`;
 	}
 	return null;
 }
