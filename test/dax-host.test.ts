@@ -273,8 +273,15 @@ describe("DaxHost", () => {
 		assert.equal(host.inflight, 1);
 		assert.equal(imps.wasm_driver_dax_reap(128n), 0);
 
+		// A sync mark taken while an older async commit is already in flight must NOT
+		// resolve when that older commit completes — only a commit issued AFTER the mark qualifies.
+		const syncMarks = host.commitMarks();
+		let syncResolved = false;
+		const syncWait = host.whenCommitted(syncMarks).then((ok) => { syncResolved = ok; });
+
 		resolveCommit();
 		await new Promise((r) => setTimeout(r, 0));
+		assert.equal(syncResolved, false);
 
 		assert.equal(host.inflight, 0);
 		assert.equal(irqs.at(-1), 1 << IRQ_DAX);
@@ -283,6 +290,13 @@ describe("DaxHost", () => {
 		assert.equal(dv.getBigUint64(128, true), 0x12345678n);
 		assert.equal(dv.getInt32(136, true), 0);
 		assert.equal(imps.wasm_driver_dax_reap(128n), 0);
+
+		// Now issue a commit AFTER syncMarks and verify syncWait resolves true.
+		assert.equal(imps.wasm_driver_dax_commit(0, 0x2222n), 1);
+		resolveCommit();
+		await syncWait;
+		assert.equal(syncResolved, true);
+		assert.equal(imps.wasm_driver_dax_reap(128n), 1);
 
 		// commitAll() must still observe an async commit when a sibling throws synchronously.
 		const ramMem = new WebAssembly.Memory({ initial: 4n, maximum: 4n, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
@@ -436,22 +450,31 @@ describe("DaxHost", () => {
 		assert.match(snapshotDaxMismatch([{ ...saved[0]!, identity: undefined }], saved) ?? "", /no backing identity/);
 		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, gen: 1 }]) ?? "", /generation/);
 
-		// Live double-attach of a MemoryDaxDisk is rejected; close() saves bytes for clean handoff.
+		// Live double-attach of a MemoryDaxDisk is rejected, and closing the failed
+		// second DaxHost must NOT detach or overwrite the first VM's live MemoryDaxDisk.
 		const memSeed = new Uint8Array(4096 * 2).fill(0xab);
 		const mDisk = new MemoryDaxDisk({ diskSize: 4096 * 2, windowLen: DAX_SUBSECTION_SIZE, initial: memSeed });
-		const buf1 = new Uint8Array(DAX_SUBSECTION_SIZE);
-		mDisk.attach(buf1);
-		buf1.fill(0xcd, 0, 4096);
+		const totalPages = BigInt((DAX_DEFAULT_BASE + DAX_SUBSECTION_SIZE) / 65536);
+		const vmMem1 = new WebAssembly.Memory({ initial: totalPages, maximum: totalPages, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
+		const vmMem2 = new WebAssembly.Memory({ initial: totalPages, maximum: totalPages, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
+		const hostA = new DaxHost(fakeKernel(vmMem1).k, [mDisk]);
+		hostA.attach(vmMem1);
+		hostA.window(0).fill(0xcd, 0, 4096);
+		const hostB = new DaxHost(fakeKernel(vmMem2).k, [mDisk]);
+		assert.throws(() => hostB.attach(vmMem2), /already attached/);
+		hostB.close(); // Failed VM B cleanup must NOT release VM A's attachment!
+		// VM A writes again after B's failed attach + close; snapshotState must still reflect A's live window!
+		hostA.window(0).fill(0xef, 4096, 8192);
 		const idAfterEdit = mDisk.snapshotState();
-		const buf2 = new Uint8Array(DAX_SUBSECTION_SIZE);
-		assert.throws(() => mDisk.attach(buf2), /already attached/);
-		mDisk.close();
+		hostA.close();
 		assert.deepEqual(mDisk.snapshotState(), idAfterEdit);
-		mDisk.attach(buf2);
-		assert.equal(buf2[0], 0xcd);
-		assert.equal(buf2[4096], 0xab);
+		// Now that VM A closed cleanly, VM C can attach and receives A's final bytes.
+		const hostC = new DaxHost(fakeKernel(vmMem2).k, [mDisk]);
+		hostC.attach(vmMem2);
+		assert.equal(hostC.window(0)[0], 0xcd);
+		assert.equal(hostC.window(0)[4096], 0xef);
 		assert.deepEqual(mDisk.snapshotState(), idAfterEdit);
-		mDisk.close();
+		hostC.close();
 
 		const snap: KernelSnapshot = {
 			version: 1,

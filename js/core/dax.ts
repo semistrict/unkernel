@@ -123,7 +123,9 @@ interface DaxEntry {
 	windowLen: number;
 	pageSize: number;
 	flags: number;
-	commitSeq: number;
+	attached: boolean;
+	commitIssued: number;
+	commitDone: number;
 	commitWaiters: DaxCommitWaiter[];
 }
 
@@ -314,7 +316,7 @@ export class DaxHost {
 			}
 			spans.push({ idx: i, start: physBase, end: spanEnd });
 			const flags = dev.readOnly ? DAX_F_RO : 0;
-			this.entries.push({ device: dev, physBase, windowLen: dev.windowLen, pageSize, flags, commitSeq: 0, commitWaiters: [] });
+			this.entries.push({ device: dev, physBase, windowLen: dev.windowLen, pageSize, flags, attached: false, commitIssued: 0, commitDone: 0, commitWaiters: [] });
 			cursor = Math.max(cursor, spanEnd);
 		}
 	}
@@ -356,14 +358,21 @@ export class DaxHost {
 			: memory.buffer.byteLength;
 		for (let i = 0; i < this.entries.length; i++) {
 			const e = this.entries[i]!;
-			e.device.attachMemory?.(memory, {
-				...(ramBytes !== undefined ? { ramBytes } : {}),
-				ramLimit,
-				physBase: e.physBase,
-				windowLen: e.windowLen,
-				totalBytes,
-			});
-			if (e.device.attach) e.device.attach(this.window(i));
+			if (e.device.attachMemory) {
+				e.device.attachMemory(memory, {
+					...(ramBytes !== undefined ? { ramBytes } : {}),
+					ramLimit,
+					physBase: e.physBase,
+					windowLen: e.windowLen,
+					totalBytes,
+				});
+				e.attached = true;
+			}
+			if (e.device.attach) {
+				e.device.attach(this.window(i));
+				e.attached = true;
+			}
+			if (!e.device.attachMemory && !e.device.attach) e.attached = true;
 		}
 	}
 
@@ -467,29 +476,29 @@ export class DaxHost {
 		return this.entries.some((e) => !e.device.readOnly && typeof e.device.commit === "function");
 	}
 
-	/** Snapshot current per-device commit sequence marks for requestSync(). */
+	/** Snapshot current per-device issued commit marks for requestSync(). */
 	commitMarks(): Array<{ idx: number; after: number }> {
 		const marks: Array<{ idx: number; after: number }> = [];
 		for (let i = 0; i < this.entries.length; i++) {
 			const e = this.entries[i]!;
 			if (!e.device.readOnly && typeof e.device.commit === "function") {
-				marks.push({ idx: i, after: e.commitSeq });
+				marks.push({ idx: i, after: e.commitIssued });
 			}
 		}
 		return marks;
 	}
 
 	/**
-	 * Wait until every device in `marks` completes a commit started after its
-	 * mark. Resolves true only if every such commit succeeded, false if any
-	 * failed or the host closed before completing.
+	 * Wait until every device in `marks` completes a commit issued strictly
+	 * after its mark. Resolves true only if every such commit succeeded, false
+	 * if any failed or the host closed before completing.
 	 */
 	whenCommitted(marks: Array<{ idx: number; after: number }>): Promise<boolean> {
 		if (!marks.length) return Promise.resolve(true);
 		return Promise.all(marks.map(({ idx, after }) => {
 			const e = this.entries[idx];
 			if (!e) return Promise.resolve(false);
-			if (e.commitSeq > after) return Promise.resolve(true);
+			if (e.commitDone > after) return Promise.resolve(true);
 			return new Promise<boolean>((resolve) => {
 				e.commitWaiters.push({ after, resolve });
 			});
@@ -497,7 +506,7 @@ export class DaxHost {
 	}
 
 	#recordCommitDone(e: DaxEntry, startSeq: number, ok: boolean): void {
-		if (ok) e.commitSeq = Math.max(e.commitSeq, startSeq);
+		if (ok) e.commitDone = Math.max(e.commitDone, startSeq);
 		const pending = e.commitWaiters;
 		if (!pending.length) return;
 		e.commitWaiters = [];
@@ -511,6 +520,8 @@ export class DaxHost {
 		for (let i = 0; i < this.entries.length; i++) {
 			const e = this.entries[i]!;
 			for (const w of e.commitWaiters.splice(0)) w.resolve(false);
+			if (!e.attached) continue;
+			e.attached = false;
 			try {
 				e.device.close?.();
 			} catch (err) {
@@ -562,7 +573,7 @@ export class DaxHost {
 				if (!e) return -ENODEV;
 				h.stats.commits++;
 				if (e.device.readOnly || !e.device.commit) return 0;
-				const seq = e.commitSeq + 1;
+				const seq = ++e.commitIssued;
 				try {
 					const r = e.device.commit(h.window(idx), e.device.diskSize);
 					if (isThenable(r)) {

@@ -1540,6 +1540,16 @@ export class Kernel {
 
 		this.irqAddr = addr("wasm_host_irqs");
 		this.fingerprint = ex.linux_banner instanceof WebAssembly.Global ? this.cstr(addr("linux_banner"), 512).trim() : "";
+		// _end (Linux's linker script); a kernel linked without one exports wasm-ld's __heap_base.
+		const kernelEnd = ex._end instanceof WebAssembly.Global ? addr("_end") : addr("__heap_base");
+		// Verify guest RAM exceeds the kernel image end even without an initrd on
+		// DAX boots so early_mem() never ignores the host's prepended mem= ceiling.
+		if (this.dax.enabled && !restore) {
+			const minRam = Math.ceil(kernelEnd / 4096) * 4096 + 32 * 1024 * 1024;
+			if (this.ramBytes < minRam)
+				throw new Error(`not enough guest RAM for DAX kernel (have ${this.ramBytes / 1048576} MiB, need at least ${Math.ceil(minRam / 1048576)} MiB)`);
+		}
+
 		// kwemu asks for the JIT in kw_cpu_init, early in _start (and in
 		// kw_host_reset after a restore).
 		this.jit.attach(ex);
@@ -1558,8 +1568,6 @@ export class Kernel {
 		if (initrd?.length) {
 			const memSize = this.ramBytes;
 			const start = Math.floor((memSize - initrd.length) / 4096) * 4096;
-			// _end (Linux's linker script); a kernel linked without one exports wasm-ld's __heap_base.
-			const kernelEnd = ex._end instanceof WebAssembly.Global ? addr("_end") : addr("__heap_base");
 			if (start < kernelEnd + 32 * 1024 * 1024)
 				throw new Error(`not enough memory for the ${(initrd.length / 1048576).toFixed(1)} MiB initrd ` +
 					`(have ${memSize / 1048576} MiB, need at least ${Math.ceil((kernelEnd + 32 * 1048576 + initrd.length) / 1048576) + 1} MiB)`);
