@@ -33,10 +33,10 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_dax.config |  11 ++
+ arch/wasm/configs/kw_dax.config |  15 ++
  arch/wasm/configs/kw_defconfig  | 270 ++++++++++++++++++++++++++++++++
  arch/wasm/configs/kw_smp.config |  32 ++++
- 3 files changed, 313 insertions(+)
+ 3 files changed, 317 insertions(+)
  create mode 100644 arch/wasm/configs/kw_dax.config
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
@@ -45,7 +45,7 @@ diff --git a/arch/wasm/configs/kw_dax.config b/arch/wasm/configs/kw_dax.config
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_dax.config
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,15 @@
 +# unkernel memory64 DAX build: merged over kw_defconfig
 +# (make kw_defconfig kw_dax.config). Enables SPARSEMEM + ZONE_DEVICE + FS_DAX,
 +# XFS and the kwdax block driver for DAX windows at >= 4 GiB.
@@ -57,6 +57,10 @@ new file mode 100644
 +CONFIG_FS_DAX=y
 +CONFIG_XFS_FS=y
 +CONFIG_BLK_DEV_KWDAX=y
++CONFIG_XFS_POSIX_ACL=y
++CONFIG_NFSD=y
++CONFIG_NFSD_V4=y
++CONFIG_NFSD_LEGACY_CLIENT_TRACKING=y
 diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
 --- /dev/null
