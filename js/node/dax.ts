@@ -57,6 +57,10 @@ export class FileDaxDisk implements DaxDevice {
 	#fileSize: number;
 	#window: Uint8Array | null = null;
 	#shadow: Uint8Array | null = null;
+	/** Pages whose on-disk state may diverge from #shadow after a partial write/unmap/fdatasync failure. */
+	#uncertainPages = new Set<number>();
+	/** SHA-256 of the exact bytes loaded into #window during attach(); cleared on first mutation. */
+	#loadedIdentity: string | null = null;
 	#closed = false;
 
 	constructor(filePath: string, opts: FileDaxDiskOptions = {}) {
@@ -87,6 +91,8 @@ export class FileDaxDisk implements DaxDevice {
 
 	attach(window: Uint8Array): void {
 		this.#window = window;
+		this.#uncertainPages.clear();
+		const hash = createHash("sha256");
 		let off = 0;
 		while (off < this.diskSize) {
 			const len = Math.min(IO_CHUNK, this.diskSize - off);
@@ -99,12 +105,21 @@ export class FileDaxDisk implements DaxDevice {
 				}
 				done += n;
 			}
+			hash.update(window.subarray(off, off + len));
 			off += len;
 		}
+		this.#loadedIdentity = `sha256:${hash.digest("hex")}`;
 		if (!this.readOnly) {
 			this.#shadow = new Uint8Array(this.diskSize);
 			this.#shadow.set(window.subarray(0, this.diskSize));
 		}
+	}
+
+	#markUncertainRange(startByte: number, lenBytes: number): void {
+		if (lenBytes <= 0) return;
+		const first = Math.floor(startByte / PAGE);
+		const last = Math.floor((startByte + lenBytes - 1) / PAGE);
+		for (let p = first; p <= last; p++) this.#uncertainPages.add(p);
 	}
 
 	#writeBuffer(buf: Uint8Array, fileOff: number): void {
@@ -120,18 +135,22 @@ export class FileDaxDisk implements DaxDevice {
 	commit(window: Uint8Array, diskSize: number): void {
 		if (this.readOnly || this.#closed) return;
 		this.stats.commits++;
+		this.#loadedIdentity = null;
 		if (!this.#shadow || this.#shadow.byteLength < diskSize) {
 			const next = new Uint8Array(diskSize);
 			if (this.#shadow) next.set(this.#shadow);
 			this.#shadow = next;
 		}
 		const shadow = this.#shadow;
+		const writtenPages: number[] = [];
 		// Scan in bounded chunks so byte offsets/lengths never suffer 32-bit shift
-		// truncation on >= 2 GiB disks, and snapshot each dirty run once before
-		// writing so the shadow always matches the exact bytes persisted to disk.
+		// truncation on >= 2 GiB disks, snapshot each dirty run once before writing
+		// so #shadow matches the exact persisted bytes, and mark any failed/partial
+		// range uncertain so a subsequent commit cannot skip it.
 		for (let chunkBase = 0; chunkBase < diskSize; chunkBase += IO_CHUNK) {
 			const chunkLen = Math.min(IO_CHUNK, diskSize - chunkBase);
 			const chunkPages = Math.floor(chunkLen / PAGE);
+			const chunkPageBase = Math.floor(chunkBase / PAGE);
 			const w32 = new Int32Array(window.buffer, window.byteOffset + chunkBase, chunkPages * WORDS_PER_PAGE);
 			const s32 = new Int32Array(shadow.buffer, shadow.byteOffset + chunkBase, chunkPages * WORDS_PER_PAGE);
 			let runStart = -1;
@@ -140,18 +159,31 @@ export class FileDaxDisk implements DaxDevice {
 				const start = chunkBase + runStart * PAGE;
 				const len = (endPage - runStart) * PAGE;
 				const copy = window.slice(start, start + len);
-				this.#writeBuffer(copy, start);
+				try {
+					this.#writeBuffer(copy, start);
+				} catch (err) {
+					this.#markUncertainRange(start, len);
+					throw err;
+				}
 				shadow.set(copy, start);
+				for (let p = runStart; p < endPage; p++) {
+					const absPage = chunkPageBase + p;
+					this.#uncertainPages.delete(absPage);
+					writtenPages.push(absPage);
+				}
 				this.stats.dirtyPagesCommitted += endPage - runStart;
 				runStart = -1;
 			};
 			for (let p = 0; p < chunkPages; p++) {
-				const base = p * WORDS_PER_PAGE;
-				let dirty = false;
-				for (let i = 0; i < WORDS_PER_PAGE; i++) {
-					if (w32[base + i] !== s32[base + i]) {
-						dirty = true;
-						break;
+				const absPage = chunkPageBase + p;
+				let dirty = this.#uncertainPages.has(absPage);
+				if (!dirty) {
+					const base = p * WORDS_PER_PAGE;
+					for (let i = 0; i < WORDS_PER_PAGE; i++) {
+						if (w32[base + i] !== s32[base + i]) {
+							dirty = true;
+							break;
+						}
 					}
 				}
 				if (dirty) {
@@ -162,7 +194,12 @@ export class FileDaxDisk implements DaxDevice {
 			}
 			flushRun(chunkPages);
 		}
-		fs.fdatasyncSync(this.fd);
+		try {
+			fs.fdatasyncSync(this.fd);
+		} catch (err) {
+			for (const p of writtenPages) this.#uncertainPages.add(p);
+			throw err;
+		}
 	}
 
 	/** Explicitly flush any dirty DAX window bytes to disk, surfacing I/O errors. */
@@ -174,16 +211,29 @@ export class FileDaxDisk implements DaxDevice {
 	unmap(window: Uint8Array, off: number, len: number): void {
 		if (this.readOnly || this.#closed || len <= 0) return;
 		this.stats.unmaps++;
+		this.#loadedIdentity = null;
 		window.fill(0, off, off + len);
 		const zeros = new Uint8Array(Math.min(len, IO_CHUNK));
 		let done = 0;
-		while (done < len) {
-			const chunk = Math.min(zeros.byteLength, len - done);
-			this.#writeBuffer(chunk === zeros.byteLength ? zeros : zeros.subarray(0, chunk), off + done);
-			done += chunk;
+		try {
+			while (done < len) {
+				const chunk = Math.min(zeros.byteLength, len - done);
+				this.#writeBuffer(chunk === zeros.byteLength ? zeros : zeros.subarray(0, chunk), off + done);
+				done += chunk;
+			}
+		} catch (err) {
+			this.#markUncertainRange(off, len);
+			throw err;
 		}
 		if (this.#shadow && off + len <= this.#shadow.byteLength) {
 			this.#shadow.fill(0, off, off + len);
+		}
+		const first = Math.floor(off / PAGE);
+		const last = Math.floor((off + len - 1) / PAGE);
+		for (let p = first; p <= last; p++) {
+			if (p * PAGE >= off && (p + 1) * PAGE <= off + len) {
+				this.#uncertainPages.delete(p);
+			}
 		}
 	}
 
@@ -193,6 +243,7 @@ export class FileDaxDisk implements DaxDevice {
 		const prevSize = this.#fileSize;
 		fs.ftruncateSync(this.fd, newSize);
 		this.#fileSize = newSize;
+		this.#loadedIdentity = null;
 		if (newSize > prevSize) {
 			window.fill(0, prevSize, newSize);
 		}
@@ -203,9 +254,14 @@ export class FileDaxDisk implements DaxDevice {
 		}
 	}
 
-	/** Content SHA-256 of the durable backing file over `[0, diskSize)` for snapshot validation. */
+	/** Content SHA-256 of the backing bytes over `[0, diskSize)` for snapshot validation. */
 	snapshotState(): DaxSnapshotIdentity {
 		if (this.#closed) throw new Error(`dax: ${this.path} is closed`);
+		// Right after attach() (before any commit/unmap/resize), return the exact
+		// digest of the bytes loaded into linear memory (avoids TOCTOU on restore).
+		if (this.#loadedIdentity !== null) {
+			return { identity: this.#loadedIdentity, gen: 0 };
+		}
 		const hash = createHash("sha256");
 		const buf = Buffer.allocUnsafe(Math.min(IO_CHUNK, this.diskSize));
 		let off = 0;
@@ -237,6 +293,8 @@ export class FileDaxDisk implements DaxDevice {
 		this.#closed = true;
 		this.#window = null;
 		this.#shadow = null;
+		this.#loadedIdentity = null;
+		this.#uncertainPages.clear();
 		fs.closeSync(this.fd);
 	}
 }

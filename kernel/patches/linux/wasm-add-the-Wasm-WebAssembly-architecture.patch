@@ -247,7 +247,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/ptrace.c                |  263 +++++
  arch/wasm/kernel/random.c                |   19 +
  arch/wasm/kernel/reboot.c                |   46 +
- arch/wasm/kernel/setup.c                 |   94 ++
+ arch/wasm/kernel/setup.c                 |  105 ++
  arch/wasm/kernel/signal.c                |  324 ++++++
  arch/wasm/kernel/smp.c                   |  204 ++++
  arch/wasm/kernel/sync.c                  |   35 +
@@ -270,7 +270,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 107 files changed, 10517 insertions(+)
+ 107 files changed, 10528 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -8358,7 +8358,7 @@ diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/setup.c
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,105 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <linux/init.h>
@@ -8388,9 +8388,13 @@ new file mode 100644
 +
 +static int __init early_mem(char *p)
 +{
++	unsigned long lim;
++
 +	if (!p)
 +		return -EINVAL;
-+	mem_limit = memparse(p, &p);
++	lim = memparse(p, &p);
++	if (lim && (!mem_limit || lim < mem_limit))
++		mem_limit = lim;
 +	return 0;
 +}
 +early_param("mem", early_mem);
@@ -8417,8 +8421,15 @@ new file mode 100644
 +	*cmdline_p = boot_command_line;
 +	parse_early_param();
 +
-+	if (mem_limit && mem_limit < memory_end)
-+		memory_end = PAGE_ALIGN_DOWN(mem_limit);
++	if (mem_limit && mem_limit < memory_end) {
++		unsigned long lim = PAGE_ALIGN_DOWN(mem_limit);
++
++		if (lim > kernel_end)
++			memory_end = lim;
++		else
++			pr_warn("wasm: ignoring mem=%lu below kernel end %#lx\n",
++				mem_limit, kernel_end);
++	}
 +	/* Guest RAM stays below 4 GiB so WASI preview-1 pointers stay 32-bit. */
 +	if (memory_end > SZ_4G)
 +		memory_end = SZ_4G;

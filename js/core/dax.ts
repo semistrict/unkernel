@@ -133,6 +133,10 @@ function isPowerOf2(n: number): boolean {
 	return n > 0 && (n & (n - 1)) === 0;
 }
 
+function isThenable(v: unknown): v is PromiseLike<void> {
+	return (typeof v === "object" || typeof v === "function") && v !== null && typeof (v as PromiseLike<unknown>).then === "function";
+}
+
 const SHA256_K = new Uint32Array([
 	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
 	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -230,11 +234,12 @@ export class MemoryDaxDisk implements DaxDevice {
 	}
 
 	attach(window: Uint8Array): void {
-		this.#window = window;
-		if (this.#initial) {
-			window.set(this.#initial.subarray(0, Math.min(this.#initial.byteLength, this.diskSize)), 0);
-			this.#initial = null;
+		const src = this.#window ? this.#window.subarray(0, this.diskSize) : this.#initial;
+		if (src && src !== window) {
+			window.set(src.subarray(0, Math.min(src.byteLength, this.diskSize)), 0);
 		}
+		this.#initial = null;
+		this.#window = window;
 	}
 
 	/** Current view of the live DAX window bytes (once attached). */
@@ -360,6 +365,7 @@ export class DaxHost {
 	resize(idx: number, newSize: number): void {
 		const e = this.entries[idx];
 		if (!e) throw new Error(`dax: no device ${idx}`);
+		if (this.k.snapshotHeld) throw new Error(`dax: cannot resize kwdax${idx} while a snapshot is in progress`);
 		if (e.device.readOnly) throw new Error(`dax: cannot resize read-only device kwdax${idx}`);
 		if (newSize <= e.device.diskSize || newSize > e.windowLen || newSize % e.pageSize !== 0)
 			throw new Error(`dax: invalid resize ${newSize} for kwdax${idx} (current ${e.device.diskSize}, window ${e.windowLen}, page ${e.pageSize})`);
@@ -367,7 +373,9 @@ export class DaxHost {
 		const oldSize = e.device.diskSize;
 		if (e.device.resize) {
 			e.device.resize(newSize, win);
-		} else if (win.byteLength >= newSize) {
+		} else {
+			if (win.byteLength < newSize)
+				throw new Error(`dax: cannot resize kwdax${idx} without a device.resize() hook when DAX window is outside memory.buffer`);
 			win.fill(0, oldSize, newSize);
 		}
 		e.device.diskSize = newSize;
@@ -382,6 +390,17 @@ export class DaxHost {
 			if (typeof this.entries[i]!.device.snapshotState !== "function")
 				throw new Error(`kwdax${i} cannot be snapshotted (no snapshotState)`);
 		}
+	}
+
+	/** In-memory geometry of all configured DAX devices without touching backing I/O. */
+	saveGeometry(): DaxDeviceSnapshot[] {
+		return this.entries.map((e) => ({
+			physBase: e.physBase,
+			windowLen: e.windowLen,
+			diskSize: e.device.diskSize,
+			pageSize: e.pageSize,
+			readOnly: (e.flags & DAX_F_RO) !== 0,
+		}));
 	}
 
 	/** Geometry and backing identity of all configured DAX devices for machine snapshots (snapshot.ts). */
@@ -410,7 +429,7 @@ export class DaxHost {
 			if (e.device.readOnly || !e.device.commit) continue;
 			try {
 				const r = e.device.commit(this.window(i), e.device.diskSize);
-				if (r instanceof Promise) waits.push(r);
+				if (isThenable(r)) waits.push(Promise.resolve(r));
 			} catch (err) {
 				waits.push(Promise.reject(err));
 			}
@@ -476,7 +495,7 @@ export class DaxHost {
 				if (e.device.readOnly || !e.device.commit) return 0;
 				try {
 					const r = e.device.commit(h.window(idx), e.device.diskSize);
-					if (r instanceof Promise) return h.#finishAsync(tag, r, `kwdax${idx} commit`);
+					if (isThenable(r)) return h.#finishAsync(tag, Promise.resolve(r), `kwdax${idx} commit`);
 					return 0;
 				} catch (err) {
 					h.k.log(`[host] dax: kwdax${idx} commit: ${(err as Error)?.message ?? err}`);
@@ -497,7 +516,7 @@ export class DaxHost {
 				}
 				try {
 					const r = e.device.unmap(win, o, l);
-					if (r instanceof Promise) return h.#finishAsync(tag, r, `kwdax${idx} unmap @${o}+${l}`);
+					if (isThenable(r)) return h.#finishAsync(tag, Promise.resolve(r), `kwdax${idx} unmap @${o}+${l}`);
 					return 0;
 				} catch (err) {
 					h.k.log(`[host] dax: kwdax${idx} unmap @${o}+${l}: ${(err as Error)?.message ?? err}`);

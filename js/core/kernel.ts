@@ -330,6 +330,7 @@ function moduleIsSharedMemory(module: WebAssembly.Module): boolean {
 }
 
 const COMMAND_LINE_SIZE = 512;
+const MIN_KERNEL_RAM_BYTES = 16 * 1024 * 1024;
 
 function parseLinuxMemSize(raw: string): number | null {
 	const m = /^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgGtTpPeE])?$/.exec(raw);
@@ -345,22 +346,54 @@ function parseLinuxMemSize(raw: string): number | null {
 }
 
 /**
+ * Split a Linux command line into kernel-visible tokens before standalone `--`,
+ * mirroring Linux's `next_arg()` double-quote handling (whitespace inside `"`
+ * stays in the token; surrounding `"` are stripped).
+ */
+function splitLinuxKernelArgs(cmdline: string): string[] {
+	const out: string[] = [];
+	let i = 0;
+	const n = cmdline.length;
+	while (i < n) {
+		while (i < n && /\s/.test(cmdline[i]!)) i++;
+		if (i >= n) break;
+		let tok = "";
+		let inQuote = false;
+		let quoted = false;
+		while (i < n && (inQuote || !/\s/.test(cmdline[i]!))) {
+			const ch = cmdline[i++]!;
+			if (ch === "\"") {
+				inQuote = !inQuote;
+				quoted = true;
+			} else {
+				tok += ch;
+			}
+		}
+		if (tok === "--" && !quoted) break;
+		out.push(tok);
+	}
+	return out;
+}
+
+/**
  * Ensure the Linux kernel's RAM ceiling stays within `ramBytes` when DAX
- * windows live above guest RAM: reject any user-supplied `mem=` token before
- * `--` that is invalid, zero, or exceeds `ramBytes`, prepend `mem=<K>K` at the
- * front so neither `--` nor truncation can drop it, and enforce
+ * windows live above guest RAM: parse kernel-visible arguments with Linux
+ * quoting rules, reject any user-supplied `mem=` token before `--` that is
+ * invalid, too small (< 16 MiB), or exceeds `ramBytes`, prepend `mem=<K>K` at
+ * the front so neither `--` nor truncation can drop it, and enforce
  * `COMMAND_LINE_SIZE`.
  */
 export function applyDaxMemLimit(cmdline: string, ramBytes: number): string {
 	const trimmed = cmdline.trim();
-	const tokens = trimmed ? trimmed.split(/\s+/) : [];
-	for (const tok of tokens) {
-		if (tok === "--") break;
+	for (const tok of splitLinuxKernelArgs(trimmed)) {
 		if (!tok.startsWith("mem=")) continue;
 		const raw = tok.slice(4);
 		const parsed = parseLinuxMemSize(raw);
 		if (parsed === null || parsed > ramBytes) {
 			throw new RangeError(`cmdline mem=${raw} exceeds allocated guest RAM (${ramBytes} bytes)`);
+		}
+		if (parsed < MIN_KERNEL_RAM_BYTES) {
+			throw new RangeError(`cmdline mem=${raw} is below minimum guest RAM (${MIN_KERNEL_RAM_BYTES} bytes)`);
 		}
 	}
 	const prefix = `mem=${Math.floor(ramBytes / 1024)}K`;
@@ -1036,7 +1069,7 @@ export class Kernel {
 		if (this.serial.enabled) d.serial = this.serial.probed ? this.serial.saveState() : null;
 		if (this.bluetooth.enabled) d.bluetooth = this.bluetooth.probed ? this.bluetooth.saveState() : null;
 		if (this.usb.enabled) d.usb = this.usb.probed ? this.usb.saveState() : null;
-		if (this.dax.enabled) d.dax = this.dax.saveState();
+		if (this.dax.enabled) d.dax = this.dax.saveGeometry();
 		return d;
 	}
 
@@ -1088,15 +1121,8 @@ export class Kernel {
 			w.reject(new Error(`snapshot: ${busy.join(", ")} in flight`));
 			return -EBUSY;
 		}
-		// The disks' content at this point (no request in flight) becomes
-		// durable; their next writes start a new generation.
-		const sealed: Array<{ state: DiskSnapshotState; done: Promise<void> }> = [];
-		try {
-			for (const d of this.block.disks) sealed.push(d.snapshotSeal!());
-		} catch (e) {
-			w.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + sealed.length)}: ${(e as Error).message}`));
-			return -EBUSY;
-		}
+		// Preflight DAX snapshot support before sealing any block disks so an
+		// unsupported DAX device never leaves an in-flight block seal unobserved.
 		if (this.dax.enabled) {
 			try {
 				this.dax.checkSnapshotSupport();
@@ -1105,8 +1131,16 @@ export class Kernel {
 				return -EBUSY;
 			}
 		}
-		const durable = sealed.map((s) => s.done);
-		if (this.dax.enabled) durable.push(this.dax.commitAll());
+		// The disks' content at this point (no request in flight) becomes
+		// durable; their next writes start a new generation.
+		const sealed: Array<{ state: DiskSnapshotState; done: Promise<void> }> = [];
+		try {
+			for (const d of this.block.disks) sealed.push(d.snapshotSeal!());
+		} catch (e) {
+			for (const s of sealed) s.done.catch(() => {});
+			w.reject(new Error(`snapshot: disk wd${String.fromCharCode(97 + sealed.length)}: ${(e as Error).message}`));
+			return -EBUSY;
+		}
 		const pending = this.input.map((c, i) => (i ? c : c.subarray(this.inputOffset)));
 		const input = new Uint8Array(pending.reduce((n, c) => n + c.length, 0));
 		pending.reduce((off, c) => (input.set(c, off), off + c.length), 0);
@@ -1117,14 +1151,19 @@ export class Kernel {
 			consoleSize: this.consoleSize, input, disks: sealed.map((s) => s.state),
 			devices: this.saveDevices(),
 		};
+		// Freeze DAX resizes across the commit hold window once RAM & geometry are captured.
+		if (this.dax.enabled) this.snapshotHeld = true;
+		const daxDone = this.dax.enabled ? this.dax.commitAll() : null;
+		const durable = sealed.map((s) => s.done);
+		if (daxDone) durable.push(daxDone);
 		try {
 			this.onSnapshot?.(snap);
 		} catch {}
-		if (w.commit) return this.holdForCommit(w, snap, durable);
+		if (w.commit) return this.holdForCommit(w, snap, durable, daxDone);
 		// Hold the snapshot point until DAX commits finish so a resumed guest
 		// cannot mutate the live DAX window during an async commit, and record
 		// the post-commit DAX backing identity before resolving.
-		if (this.dax.enabled) return this.#holdForDaxCommit(w, snap, durable);
+		if (this.dax.enabled) return this.#holdForDaxCommit(w, snap, durable, daxDone!);
 		// The kernel ends at its next suspension point, before any task runs.
 		if (w.stop) this.stop({ reason: "stopped after a snapshot" });
 		Promise.all(durable).then(() => w.resolve(snap),
@@ -1132,15 +1171,20 @@ export class Kernel {
 		return 0;
 	}
 
-	async #holdForDaxCommit(w: SnapshotWaiter, snap: KernelSnapshot, durable: Promise<void>[]): Promise<number> {
+	async #holdForDaxCommit(w: SnapshotWaiter, snap: KernelSnapshot, durable: Promise<void>[], daxDone: Promise<void>): Promise<number> {
 		this.snapshotHeld = true;
 		const heldAt = { wall: this.wallClock(), mono: performance.now() };
-		const sealed = Promise.all(durable);
+		const settled = Promise.allSettled(durable);
+		const sealed = settled.then((results) => {
+			const bad = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+			if (bad) throw bad.reason;
+		});
 		this.heldDurable = sealed.then(() => true, () => false);
 		try {
 			await sealed;
 			snap.devices.dax = this.dax.saveState(true);
 		} catch (e) {
+			await daxDone.catch(() => {});
 			this.#leaveHold(heldAt);
 			w.reject(new Error(`snapshot: saving a disk failed: ${(e as Error)?.message ?? e}`));
 			return 0;
@@ -1169,10 +1213,14 @@ export class Kernel {
 	 * stop. Host events meanwhile (frames, input, vsock packets, sync
 	 * requests) only queue or set IRQ bits, as while the kernel is busy.
 	 */
-	async holdForCommit(w: SnapshotWaiter, snap: KernelSnapshot, durable: Promise<void>[]): Promise<number> {
+	async holdForCommit(w: SnapshotWaiter, snap: KernelSnapshot, durable: Promise<void>[], daxDone: Promise<void> | null = null): Promise<number> {
 		this.snapshotHeld = true;
 		const heldAt = { wall: this.wallClock(), mono: performance.now() };
-		const sealed = Promise.all(durable);
+		const settled = Promise.allSettled(durable);
+		const sealed = settled.then((results) => {
+			const bad = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+			if (bad) throw bad.reason;
+		});
 		this.heldDurable = sealed.then(() => true, () => false);
 		const ac = new AbortController();
 		let timedOut = false;
@@ -1191,6 +1239,8 @@ export class Kernel {
 		} catch (e) {
 			cancel();
 			if (!ac.signal.aborted) ac.abort(e);
+			// Never resume the guest while an async DAX writeback is still reading the live window.
+			if (daxDone) await daxDone.catch(() => {});
 			this.#leaveHold(heldAt);
 			const why = (e as Error)?.message ?? String(e);
 			w.reject(new SnapshotCommitError(`snapshot: not committed (${why}); ${this.result ? `the kernel has ended (${this.result.reason})` : "the kernel runs on"}`, { timedOut, cause: e }));
@@ -1482,7 +1532,15 @@ export class Kernel {
 		// kwemu asks for the JIT in kw_cpu_init, early in _start (and in
 		// kw_host_reset after a restore).
 		this.jit.attach(ex);
-		if (this.dax.enabled) this.dax.attach(this.memory, this.ramBytes);
+		if (this.dax.enabled) {
+			this.dax.attach(this.memory, this.ramBytes);
+			if (restore) {
+				// Re-verify DAX backing identity against the exact bytes attached/loaded
+				// into linear memory (closes TOCTOU between preflight and attach).
+				const postWhy = snapshotDaxMismatch(restore.devices?.dax, this.dax.saveState(true));
+				if (postWhy) throw new Error(`snapshot: ${postWhy}`);
+			}
+		}
 
 		// The kernel copies the initrd into memory it allocates (top-down);
 		// refuse to boot early if that cannot leave the kernel 32 MiB.

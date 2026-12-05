@@ -221,6 +221,22 @@ describe("DaxHost", () => {
 			"resize:32768",
 		]);
 
+		// RAM-only attachMemory backend WITHOUT a resize() hook must reject resize.
+		const noResizeDev: DaxDevice = {
+			windowLen: DAX_SUBSECTION_SIZE,
+			diskSize: 4096 * 4,
+			attachMemory() {},
+		};
+		const noResizeHost = new DaxHost(k, [noResizeDev]);
+		noResizeHost.attach(ramOnlyMem, ramBytes);
+		assert.throws(() => noResizeHost.resize(0, 4096 * 8), /without a device\.resize\(\) hook/);
+		assert.equal(noResizeDev.diskSize, 4096 * 4);
+
+		// Resize is frozen while snapshotHeld is true.
+		(k as unknown as { snapshotHeld: boolean }).snapshotHeld = true;
+		assert.throws(() => host.resize(0, 4096 * 12), /while a snapshot is in progress/);
+		(k as unknown as { snapshotHeld: boolean }).snapshotHeld = false;
+
 		// Without attachMemory, window() must still reject a buffer that does not cover the DAX window.
 		const plain = new MemoryDaxDisk({ diskSize: 4096 * 4, windowLen: DAX_SUBSECTION_SIZE });
 		const plainHost = new DaxHost(k, [plain]);
@@ -287,6 +303,32 @@ describe("DaxHost", () => {
 		const p = multi.commitAll();
 		rejectCommit0(new Error("async boom"));
 		await assert.rejects(p, /async boom|sync boom/);
+
+		// Cross-realm thenable (not `instanceof Promise`) must be awaited by commitAll and wasm imports.
+		let resolveThenable!: () => void;
+		const thenable = { then: (res: () => void) => { resolveThenable = res; } };
+		const thenableDev: DaxDevice = {
+			windowLen: DAX_SUBSECTION_SIZE,
+			diskSize: 4096 * 4,
+			attachMemory() {},
+			commit: () => thenable as unknown as Promise<void>,
+		};
+		const thenableHost = new DaxHost(fakeKernel(ramMem).k, [thenableDev]);
+		thenableHost.attach(ramMem, 65536 * 4);
+		let commitSettled = false;
+		const cp = thenableHost.commitAll().then(() => { commitSettled = true; });
+		await new Promise((r) => setTimeout(r, 0));
+		assert.equal(commitSettled, false);
+		resolveThenable();
+		await cp;
+		assert.equal(commitSettled, true);
+		const tImps = thenableHost.imports() as { wasm_driver_dax_commit: (idx: number, tag: bigint) => number };
+		assert.equal(tImps.wasm_driver_dax_commit(0, 99n), 1);
+		assert.equal(thenableHost.inflight, 1);
+		await new Promise((r) => setTimeout(r, 0));
+		resolveThenable();
+		await new Promise((r) => setTimeout(r, 0));
+		assert.equal(thenableHost.inflight, 0);
 	});
 
 	it("FileDaxDisk loads, commits dirty pages, unmaps, resizes, hashes, and drops uncommitted writes on close", () => {
@@ -386,7 +428,21 @@ describe("DaxHost", () => {
 		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, readOnly: true }]) ?? "", /kwdax0 readOnly/);
 		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, identity: "sha256:bbbb" }]) ?? "", /backing contents\/identity/);
 		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, identity: undefined }]) ?? "", /no snapshotState/);
+		assert.match(snapshotDaxMismatch([{ ...saved[0]!, identity: undefined }], saved) ?? "", /no backing identity/);
 		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, gen: 1 }]) ?? "", /generation/);
+
+		// Reattaching a MemoryDaxDisk to a fresh linear memory preserves its previous live bytes & identity.
+		const memSeed = new Uint8Array(4096 * 2).fill(0xab);
+		const mDisk = new MemoryDaxDisk({ diskSize: 4096 * 2, windowLen: DAX_SUBSECTION_SIZE, initial: memSeed });
+		const buf1 = new Uint8Array(DAX_SUBSECTION_SIZE);
+		mDisk.attach(buf1);
+		buf1.fill(0xcd, 0, 4096);
+		const idAfterEdit = mDisk.snapshotState();
+		const buf2 = new Uint8Array(DAX_SUBSECTION_SIZE);
+		mDisk.attach(buf2);
+		assert.equal(buf2[0], 0xcd);
+		assert.equal(buf2[4096], 0xab);
+		assert.deepEqual(mDisk.snapshotState(), idAfterEdit);
 
 		const snap: KernelSnapshot = {
 			version: 1,
@@ -404,12 +460,15 @@ describe("DaxHost", () => {
 		const decoded = decodeSnapshot(encodeSnapshot(snap));
 		assert.deepEqual(decoded.devices.dax, saved);
 
-		// applyDaxMemLimit places mem= before `--`, allows smaller mem=, and rejects larger/invalid/truncated cmdlines.
+		// applyDaxMemLimit handles Linux quoting rules, places mem= before `--`, allows smaller mem=, and rejects larger/tiny/invalid/truncated cmdlines.
 		const ram = 512 * 1024 * 1024;
 		assert.equal(applyDaxMemLimit("console=hvc0 rdinit=/init", ram), "mem=524288K console=hvc0 rdinit=/init");
 		assert.equal(applyDaxMemLimit("console=hvc0 -- mem=2G", ram), "mem=524288K console=hvc0 -- mem=2G");
 		assert.equal(applyDaxMemLimit("console=hvc0 mem=256M", ram), "mem=524288K console=hvc0 mem=256M");
 		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=1G", ram), /exceeds allocated guest RAM/);
+		assert.throws(() => applyDaxMemLimit('console=hvc0 "mem=1G"', ram), /exceeds allocated guest RAM/);
+		assert.throws(() => applyDaxMemLimit('console=hvc0 mem="1G"', ram), /exceeds allocated guest RAM/);
+		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=4K", ram), /below minimum guest RAM/);
 		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=0", ram), /exceeds allocated guest RAM/);
 		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=bogus", ram), /exceeds allocated guest RAM/);
 		assert.throws(() => applyDaxMemLimit("x".repeat(505), ram), /COMMAND_LINE_SIZE/);

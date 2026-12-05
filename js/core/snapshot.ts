@@ -319,14 +319,14 @@ export function snapshotDaxMismatch(saved: DaxDeviceSnapshot[] | undefined, curr
 			return `DAX device kwdax${i} pageSize is ${b.pageSize}, the snapshot has ${a.pageSize}`;
 		if (b.readOnly !== a.readOnly)
 			return `DAX device kwdax${i} readOnly is ${b.readOnly}, the snapshot has ${a.readOnly}`;
-		if (a.identity !== undefined) {
-			if (b.identity === undefined)
-				return `DAX device kwdax${i} cannot be checked against the snapshot (no snapshotState)`;
-			if (b.identity !== a.identity)
-				return `DAX device kwdax${i} backing contents/identity (${b.identity}) do not match the snapshot (${a.identity})`;
-			if ((b.gen ?? 0) !== (a.gen ?? 0))
-				return `DAX device kwdax${i} generation is ${b.gen ?? 0}, the snapshot has ${a.gen ?? 0}`;
-		}
+		if (a.identity === undefined)
+			return `DAX device kwdax${i} snapshot has no backing identity and cannot be verified`;
+		if (b.identity === undefined)
+			return `DAX device kwdax${i} cannot be checked against the snapshot (no snapshotState)`;
+		if (b.identity !== a.identity)
+			return `DAX device kwdax${i} backing contents/identity (${b.identity}) do not match the snapshot (${a.identity})`;
+		if ((b.gen ?? 0) !== (a.gen ?? 0))
+			return `DAX device kwdax${i} generation is ${b.gen ?? 0}, the snapshot has ${a.gen ?? 0}`;
 	}
 	return null;
 }
