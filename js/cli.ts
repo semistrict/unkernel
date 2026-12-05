@@ -483,6 +483,10 @@ process.stderr.write(`[host] kernel ${rel(kernelPath)}, initrd ${useBundle ? "bu
 const disks: BlockDevice[] = [];
 const diskSpecsOut: DiskSpec[] = [];
 const daxDisks: DaxDevice[] = [];
+if (daxSpecs.length && worker) {
+	process.stderr.write("[host] --dax is not supported in worker mode (--worker / --cpus > 1)\n");
+	process.exit(1);
+}
 for (const rawSpec of daxSpecs) {
 	const ro = rawSpec.endsWith(":ro") && !existsSync(rawSpec);
 	const body = ro ? rawSpec.slice(0, -3) : rawSpec;

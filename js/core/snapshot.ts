@@ -295,9 +295,10 @@ export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDev
 }
 
 /**
- * Why `current` DAX devices cannot resume `saved` (a snapshot's DAX geometry),
- * or null if they can: the same number of devices, each with the same
- * physBase, windowLen, diskSize, pageSize and readOnly flag.
+ * Why `current` DAX devices cannot resume `saved` (a snapshot's DAX geometry
+ * and backing identity), or null if they can: the same number of devices, each
+ * with the same physBase, windowLen, diskSize, pageSize, readOnly flag, and
+ * backing identity/generation.
  */
 export function snapshotDaxMismatch(saved: DaxDeviceSnapshot[] | undefined, current: DaxDeviceSnapshot[]): string | null {
 	const s = saved ?? [];
@@ -318,6 +319,14 @@ export function snapshotDaxMismatch(saved: DaxDeviceSnapshot[] | undefined, curr
 			return `DAX device kwdax${i} pageSize is ${b.pageSize}, the snapshot has ${a.pageSize}`;
 		if (b.readOnly !== a.readOnly)
 			return `DAX device kwdax${i} readOnly is ${b.readOnly}, the snapshot has ${a.readOnly}`;
+		if (a.identity !== undefined) {
+			if (b.identity === undefined)
+				return `DAX device kwdax${i} cannot be checked against the snapshot (no snapshotState)`;
+			if (b.identity !== a.identity)
+				return `DAX device kwdax${i} backing contents/identity (${b.identity}) do not match the snapshot (${a.identity})`;
+			if ((b.gen ?? 0) !== (a.gen ?? 0))
+				return `DAX device kwdax${i} generation is ${b.gen ?? 0}, the snapshot has ${a.gen ?? 0}`;
+		}
 	}
 	return null;
 }

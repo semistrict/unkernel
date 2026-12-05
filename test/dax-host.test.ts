@@ -7,9 +7,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { DAX_DEFAULT_BASE, DAX_F_RO, DAX_SECTION_SIZE, DaxHost, IRQ_DAX, MemoryDaxDisk, type DaxDevice, type DaxDeviceSnapshot, type DaxMemoryLayout } from "../js/core/dax.ts";
-import type { Kernel } from "../js/core/kernel.ts";
+import { DAX_DEFAULT_BASE, DAX_F_RO, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxHost, IRQ_DAX, MemoryDaxDisk, type DaxDevice, type DaxDeviceSnapshot, type DaxMemoryLayout } from "../js/core/dax.ts";
+import { applyDaxMemLimit, type Kernel } from "../js/core/kernel.ts";
+import type { Platform } from "../js/core/instance.ts";
 import { decodeSnapshot, encodeSnapshot, snapshotDaxMismatch, type KernelSnapshot } from "../js/core/snapshot.ts";
+import { checkWorkerOptions } from "../js/core/worker-host.ts";
 import { FileDaxDisk } from "../js/node/dax.ts";
 
 function fakeKernel(memory: WebAssembly.Memory) {
@@ -34,15 +36,15 @@ describe("DaxHost", () => {
 		seed.fill(0xa5, 4096, 8192);
 		const dev = new MemoryDaxDisk({
 			diskSize: 4096 * 4,
-			windowLen: 4096 * 8,
+			windowLen: DAX_SUBSECTION_SIZE,
 			initial: seed,
 		});
-		const totalPages = BigInt((DAX_DEFAULT_BASE + 512 * 1024) / 65536);
+		const totalPages = BigInt((DAX_DEFAULT_BASE + DAX_SUBSECTION_SIZE) / 65536);
 		const mem64 = new WebAssembly.Memory({ initial: totalPages, maximum: totalPages, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
 		const { k, irqs } = fakeKernel(mem64);
 		const host = new DaxHost(k, [dev]);
 
-		assert.equal(host.requiredBytes(512 * 1024 * 1024), DAX_DEFAULT_BASE + 65536);
+		assert.equal(host.requiredBytes(512 * 1024 * 1024), DAX_DEFAULT_BASE + DAX_SUBSECTION_SIZE);
 		host.attach(mem64);
 
 		const imps = host.imports() as {
@@ -58,7 +60,7 @@ describe("DaxHost", () => {
 
 		const dv = new DataView(mem64.buffer);
 		assert.equal(dv.getBigUint64(64, true), BigInt(DAX_DEFAULT_BASE));
-		assert.equal(dv.getBigUint64(72, true), BigInt(4096 * 8));
+		assert.equal(dv.getBigUint64(72, true), BigInt(DAX_SUBSECTION_SIZE));
 		assert.equal(dv.getBigUint64(80, true), BigInt(4096 * 4));
 		assert.equal(dv.getUint32(88, true), 4096);
 		assert.equal(dv.getUint32(92, true), 0);
@@ -81,8 +83,46 @@ describe("DaxHost", () => {
 		assert.equal(dv.getBigUint64(80, true), BigInt(4096 * 8));
 	});
 
+	it("rejects overlapping windows, shared sections, and unaligned geometry", () => {
+		const dummyMem = new WebAssembly.Memory({ initial: 1n, maximum: 1n, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
+		const { k } = fakeKernel(dummyMem);
+
+		// Unaligned physBase (not 128 MiB section-aligned).
+		assert.throws(
+			() => new DaxHost(k, [new MemoryDaxDisk({ diskSize: 4096, windowLen: DAX_SUBSECTION_SIZE, physBase: DAX_DEFAULT_BASE + 4096 })]),
+			/section-aligned/,
+		);
+		// Sub-2 MiB windowLen.
+		assert.throws(
+			() => new DaxHost(k, [new MemoryDaxDisk({ diskSize: 4096, windowLen: 4096 * 8 })]),
+			/multiple of 2097152/,
+		);
+		// Identical / overlapping explicit physBase.
+		assert.throws(
+			() => new DaxHost(k, [
+				new MemoryDaxDisk({ diskSize: 4096, windowLen: DAX_SUBSECTION_SIZE, physBase: DAX_DEFAULT_BASE }),
+				new MemoryDaxDisk({ diskSize: 4096, windowLen: DAX_SUBSECTION_SIZE, physBase: DAX_DEFAULT_BASE }),
+			]),
+			/overlaps/,
+		);
+		// Multi-section first device overlapping second device's explicit physBase.
+		assert.throws(
+			() => new DaxHost(k, [
+				new MemoryDaxDisk({ diskSize: 4096, windowLen: DAX_SECTION_SIZE + DAX_SUBSECTION_SIZE, physBase: DAX_DEFAULT_BASE }),
+				new MemoryDaxDisk({ diskSize: 4096, windowLen: DAX_SUBSECTION_SIZE, physBase: DAX_DEFAULT_BASE + DAX_SECTION_SIZE }),
+			]),
+			/overlaps/,
+		);
+		// Disjoint 128 MiB sections succeed.
+		const ok = new DaxHost(k, [
+			new MemoryDaxDisk({ diskSize: 4096, windowLen: DAX_SUBSECTION_SIZE, physBase: DAX_DEFAULT_BASE }),
+			new MemoryDaxDisk({ diskSize: 4096, windowLen: DAX_SUBSECTION_SIZE, physBase: DAX_DEFAULT_BASE + DAX_SECTION_SIZE }),
+		]);
+		assert.equal(ok.entries.length, 2);
+	});
+
 	it("invokes optional createMemory and attachMemory hooks", () => {
-		const totalPages = BigInt((DAX_DEFAULT_BASE + 65536) / 65536);
+		const totalPages = BigInt((DAX_DEFAULT_BASE + DAX_SUBSECTION_SIZE) / 65536);
 		const customMem = new WebAssembly.Memory({ initial: totalPages, maximum: totalPages, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
 		let createdArgs: [number, number, boolean] | null = null;
 		let attachedLayout: DaxMemoryLayout | null = null;
@@ -90,7 +130,7 @@ describe("DaxHost", () => {
 		const order: string[] = [];
 
 		const dev: DaxDevice = {
-			windowLen: 4096 * 8,
+			windowLen: DAX_SUBSECTION_SIZE,
 			diskSize: 4096 * 4,
 			createMemory(ramBytes, totalBytes, shared) {
 				createdArgs = [ramBytes, totalBytes, shared];
@@ -104,7 +144,7 @@ describe("DaxHost", () => {
 			},
 			attach(window) {
 				assert.equal(window.byteOffset, DAX_DEFAULT_BASE);
-				assert.equal(window.byteLength, 4096 * 8);
+				assert.equal(window.byteLength, DAX_SUBSECTION_SIZE);
 				order.push("attach");
 			},
 			close() {
@@ -125,8 +165,8 @@ describe("DaxHost", () => {
 			ramLimit: DAX_DEFAULT_BASE,
 			ramBytes: 512 * 1024 * 1024,
 			physBase: DAX_DEFAULT_BASE,
-			windowLen: 4096 * 8,
-			totalBytes: DAX_DEFAULT_BASE + 4096 * 8,
+			windowLen: DAX_SUBSECTION_SIZE,
+			totalBytes: DAX_DEFAULT_BASE + DAX_SUBSECTION_SIZE,
 		});
 
 		host.close();
@@ -139,12 +179,12 @@ describe("DaxHost", () => {
 		const ramOnlyMem = new WebAssembly.Memory({ initial: 4n, maximum: 4n, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
 		const calls: string[] = [];
 		const dev: DaxDevice = {
-			windowLen: 4096 * 8,
+			windowLen: DAX_SUBSECTION_SIZE,
 			diskSize: 4096 * 4,
 			attachMemory(_mem, layout) {
 				assert.equal(layout.ramBytes, ramBytes);
 				assert.equal(layout.physBase, DAX_DEFAULT_BASE);
-				assert.equal(layout.windowLen, 4096 * 8);
+				assert.equal(layout.windowLen, DAX_SUBSECTION_SIZE);
 				calls.push("attachMemory");
 			},
 			commit(win, diskSize) {
@@ -182,23 +222,31 @@ describe("DaxHost", () => {
 		]);
 
 		// Without attachMemory, window() must still reject a buffer that does not cover the DAX window.
-		const plain = new MemoryDaxDisk({ diskSize: 4096 * 4, windowLen: 4096 * 8 });
+		const plain = new MemoryDaxDisk({ diskSize: 4096 * 4, windowLen: DAX_SUBSECTION_SIZE });
 		const plainHost = new DaxHost(k, [plain]);
 		assert.throws(() => plainHost.attach(ramOnlyMem, ramBytes), RangeError);
 	});
 
-	it("handles async commit completions via reap and IRQ_DAX", async () => {
+	it("handles async commit completions, failing resize rollback, and sibling sync throw in commitAll", async () => {
 		let resolveCommit!: () => void;
-		const dev = {
-			windowLen: 4096 * 4,
+		let rejectCommit0!: (e: Error) => void;
+		const dev0: DaxDevice = {
+			windowLen: DAX_SUBSECTION_SIZE,
 			diskSize: 4096 * 4,
 			commit: () => new Promise<void>((r) => { resolveCommit = r; }),
+			resize: () => { throw new Error("ftruncate failed"); },
 		};
-		const totalPages = BigInt((DAX_DEFAULT_BASE + 65536) / 65536);
+		const totalPages = BigInt((DAX_DEFAULT_BASE + DAX_SUBSECTION_SIZE) / 65536);
 		const mem64 = new WebAssembly.Memory({ initial: totalPages, maximum: totalPages, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
 		const { k, irqs } = fakeKernel(mem64);
-		const host = new DaxHost(k, [dev]);
+		const host = new DaxHost(k, [dev0]);
 		host.attach(mem64);
+
+		// Failing resize must NOT update diskSize or raise IRQ_DAX.
+		assert.throws(() => host.resize(0, 4096 * 8), /ftruncate failed/);
+		assert.equal(dev0.diskSize, 4096 * 4);
+		assert.equal(host.changedMask, 0);
+		assert.equal(irqs.length, 0);
 
 		const imps = host.imports() as {
 			wasm_driver_dax_commit: (idx: number, tag: bigint) => number;
@@ -219,9 +267,29 @@ describe("DaxHost", () => {
 		assert.equal(dv.getBigUint64(128, true), 0x12345678n);
 		assert.equal(dv.getInt32(136, true), 0);
 		assert.equal(imps.wasm_driver_dax_reap(128n), 0);
+
+		// commitAll() must still observe an async commit when a sibling throws synchronously.
+		const ramMem = new WebAssembly.Memory({ initial: 4n, maximum: 4n, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
+		const asyncDev: DaxDevice = {
+			windowLen: DAX_SUBSECTION_SIZE,
+			diskSize: 4096 * 4,
+			attachMemory() {},
+			commit: () => new Promise<void>((_, rej) => { rejectCommit0 = rej; }),
+		};
+		const throwDev: DaxDevice = {
+			windowLen: DAX_SUBSECTION_SIZE,
+			diskSize: 4096 * 4,
+			attachMemory() {},
+			commit: () => { throw new Error("sync boom"); },
+		};
+		const multi = new DaxHost(fakeKernel(ramMem).k, [asyncDev, throwDev]);
+		multi.attach(ramMem, 65536 * 4);
+		const p = multi.commitAll();
+		rejectCommit0(new Error("async boom"));
+		await assert.rejects(p, /async boom|sync boom/);
 	});
 
-	it("FileDaxDisk loads, commits dirty pages, unmaps, and resizes", () => {
+	it("FileDaxDisk loads, commits dirty pages, unmaps, resizes, hashes, and drops uncommitted writes on close", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "unkernel-dax-test-"));
 		try {
 			const img = path.join(dir, "disk.img");
@@ -230,12 +298,16 @@ describe("DaxHost", () => {
 			init.fill(0x22, 4096, 8192);
 			fs.writeFileSync(img, init);
 
-			const disk = new FileDaxDisk(img, { windowLen: 4096 * 8 });
+			const disk = new FileDaxDisk(img, { windowLen: DAX_SUBSECTION_SIZE });
 			assert.equal(disk.diskSize, 4096 * 4);
-			assert.equal(disk.windowLen, 4096 * 8);
+			assert.equal(disk.windowLen, DAX_SUBSECTION_SIZE);
 			assert.equal(disk.readOnly, false);
 
-			const totalPages = BigInt((DAX_DEFAULT_BASE + 65536) / 65536);
+			// FileDaxDisk and MemoryDaxDisk produce the exact same SHA-256 identity for identical bytes.
+			const memCopy = new MemoryDaxDisk({ diskSize: 4096 * 4, windowLen: DAX_SUBSECTION_SIZE, initial: init });
+			assert.deepEqual(disk.snapshotState(), memCopy.snapshotState());
+
+			const totalPages = BigInt((DAX_DEFAULT_BASE + DAX_SUBSECTION_SIZE) / 65536);
 			const mem64 = new WebAssembly.Memory({ initial: totalPages, maximum: totalPages, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
 			const { k } = fakeKernel(mem64);
 			const host = new DaxHost(k, [disk]);
@@ -265,34 +337,41 @@ describe("DaxHost", () => {
 			assert.equal(win[4096], 0);
 			assert.equal(fs.readFileSync(img)[4096], 0);
 
-			// Resize up to 8 pages and write page 7.
+			// Resize up to 8 pages, write page 7, explicitly flush, then write page 6 WITHOUT flushing before close.
 			host.resize(0, 4096 * 8);
 			win.fill(0x77, 4096 * 7, 4096 * 8);
+			disk.flush();
+			win.fill(0x99, 4096 * 6, 4096 * 7);
 			disk.close();
 
 			const onDisk2 = fs.readFileSync(img);
 			assert.equal(onDisk2.byteLength, 4096 * 8);
 			assert.equal(onDisk2[4096 * 7], 0x77);
+			// Uncommitted write on page 6 must NOT be flushed implicitly by close().
+			assert.equal(onDisk2[4096 * 6], 0);
 
-			// Read-only flag is exposed.
+			// Read-only flag is exposed and resize is rejected.
 			const roDisk = new FileDaxDisk(img, { readOnly: true, windowLen: DAX_SECTION_SIZE });
 			const hostRo = new DaxHost(k, [roDisk]);
 			const roImps = hostRo.imports() as { wasm_driver_dax_info: (idx: number, info: bigint) => number };
 			assert.equal(roImps.wasm_driver_dax_info(0, 64n), 0);
 			assert.equal(new DataView(mem64.buffer).getUint32(92, true), DAX_F_RO);
+			assert.throws(() => hostRo.resize(0, 4096 * 16), /read-only/);
 			roDisk.close();
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
 
-	it("validates DAX snapshot geometry and round-trips it through encodeSnapshot/decodeSnapshot", () => {
+	it("validates DAX snapshot geometry and backing identity, cmdline mem limit, and worker-mode rejection", () => {
 		const saved: DaxDeviceSnapshot[] = [{
 			physBase: DAX_DEFAULT_BASE,
 			windowLen: 768 * 1024 * 1024,
 			diskSize: 640 * 1024 * 1024,
 			pageSize: 4096,
 			readOnly: false,
+			identity: "sha256:aaaa",
+			gen: 0,
 		}];
 		assert.equal(snapshotDaxMismatch(undefined, []), null);
 		assert.equal(snapshotDaxMismatch([], []), null);
@@ -305,6 +384,9 @@ describe("DaxHost", () => {
 		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, diskSize: 320 * 1024 * 1024 }]) ?? "", /kwdax0 diskSize/);
 		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, pageSize: 8192 }]) ?? "", /kwdax0 pageSize/);
 		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, readOnly: true }]) ?? "", /kwdax0 readOnly/);
+		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, identity: "sha256:bbbb" }]) ?? "", /backing contents\/identity/);
+		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, identity: undefined }]) ?? "", /no snapshotState/);
+		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, gen: 1 }]) ?? "", /generation/);
 
 		const snap: KernelSnapshot = {
 			version: 1,
@@ -321,5 +403,22 @@ describe("DaxHost", () => {
 		};
 		const decoded = decodeSnapshot(encodeSnapshot(snap));
 		assert.deepEqual(decoded.devices.dax, saved);
+
+		// applyDaxMemLimit places mem= before `--`, allows smaller mem=, and rejects larger/invalid/truncated cmdlines.
+		const ram = 512 * 1024 * 1024;
+		assert.equal(applyDaxMemLimit("console=hvc0 rdinit=/init", ram), "mem=524288K console=hvc0 rdinit=/init");
+		assert.equal(applyDaxMemLimit("console=hvc0 -- mem=2G", ram), "mem=524288K console=hvc0 -- mem=2G");
+		assert.equal(applyDaxMemLimit("console=hvc0 mem=256M", ram), "mem=524288K console=hvc0 mem=256M");
+		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=1G", ram), /exceeds allocated guest RAM/);
+		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=0", ram), /exceeds allocated guest RAM/);
+		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=bogus", ram), /exceeds allocated guest RAM/);
+		assert.throws(() => applyDaxMemLimit("x".repeat(505), ram), /COMMAND_LINE_SIZE/);
+
+		// Worker mode must reject dax upfront.
+		const fakePlatform = { spawnWorker: () => { throw new Error("unused"); } } as unknown as Platform;
+		assert.throws(
+			() => checkWorkerOptions(fakePlatform, { dax: [new MemoryDaxDisk({ diskSize: 4096, windowLen: DAX_SUBSECTION_SIZE })] }),
+			/dax is inline only/,
+		);
 	});
 });

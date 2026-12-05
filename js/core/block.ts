@@ -215,6 +215,7 @@ export class BlockHost {
 			for (let i = 0; i < nseg; i++) {
 				const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
 				const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
+				if (a < 0 || l < 0 || a + l > u8.byteLength) return -EIO;
 				views.push(u8.subarray(a, a + l));
 			}
 		}

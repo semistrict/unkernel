@@ -4,20 +4,22 @@
 // memory DAX window, writes back dirty 4 KiB pages on commit via a shadow
 // buffer, zeroes discarded ranges on unmap, and supports online ftruncate grow.
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
-import { DAX_SECTION_SIZE, type DaxDevice } from "../core/dax.ts";
+import { DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, type DaxDevice, type DaxSnapshotIdentity } from "../core/dax.ts";
 
 const PAGE = 4096;
 const IO_CHUNK = 16 * 1024 * 1024;
+const WORDS_PER_PAGE = PAGE / 4;
 
 export interface FileDaxDiskOptions {
-	/** Total DAX window size in bytes (ceiling for online resize; default max(fileSize, 512 MiB)). */
+	/** Total DAX window size in bytes (ceiling for online resize; multiple of 2 MiB; default max(fileSize, 512 MiB)). */
 	windowLen?: number;
-	/** Physical base address in Wasm linear memory (default: auto >= 4 GiB). */
+	/** Physical base address in Wasm linear memory (default: auto >= 4 GiB, 128 MiB aligned). */
 	physBase?: number;
 	/** Host page/discard alignment in bytes (default 4096). */
 	pageSize?: number;
-	/** Open read-only (guest writes fail with EROFS). */
+	/** Open read-only (guest writes/unmaps/resizes fail). */
 	readOnly?: boolean;
 }
 
@@ -77,6 +79,10 @@ export class FileDaxDisk implements DaxDevice {
 			fs.closeSync(this.fd);
 			throw new Error(`dax: windowLen (${this.windowLen}) is smaller than ${filePath} (${this.diskSize})`);
 		}
+		if (this.windowLen < DAX_SUBSECTION_SIZE || this.windowLen % DAX_SUBSECTION_SIZE !== 0) {
+			fs.closeSync(this.fd);
+			throw new Error(`dax: windowLen (${this.windowLen}) must be a positive multiple of ${DAX_SUBSECTION_SIZE} (2 MiB)`);
+		}
 	}
 
 	attach(window: Uint8Array): void {
@@ -101,11 +107,13 @@ export class FileDaxDisk implements DaxDevice {
 		}
 	}
 
-	#writeRange(window: Uint8Array, start: number, len: number): void {
+	#writeBuffer(buf: Uint8Array, fileOff: number): void {
 		let done = 0;
-		while (done < len) {
-			const chunk = Math.min(IO_CHUNK, len - done);
-			done += fs.writeSync(this.fd, window, start + done, chunk, start + done);
+		while (done < buf.byteLength) {
+			const chunk = Math.min(IO_CHUNK, buf.byteLength - done);
+			const n = fs.writeSync(this.fd, buf, done, chunk, fileOff + done);
+			if (n <= 0) throw new Error(`dax: short write to ${this.path} at ${fileOff + done}`);
+			done += n;
 		}
 	}
 
@@ -118,51 +126,70 @@ export class FileDaxDisk implements DaxDevice {
 			this.#shadow = next;
 		}
 		const shadow = this.#shadow;
-		const w32 = new Int32Array(window.buffer, window.byteOffset, diskSize >> 2);
-		const s32 = new Int32Array(shadow.buffer, shadow.byteOffset, diskSize >> 2);
-		const pages = diskSize / PAGE;
-		const wordsPerPage = PAGE >> 2;
-		let runStart = -1;
-		const flushRun = (endPage: number) => {
-			if (runStart < 0) return;
-			const start = runStart * PAGE;
-			const len = (endPage - runStart) * PAGE;
-			this.#writeRange(window, start, len);
-			shadow.set(window.subarray(start, start + len), start);
-			this.stats.dirtyPagesCommitted += endPage - runStart;
-			runStart = -1;
-		};
-		for (let p = 0; p < pages; p++) {
-			const base = p * wordsPerPage;
-			let dirty = false;
-			for (let i = 0; i < wordsPerPage; i++) {
-				if (w32[base + i] !== s32[base + i]) {
-					dirty = true;
-					break;
+		// Scan in bounded chunks so byte offsets/lengths never suffer 32-bit shift
+		// truncation on >= 2 GiB disks, and snapshot each dirty run once before
+		// writing so the shadow always matches the exact bytes persisted to disk.
+		for (let chunkBase = 0; chunkBase < diskSize; chunkBase += IO_CHUNK) {
+			const chunkLen = Math.min(IO_CHUNK, diskSize - chunkBase);
+			const chunkPages = Math.floor(chunkLen / PAGE);
+			const w32 = new Int32Array(window.buffer, window.byteOffset + chunkBase, chunkPages * WORDS_PER_PAGE);
+			const s32 = new Int32Array(shadow.buffer, shadow.byteOffset + chunkBase, chunkPages * WORDS_PER_PAGE);
+			let runStart = -1;
+			const flushRun = (endPage: number) => {
+				if (runStart < 0) return;
+				const start = chunkBase + runStart * PAGE;
+				const len = (endPage - runStart) * PAGE;
+				const copy = window.slice(start, start + len);
+				this.#writeBuffer(copy, start);
+				shadow.set(copy, start);
+				this.stats.dirtyPagesCommitted += endPage - runStart;
+				runStart = -1;
+			};
+			for (let p = 0; p < chunkPages; p++) {
+				const base = p * WORDS_PER_PAGE;
+				let dirty = false;
+				for (let i = 0; i < WORDS_PER_PAGE; i++) {
+					if (w32[base + i] !== s32[base + i]) {
+						dirty = true;
+						break;
+					}
+				}
+				if (dirty) {
+					if (runStart < 0) runStart = p;
+				} else {
+					flushRun(p);
 				}
 			}
-			if (dirty) {
-				if (runStart < 0) runStart = p;
-			} else {
-				flushRun(p);
-			}
+			flushRun(chunkPages);
 		}
-		flushRun(pages);
 		fs.fdatasyncSync(this.fd);
+	}
+
+	/** Explicitly flush any dirty DAX window bytes to disk, surfacing I/O errors. */
+	flush(): void {
+		if (this.readOnly || this.#closed || !this.#window) return;
+		this.commit(this.#window, this.diskSize);
 	}
 
 	unmap(window: Uint8Array, off: number, len: number): void {
 		if (this.readOnly || this.#closed || len <= 0) return;
 		this.stats.unmaps++;
 		window.fill(0, off, off + len);
-		this.#writeRange(window, off, len);
+		const zeros = new Uint8Array(Math.min(len, IO_CHUNK));
+		let done = 0;
+		while (done < len) {
+			const chunk = Math.min(zeros.byteLength, len - done);
+			this.#writeBuffer(chunk === zeros.byteLength ? zeros : zeros.subarray(0, chunk), off + done);
+			done += chunk;
+		}
 		if (this.#shadow && off + len <= this.#shadow.byteLength) {
 			this.#shadow.fill(0, off, off + len);
 		}
 	}
 
 	resize(newSize: number, window: Uint8Array): void {
-		if (this.readOnly || this.#closed) return;
+		if (this.readOnly) throw new Error(`dax: cannot resize read-only disk ${this.path}`);
+		if (this.#closed) throw new Error(`dax: cannot resize closed disk ${this.path}`);
 		const prevSize = this.#fileSize;
 		fs.ftruncateSync(this.fd, newSize);
 		this.#fileSize = newSize;
@@ -176,15 +203,40 @@ export class FileDaxDisk implements DaxDevice {
 		}
 	}
 
+	/** Content SHA-256 of the durable backing file over `[0, diskSize)` for snapshot validation. */
+	snapshotState(): DaxSnapshotIdentity {
+		if (this.#closed) throw new Error(`dax: ${this.path} is closed`);
+		const hash = createHash("sha256");
+		const buf = Buffer.allocUnsafe(Math.min(IO_CHUNK, this.diskSize));
+		let off = 0;
+		while (off < this.diskSize) {
+			const len = Math.min(buf.byteLength, this.diskSize - off);
+			let done = 0;
+			while (done < len) {
+				const n = fs.readSync(this.fd, buf, done, len - done, off + done);
+				if (n <= 0) {
+					buf.fill(0, done, len);
+					break;
+				}
+				done += n;
+			}
+			hash.update(len === buf.byteLength ? buf : buf.subarray(0, len));
+			off += len;
+		}
+		return { identity: `sha256:${hash.digest("hex")}`, gen: 0 };
+	}
+
+	/**
+	 * Release the file descriptor without implicitly flushing uncommitted
+	 * volatile pages (matching FileDisk.close() and power-loss semantics).
+	 * Callers that want to persist host-side edits before closing should call
+	 * flush() or commit() first.
+	 */
 	close(): void {
 		if (this.#closed) return;
-		try {
-			if (!this.readOnly && this.#window) this.commit(this.#window, this.diskSize);
-		} finally {
-			this.#closed = true;
-			this.#window = null;
-			this.#shadow = null;
-			fs.closeSync(this.fd);
-		}
+		this.#closed = true;
+		this.#window = null;
+		this.#shadow = null;
+		fs.closeSync(this.fd);
 	}
 }

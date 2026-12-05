@@ -469,7 +469,8 @@ test("DAX snapshot + live restore: online grow 320 -> 640 MiB, unsynced dirty mm
 	}
 	checkXfsRepair(origImg);
 
-	// Restoring a DAX snapshot without DAX or with a mismatched diskSize must fail loudly.
+	// Restoring a DAX snapshot without DAX, with a mismatched diskSize, or onto a same-sized
+	// image whose backing contents changed (origImg was written after snapshot) must fail loudly.
 	await assert.rejects(
 		createKernel({ kernel: mod, restore: snap, mounts: mounts(), vsock: true, log: () => {} }),
 		/1 DAX device\(s\), which this machine is not given/,
@@ -482,6 +483,15 @@ test("DAX snapshot + live restore: online grow 320 -> 640 MiB, unsynced dirty mm
 		);
 	} finally {
 		wrongDisk.close();
+	}
+	const mutatedDisk = new FileDaxDisk(origImg, { windowLen: WINDOW });
+	try {
+		await assert.rejects(
+			createKernel({ kernel: mod, restore: snap, dax: [mutatedDisk], mounts: mounts(), vsock: true, log: () => {} }),
+			/backing contents\/identity/,
+		);
+	} finally {
+		mutatedDisk.close();
 	}
 
 	// Restore the same snapshot into two independent forked VMs on fork1.xfs and fork2.xfs!
@@ -571,7 +581,11 @@ test("DAX crash recovery: power-cut XFS log replay, large non-power-of-2 xattrs 
 		assert.ok((vm1.stats().dax?.unmaps ?? 0) > 0, "expected PUNCH_HOLE/discard/FITRIM to invoke wasm_driver_dax_unmap");
 
 		// Simulate hard power cut: stop VM abruptly with XFS still mounted and dirty!
+		// FileDaxDisk.close() must NOT flush uncommitted pages on shutdown.
+		const commitsBeforeStop = disk1.stats.commits;
 		await vm1.stop({ reason: "simulated power cut" });
+		disk1.close();
+		assert.equal(disk1.stats.commits, commitsBeforeStop, "power-cut stop/close must not implicitly commit dirty DAX pages");
 	} finally {
 		await vm1.stop().catch(() => {});
 		disk1.close();

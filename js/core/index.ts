@@ -8,8 +8,8 @@ export { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, dec
 export type { DeviceKind, DeviceSnapshots, KernelSnapshot, SnapshotHoldDecision, SnapshotOptions } from "./snapshot.ts";
 export { BaseDisk, CowDisk, F_DISCARD, F_FLUSH, F_RO, F_WRITE_ZEROES, FlushTracker, HttpBase, readDistroHeader, SparseBase, ZERO_BLOCK, ZeroBase } from "./block.ts";
 export type { BlockDevice, BlockStats, CowDiskOptions, CowDiskStats, DiskBase, DiskSnapshotState, DistroHeader, HttpBaseOptions, HttpBaseStats, MaybePromise, OverlayStore, StoreIndex } from "./block.ts";
-export { DAX_DEFAULT_BASE, DAX_F_RO, DAX_SECTION_SIZE, DaxHost, IRQ_DAX, MemoryDaxDisk } from "./dax.ts";
-export type { DaxDevice, DaxDeviceSnapshot, DaxMemoryLayout, DaxStats } from "./dax.ts";
+export { DAX_DEFAULT_BASE, DAX_F_RO, DAX_REQUIRED_IMPORTS, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxHost, IRQ_DAX, MemoryDaxDisk } from "./dax.ts";
+export type { DaxDevice, DaxDeviceSnapshot, DaxMemoryLayout, DaxSnapshotIdentity, DaxStats } from "./dax.ts";
 export { DiskInUseError, OPFS_EXTENT, OpfsDisk } from "./opfs-disk.ts";
 export type { OpfsDiskDir, OpfsDiskOptions, OpfsDiskStats, OpfsFormat, OpfsHeader, OpfsSyncFile } from "./opfs-disk.ts";
 export { KWSPARSE_MAGIC, decodeKwsparse, encodeKwsparse, gunzipIfNeeded, gzipBlob, isZeroBlock, kwsparseHeader, readKwsparse } from "./kwsparse.ts";

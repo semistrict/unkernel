@@ -19,8 +19,8 @@ online resizes are signalled through WASM_IRQ_DAX.
 ---
  drivers/block/Kconfig  |  10 +
  drivers/block/Makefile |   1 +
- drivers/block/kwdax.c  | 632 +++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 643 insertions(+)
+ drivers/block/kwdax.c  | 629 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 640 insertions(+)
  create mode 100644 drivers/block/kwdax.c
 
 diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
@@ -58,7 +58,7 @@ diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/block/kwdax.c
-@@ -0,0 +1,632 @@
+@@ -0,0 +1,629 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwdax: DAX-backed block devices inside Wasm memory64 linear memory.
@@ -447,14 +447,6 @@ new file mode 100644
 +	bool fua = bio->bi_opf & REQ_FUA;
 +	int err = 0;
 +
-+	if (preflush && fua && bio_op(bio) == REQ_OP_WRITE) {
-+		down_write(&kd->copying);
-+		err = kwdax_rw_locked(kd, bio);
-+		if (!err)
-+			err = kwdax_commit_sync(kd);
-+		up_write(&kd->copying);
-+		goto out;
-+	}
 +	if (preflush || bio_op(bio) == REQ_OP_FLUSH)
 +		err = kwdax_flush(kd);
 +	if (!err) {
@@ -481,7 +473,6 @@ new file mode 100644
 +	}
 +	if (!err && fua)
 +		err = kwdax_flush(kd);
-+out:
 +	if (err)
 +		bio->bi_status = errno_to_blk_status(err);
 +	bio_endio(bio);
@@ -528,8 +519,10 @@ new file mode 100644
 +		unsigned int i;
 +
 +		for (i = 0; i < KWDAX_MAX_DEVS; i++) {
-+			if ((mask & BIT(i)) && kwdax_devs[i])
-+				schedule_work(&kwdax_devs[i]->resize_work);
++			struct kwdax_dev *kd = READ_ONCE(kwdax_devs[i]);
++
++			if ((mask & BIT(i)) && kd)
++				schedule_work(&kd->resize_work);
 +		}
 +		any = true;
 +	}
@@ -549,28 +542,32 @@ new file mode 100644
 +					  BLK_FEAT_DAX,
 +	};
 +	struct kwdax_dev *kd;
-+	u64 end;
++	u64 end, region_len;
 +	unsigned int part;
 +	int err;
 +
 +	if (info->page_size < PAGE_SIZE || !is_power_of_2(info->page_size))
 +		return -EINVAL;
-+	if (!info->window_len || !IS_ALIGNED(info->window_len, info->page_size))
++	if (info->window_len < SUBSECTION_SIZE ||
++	    !IS_ALIGNED(info->window_len, SUBSECTION_SIZE) ||
++	    !IS_ALIGNED(info->window_len, info->page_size))
 +		return -EINVAL;
 +	if (!info->disk_size || info->disk_size > info->window_len ||
 +	    !IS_ALIGNED(info->disk_size, info->page_size))
 +		return -EINVAL;
 +	end = info->phys_base + info->window_len;
-+	if (end <= info->phys_base || info->phys_base < memory_end ||
-+	    end > wasm_linear_end || !IS_ALIGNED(info->phys_base, PAGE_SIZE)) {
-+		pr_err("kwdax: kwdax%u window [%#llx, %#llx) outside linear memory [%#lx, %#lx)\n",
++	region_len = ALIGN(info->window_len, 1ULL << PA_SECTION_SHIFT);
++	if (end <= info->phys_base || info->phys_base + region_len <= info->phys_base ||
++	    info->phys_base < memory_end || end > wasm_linear_end ||
++	    !IS_ALIGNED(info->phys_base, 1ULL << PA_SECTION_SHIFT)) {
++		pr_err("kwdax: kwdax%u window [%#llx, %#llx) outside linear memory [%#lx, %#lx) or unaligned\n",
 +		       index, info->phys_base, end, memory_end, wasm_linear_end);
 +		return -EINVAL;
 +	}
 +
-+	if (!request_mem_region(info->phys_base, info->window_len, "kwdax")) {
-+		pr_err("kwdax: kwdax%u region [%#llx, %#llx) in use\n",
-+		       index, info->phys_base, end);
++	if (!request_mem_region(info->phys_base, region_len, "kwdax")) {
++		pr_err("kwdax: kwdax%u section region [%#llx, %#llx) in use\n",
++		       index, info->phys_base, info->phys_base + region_len);
 +		return -EBUSY;
 +	}
 +
@@ -634,12 +631,12 @@ new file mode 100644
 +	if (err)
 +		goto out_disk;
 +
-+	kwdax_devs[index] = kd;
 +	err = add_disk(kd->disk);
-+	if (err) {
-+		kwdax_devs[index] = NULL;
++	if (err)
 +		goto out_host;
-+	}
++
++	WRITE_ONCE(kwdax_devs[index], kd);
++	schedule_work(&kd->resize_work);
 +
 +	pr_info("kwdax: %s: %llu MiB (window %llu MiB @ %#llx)%s\n",
 +		kd->disk->disk_name, info->disk_size >> 20,
@@ -659,7 +656,7 @@ new file mode 100644
 +	kfree(kd->parts);
 +	kfree(kd);
 +out_release:
-+	release_mem_region(info->phys_base, info->window_len);
++	release_mem_region(info->phys_base, region_len);
 +	return err;
 +}
 +
