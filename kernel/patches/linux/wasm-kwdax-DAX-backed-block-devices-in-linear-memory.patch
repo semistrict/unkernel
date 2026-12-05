@@ -17,12 +17,33 @@ lock while host COMMIT flushes take the write lock. Discards round
 inward to the host page size and invoke UNMAP. Async completions and
 online resizes are signalled through WASM_IRQ_DAX.
 ---
- drivers/block/Kconfig  |  10 +
- drivers/block/Makefile |   1 +
- drivers/block/kwdax.c  | 629 +++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 640 insertions(+)
+ arch/wasm/kernel/sync.c |   7 +
+ drivers/block/Kconfig   |  10 +
+ drivers/block/Makefile  |   1 +
+ drivers/block/kwdax.c   | 641 ++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 659 insertions(+)
  create mode 100644 drivers/block/kwdax.c
 
+diff --git a/arch/wasm/kernel/sync.c b/arch/wasm/kernel/sync.c
+--- a/arch/wasm/kernel/sync.c
++++ b/arch/wasm/kernel/sync.c
+@@ -15,9 +15,16 @@
+ #include <linux/workqueue.h>
+ #include <asm/irq.h>
+ 
++#ifdef CONFIG_BLK_DEV_KWDAX
++void kwdax_sync_all(void);
++#else
++static inline void kwdax_sync_all(void) {}
++#endif
++
+ static void wasm_sync_work_fn(struct work_struct *work)
+ {
+ 	ksys_sync();
++	kwdax_sync_all();
+ }
+ 
+ static DECLARE_WORK(wasm_sync_work, wasm_sync_work_fn);
 diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
 --- a/drivers/block/Kconfig
 +++ b/drivers/block/Kconfig
@@ -58,7 +79,7 @@ diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/block/kwdax.c
-@@ -0,0 +1,629 @@
+@@ -0,0 +1,641 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwdax: DAX-backed block devices inside Wasm memory64 linear memory.
@@ -658,6 +679,18 @@ new file mode 100644
 +out_release:
 +	release_mem_region(info->phys_base, region_len);
 +	return err;
++}
++
++void kwdax_sync_all(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < KWDAX_MAX_DEVS; i++) {
++		struct kwdax_dev *kd = READ_ONCE(kwdax_devs[i]);
++
++		if (kd && !(kd->flags & KWDAX_F_RO))
++			kwdax_flush(kd);
++	}
 +}
 +
 +static int __init kwdax_init(void)

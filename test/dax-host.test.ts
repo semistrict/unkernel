@@ -392,6 +392,11 @@ describe("DaxHost", () => {
 			// Uncommitted write on page 6 must NOT be flushed implicitly by close().
 			assert.equal(onDisk2[4096 * 6], 0);
 
+			// Unaligned file size must be rejected so online growth cannot expose a trailing fragment.
+			const unaligned = path.join(dir, "unaligned.img");
+			fs.writeFileSync(unaligned, new Uint8Array(4096 * 2 + 123));
+			assert.throws(() => new FileDaxDisk(unaligned, { windowLen: DAX_SUBSECTION_SIZE }), /must be a positive multiple of 4096/);
+
 			// Read-only flag is exposed and resize is rejected.
 			const roDisk = new FileDaxDisk(img, { readOnly: true, windowLen: DAX_SECTION_SIZE });
 			const hostRo = new DaxHost(k, [roDisk]);
@@ -431,7 +436,7 @@ describe("DaxHost", () => {
 		assert.match(snapshotDaxMismatch([{ ...saved[0]!, identity: undefined }], saved) ?? "", /no backing identity/);
 		assert.match(snapshotDaxMismatch(saved, [{ ...saved[0]!, gen: 1 }]) ?? "", /generation/);
 
-		// Reattaching a MemoryDaxDisk to a fresh linear memory preserves its previous live bytes & identity.
+		// Live double-attach of a MemoryDaxDisk is rejected; close() saves bytes for clean handoff.
 		const memSeed = new Uint8Array(4096 * 2).fill(0xab);
 		const mDisk = new MemoryDaxDisk({ diskSize: 4096 * 2, windowLen: DAX_SUBSECTION_SIZE, initial: memSeed });
 		const buf1 = new Uint8Array(DAX_SUBSECTION_SIZE);
@@ -439,10 +444,14 @@ describe("DaxHost", () => {
 		buf1.fill(0xcd, 0, 4096);
 		const idAfterEdit = mDisk.snapshotState();
 		const buf2 = new Uint8Array(DAX_SUBSECTION_SIZE);
+		assert.throws(() => mDisk.attach(buf2), /already attached/);
+		mDisk.close();
+		assert.deepEqual(mDisk.snapshotState(), idAfterEdit);
 		mDisk.attach(buf2);
 		assert.equal(buf2[0], 0xcd);
 		assert.equal(buf2[4096], 0xab);
 		assert.deepEqual(mDisk.snapshotState(), idAfterEdit);
+		mDisk.close();
 
 		const snap: KernelSnapshot = {
 			version: 1,
@@ -466,8 +475,9 @@ describe("DaxHost", () => {
 		assert.equal(applyDaxMemLimit("console=hvc0 -- mem=2G", ram), "mem=524288K console=hvc0 -- mem=2G");
 		assert.equal(applyDaxMemLimit("console=hvc0 mem=256M", ram), "mem=524288K console=hvc0 mem=256M");
 		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=1G", ram), /exceeds allocated guest RAM/);
-		assert.throws(() => applyDaxMemLimit('console=hvc0 "mem=1G"', ram), /exceeds allocated guest RAM/);
-		assert.throws(() => applyDaxMemLimit('console=hvc0 mem="1G"', ram), /exceeds allocated guest RAM/);
+		assert.throws(() => applyDaxMemLimit('console=hvc0 "mem=1G"', ram), /quoted mem=/);
+		assert.throws(() => applyDaxMemLimit('console=hvc0 mem="1G"', ram), /quoted mem=/);
+		assert.throws(() => applyDaxMemLimit('console=hvc0 mem=16"M"', ram), /quoted mem=/);
 		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=4K", ram), /below minimum guest RAM/);
 		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=0", ram), /exceeds allocated guest RAM/);
 		assert.throws(() => applyDaxMemLimit("console=hvc0 mem=bogus", ram), /exceeds allocated guest RAM/);

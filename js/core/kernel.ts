@@ -350,8 +350,8 @@ function parseLinuxMemSize(raw: string): number | null {
  * mirroring Linux's `next_arg()` double-quote handling (whitespace inside `"`
  * stays in the token; surrounding `"` are stripped).
  */
-function splitLinuxKernelArgs(cmdline: string): string[] {
-	const out: string[] = [];
+function splitLinuxKernelArgs(cmdline: string): Array<{ text: string; hadQuotes: boolean }> {
+	const out: Array<{ text: string; hadQuotes: boolean }> = [];
 	let i = 0;
 	const n = cmdline.length;
 	while (i < n) {
@@ -359,18 +359,18 @@ function splitLinuxKernelArgs(cmdline: string): string[] {
 		if (i >= n) break;
 		let tok = "";
 		let inQuote = false;
-		let quoted = false;
+		let hadQuotes = false;
 		while (i < n && (inQuote || !/\s/.test(cmdline[i]!))) {
 			const ch = cmdline[i++]!;
 			if (ch === "\"") {
 				inQuote = !inQuote;
-				quoted = true;
+				hadQuotes = true;
 			} else {
 				tok += ch;
 			}
 		}
-		if (tok === "--" && !quoted) break;
-		out.push(tok);
+		if (tok === "--" && !hadQuotes) break;
+		out.push({ text: tok, hadQuotes });
 	}
 	return out;
 }
@@ -379,15 +379,18 @@ function splitLinuxKernelArgs(cmdline: string): string[] {
  * Ensure the Linux kernel's RAM ceiling stays within `ramBytes` when DAX
  * windows live above guest RAM: parse kernel-visible arguments with Linux
  * quoting rules, reject any user-supplied `mem=` token before `--` that is
- * invalid, too small (< 16 MiB), or exceeds `ramBytes`, prepend `mem=<K>K` at
- * the front so neither `--` nor truncation can drop it, and enforce
- * `COMMAND_LINE_SIZE`.
+ * quoted, invalid, too small (< 16 MiB), or exceeds `ramBytes`, prepend
+ * `mem=<K>K` at the front so neither `--` nor truncation can drop it, and
+ * enforce `COMMAND_LINE_SIZE`.
  */
 export function applyDaxMemLimit(cmdline: string, ramBytes: number): string {
 	const trimmed = cmdline.trim();
-	for (const tok of splitLinuxKernelArgs(trimmed)) {
+	for (const { text: tok, hadQuotes } of splitLinuxKernelArgs(trimmed)) {
 		if (!tok.startsWith("mem=")) continue;
 		const raw = tok.slice(4);
+		if (hadQuotes) {
+			throw new RangeError(`cmdline quoted mem=${raw} is not allowed with DAX`);
+		}
 		const parsed = parseLinuxMemSize(raw);
 		if (parsed === null || parsed > ramBytes) {
 			throw new RangeError(`cmdline mem=${raw} exceeds allocated guest RAM (${ramBytes} bytes)`);
@@ -956,14 +959,19 @@ export class Kernel {
 	 */
 	requestSync({ timeout = 3000 }: { timeout?: number } = {}): Promise<boolean> {
 		const disks = this.block.disks.filter((d) => d.persistent && typeof d.whenFlushed === "function");
-		if (!disks.length) return Promise.resolve(true);
+		const hasDax = this.dax.hasWritableCommit();
+		if (!disks.length && !hasDax) return Promise.resolve(true);
 		if (this.irqAddr === undefined || this.result) {
-			// Not running: nothing can become dirty; wait for saves in flight.
-			return Promise.all(disks.map((d) => d.saving?.catch(() => {}))).then(() => true);
+			// Not running: nothing can become dirty; wait for saves in flight and flush writable DAX devices.
+			return Promise.all([
+				...disks.map((d) => d.saving?.catch(() => {})),
+				hasDax ? this.dax.commitAll().then(() => true, () => false) : Promise.resolve(true),
+			]).then((r) => Boolean(r.at(-1)));
 		}
 		// Held at a snapshot point: the disks were sealed there and nothing has run since.
 		if (this.snapshotHeld && this.heldDurable) return this.heldDurable;
 		const marks = disks.map((d) => d.flushSeq ?? 0);
+		const daxMarks = hasDax ? this.dax.commitMarks() : [];
 		this.setIrqBits(1 << IRQ_SYNC);
 		this.wake();
 		return new Promise((resolve) => {
@@ -971,9 +979,12 @@ export class Kernel {
 				if (!this.result) this.clearIrqBits(1 << IRQ_SYNC);
 				resolve(false);
 			}, timeout);
-			void Promise.all(disks.map((d, i) => d.whenFlushed!(marks[i]!))).then(() => {
+			void Promise.all([
+				Promise.all(disks.map((d, i) => d.whenFlushed!(marks[i]!))).then(() => true),
+				this.dax.whenCommitted(daxMarks),
+			]).then(([blkOk, daxOk]) => {
 				clearTimeout(timer);
-				resolve(true);
+				resolve(blkOk && daxOk);
 			});
 		});
 	}

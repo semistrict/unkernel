@@ -262,6 +262,14 @@ test("Step 1b: XFS -o dax=always on kwdax (mmap+JIT, host direct DAX, growfs, pa
 		assert.equal(snap.memory.byteLength, 512 * MIB);
 		assert.ok((snap.freeBytes ?? 0) > 0, "expected free pages bitmap to exclude free RAM pages");
 
+		// vm.sync() check on a DAX-only VM: dirty an MAP_SHARED mmap without fsync/msync and
+		// verify vm.sync() drives WASM_IRQ_SYNC -> kwdax_sync_all() -> FileDaxDisk.commit().
+		const dirtyRes = await vm.exec("sh", ["-c", "/mnt/test/daxtest write-pattern /mnt/xfs/vm-sync-mmap 1 0x88 mmap-nosync"]);
+		assert.equal(dirtyRes.exitCode, 0, `mmap-nosync failed: ${dirtyRes.stderr}`);
+		const commitsBeforeSync = daxDisk.stats.commits;
+		assert.equal(await vm.sync(), true, "vm.sync() must wait for DAX commit completion");
+		assert.ok(daxDisk.stats.commits > commitsBeforeSync, "expected vm.sync() to trigger wasm_driver_dax_commit");
+
 		// Unmount cleanly and check dmesg.
 		const umountRes = await vm.exec("sh", ["-c", "umount /mnt/xfs && dmesg"]);
 		assert.equal(umountRes.exitCode, 0, `umount failed: ${umountRes.stderr}`);

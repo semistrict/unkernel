@@ -59,6 +59,8 @@ export class FileDaxDisk implements DaxDevice {
 	#shadow: Uint8Array | null = null;
 	/** Pages whose on-disk state may diverge from #shadow after a partial write/unmap/fdatasync failure. */
 	#uncertainPages = new Set<number>();
+	/** Pages written to fd since the last successful fdatasyncSync (moved to #uncertainPages on sync error). */
+	#unsyncedPages = new Set<number>();
 	/** SHA-256 of the exact bytes loaded into #window during attach(); cleared on first mutation. */
 	#loadedIdentity: string | null = null;
 	#closed = false;
@@ -70,11 +72,11 @@ export class FileDaxDisk implements DaxDevice {
 		this.physBase = opts.physBase;
 		this.fd = fs.openSync(filePath, this.readOnly ? "r" : "r+");
 		const st = fs.fstatSync(this.fd);
-		const fileSize = Math.floor(st.size / this.pageSize) * this.pageSize;
-		if (fileSize <= 0) {
+		if (st.size < this.pageSize || st.size % this.pageSize !== 0) {
 			fs.closeSync(this.fd);
-			throw new Error(`dax: ${filePath} is smaller than one ${this.pageSize}-byte page`);
+			throw new Error(`dax: ${filePath} size (${st.size}) must be a positive multiple of ${this.pageSize}`);
 		}
+		const fileSize = st.size;
 		this.diskSize = fileSize;
 		this.#fileSize = fileSize;
 		const defaultWin = Math.max(alignUp(fileSize, DAX_SECTION_SIZE), 512 * 1024 * 1024);
@@ -92,6 +94,7 @@ export class FileDaxDisk implements DaxDevice {
 	attach(window: Uint8Array): void {
 		this.#window = window;
 		this.#uncertainPages.clear();
+		this.#unsyncedPages.clear();
 		const hash = createHash("sha256");
 		let off = 0;
 		while (off < this.diskSize) {
@@ -142,11 +145,10 @@ export class FileDaxDisk implements DaxDevice {
 			this.#shadow = next;
 		}
 		const shadow = this.#shadow;
-		const writtenPages: number[] = [];
 		// Scan in bounded chunks so byte offsets/lengths never suffer 32-bit shift
 		// truncation on >= 2 GiB disks, snapshot each dirty run once before writing
-		// so #shadow matches the exact persisted bytes, and mark any failed/partial
-		// range uncertain so a subsequent commit cannot skip it.
+		// so #shadow matches the exact persisted bytes, and retain #unsyncedPages
+		// across failed runs/unmaps until fdatasyncSync succeeds.
 		for (let chunkBase = 0; chunkBase < diskSize; chunkBase += IO_CHUNK) {
 			const chunkLen = Math.min(IO_CHUNK, diskSize - chunkBase);
 			const chunkPages = Math.floor(chunkLen / PAGE);
@@ -169,7 +171,7 @@ export class FileDaxDisk implements DaxDevice {
 				for (let p = runStart; p < endPage; p++) {
 					const absPage = chunkPageBase + p;
 					this.#uncertainPages.delete(absPage);
-					writtenPages.push(absPage);
+					this.#unsyncedPages.add(absPage);
 				}
 				this.stats.dirtyPagesCommitted += endPage - runStart;
 				runStart = -1;
@@ -196,8 +198,10 @@ export class FileDaxDisk implements DaxDevice {
 		}
 		try {
 			fs.fdatasyncSync(this.fd);
+			this.#unsyncedPages.clear();
 		} catch (err) {
-			for (const p of writtenPages) this.#uncertainPages.add(p);
+			for (const p of this.#unsyncedPages) this.#uncertainPages.add(p);
+			this.#unsyncedPages.clear();
 			throw err;
 		}
 	}
@@ -231,6 +235,7 @@ export class FileDaxDisk implements DaxDevice {
 		const first = Math.floor(off / PAGE);
 		const last = Math.floor((off + len - 1) / PAGE);
 		for (let p = first; p <= last; p++) {
+			this.#unsyncedPages.add(p);
 			if (p * PAGE >= off && (p + 1) * PAGE <= off + len) {
 				this.#uncertainPages.delete(p);
 			}
@@ -295,6 +300,7 @@ export class FileDaxDisk implements DaxDevice {
 		this.#shadow = null;
 		this.#loadedIdentity = null;
 		this.#uncertainPages.clear();
+		this.#unsyncedPages.clear();
 		fs.closeSync(this.fd);
 	}
 }

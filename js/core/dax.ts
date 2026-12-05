@@ -112,12 +112,19 @@ export interface DaxDeviceSnapshot {
 	gen?: number;
 }
 
+interface DaxCommitWaiter {
+	after: number;
+	resolve: (ok: boolean) => void;
+}
+
 interface DaxEntry {
 	device: DaxDevice;
 	physBase: number;
 	windowLen: number;
 	pageSize: number;
 	flags: number;
+	commitSeq: number;
+	commitWaiters: DaxCommitWaiter[];
 }
 
 interface DaxDone {
@@ -215,7 +222,9 @@ export class MemoryDaxDisk implements DaxDevice {
 	pageSize: number;
 	readOnly: boolean;
 	#initial: Uint8Array | null;
+	#saved: Uint8Array | null = null;
 	#window: Uint8Array | null = null;
+	#attached = false;
 
 	constructor(opts: {
 		diskSize: number;
@@ -234,12 +243,24 @@ export class MemoryDaxDisk implements DaxDevice {
 	}
 
 	attach(window: Uint8Array): void {
-		const src = this.#window ? this.#window.subarray(0, this.diskSize) : this.#initial;
+		if (this.#attached)
+			throw new Error("dax: MemoryDaxDisk is already attached to a running VM");
+		const src = this.#saved ?? this.#initial;
 		if (src && src !== window) {
 			window.set(src.subarray(0, Math.min(src.byteLength, this.diskSize)), 0);
 		}
 		this.#initial = null;
+		this.#saved = null;
 		this.#window = window;
+		this.#attached = true;
+	}
+
+	close(): void {
+		if (this.#attached && this.#window) {
+			this.#saved = this.#window.slice(0, this.diskSize);
+		}
+		this.#window = null;
+		this.#attached = false;
 	}
 
 	/** Current view of the live DAX window bytes (once attached). */
@@ -249,7 +270,7 @@ export class MemoryDaxDisk implements DaxDevice {
 
 	/** Content fingerprint of the current `[0, diskSize)` bytes for snapshot validation. */
 	snapshotState(): DaxSnapshotIdentity {
-		const src = this.#window ? this.#window.subarray(0, this.diskSize) : this.#initial;
+		const src = this.#window ? this.#window.subarray(0, this.diskSize) : (this.#saved ?? this.#initial);
 		return { identity: `sha256:${sha256Hex(src, this.diskSize)}`, gen: 0 };
 	}
 }
@@ -293,7 +314,7 @@ export class DaxHost {
 			}
 			spans.push({ idx: i, start: physBase, end: spanEnd });
 			const flags = dev.readOnly ? DAX_F_RO : 0;
-			this.entries.push({ device: dev, physBase, windowLen: dev.windowLen, pageSize, flags });
+			this.entries.push({ device: dev, physBase, windowLen: dev.windowLen, pageSize, flags, commitSeq: 0, commitWaiters: [] });
 			cursor = Math.max(cursor, spanEnd);
 		}
 	}
@@ -441,10 +462,57 @@ export class DaxHost {
 		});
 	}
 
+	/** True if at least one attached writable DAX device implements commit(). */
+	hasWritableCommit(): boolean {
+		return this.entries.some((e) => !e.device.readOnly && typeof e.device.commit === "function");
+	}
+
+	/** Snapshot current per-device commit sequence marks for requestSync(). */
+	commitMarks(): Array<{ idx: number; after: number }> {
+		const marks: Array<{ idx: number; after: number }> = [];
+		for (let i = 0; i < this.entries.length; i++) {
+			const e = this.entries[i]!;
+			if (!e.device.readOnly && typeof e.device.commit === "function") {
+				marks.push({ idx: i, after: e.commitSeq });
+			}
+		}
+		return marks;
+	}
+
+	/**
+	 * Wait until every device in `marks` completes a commit started after its
+	 * mark. Resolves true only if every such commit succeeded, false if any
+	 * failed or the host closed before completing.
+	 */
+	whenCommitted(marks: Array<{ idx: number; after: number }>): Promise<boolean> {
+		if (!marks.length) return Promise.resolve(true);
+		return Promise.all(marks.map(({ idx, after }) => {
+			const e = this.entries[idx];
+			if (!e) return Promise.resolve(false);
+			if (e.commitSeq > after) return Promise.resolve(true);
+			return new Promise<boolean>((resolve) => {
+				e.commitWaiters.push({ after, resolve });
+			});
+		})).then((results) => results.every(Boolean));
+	}
+
+	#recordCommitDone(e: DaxEntry, startSeq: number, ok: boolean): void {
+		if (ok) e.commitSeq = Math.max(e.commitSeq, startSeq);
+		const pending = e.commitWaiters;
+		if (!pending.length) return;
+		e.commitWaiters = [];
+		for (const w of pending) {
+			if (startSeq > w.after) w.resolve(ok);
+			else e.commitWaiters.push(w);
+		}
+	}
+
 	close(): void {
 		for (let i = 0; i < this.entries.length; i++) {
+			const e = this.entries[i]!;
+			for (const w of e.commitWaiters.splice(0)) w.resolve(false);
 			try {
-				this.entries[i]!.device.close?.();
+				e.device.close?.();
 			} catch (err) {
 				this.k.log(`[host] dax: kwdax${i} close: ${(err as Error)?.message ?? err}`);
 			}
@@ -459,7 +527,7 @@ export class DaxHost {
 		k.wake();
 	}
 
-	#finishAsync(tag: bigint, p: Promise<void>, label: string): number {
+	#finishAsync(tag: bigint, p: Promise<void>, label: string, onDone?: (ok: boolean) => void): number {
 		this.stats.async++;
 		this.inflight++;
 		p.then(() => 0, (err) => {
@@ -467,6 +535,7 @@ export class DaxHost {
 			return -EIO;
 		}).then((status) => {
 			this.inflight--;
+			onDone?.(status === 0);
 			this.done.push({ tag, status });
 			this.raise();
 		});
@@ -493,11 +562,16 @@ export class DaxHost {
 				if (!e) return -ENODEV;
 				h.stats.commits++;
 				if (e.device.readOnly || !e.device.commit) return 0;
+				const seq = e.commitSeq + 1;
 				try {
 					const r = e.device.commit(h.window(idx), e.device.diskSize);
-					if (isThenable(r)) return h.#finishAsync(tag, Promise.resolve(r), `kwdax${idx} commit`);
+					if (isThenable(r)) {
+						return h.#finishAsync(tag, Promise.resolve(r), `kwdax${idx} commit`, (ok) => h.#recordCommitDone(e, seq, ok));
+					}
+					h.#recordCommitDone(e, seq, true);
 					return 0;
 				} catch (err) {
+					h.#recordCommitDone(e, seq, false);
 					h.k.log(`[host] dax: kwdax${idx} commit: ${(err as Error)?.message ?? err}`);
 					return -EIO;
 				}
