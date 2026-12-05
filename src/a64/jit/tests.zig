@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const t = std.testing;
+const c = @import("../common.zig");
 const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const mach = @import("../machine.zig");
@@ -79,6 +80,298 @@ test "a64 jit: a hand-back resumes at op k of the same decode with XZR = 0" {
         const st = jitStats(&m);
         try t.expect(st.compiles >= 1);
         try t.expect(st.handbacks >= 1);
+    }
+}
+
+test "a64 jit: fused multiply-add flushes subnormal inputs and sets IDC" {
+    const scale: u64 = @bitCast(@as(f64, 0x1p1000));
+    const unflushed: u64 = @bitCast(@as(f64, 0x1p-74));
+    const one: u128 = @as(u64, @bitCast(@as(f64, 1)));
+    const cases = [_]struct { word: u32, result: u64 }{
+        .{ .word = 0x1f42_0c20, .result = unflushed }, // fmadd d0, d1, d2, d3
+        .{ .word = 0x4e62_cc20, .result = unflushed }, // fmla v0.2d, v1.2d, v2.2d
+        .{ .word = 0x4fc2_5020, .result = unflushed | (1 << 63) }, // fmls v0.2d, v1.2d, v2.d[0]
+    };
+    for (cases) |case| {
+        for ([_]u32{ 0, c.FPCR_FZ }) |fpcr| {
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.code(0x10000, &.{ case.word, svc });
+            m.regs.fpcr = fpcr;
+            m.regs.fpsr = c.FPSR_IXC;
+            m.regs.v[1] = (one << 64) | 1;
+            m.regs.v[2] = (one << 64) | scale;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            const result = if (fpcr != 0) 0 else case.result;
+            try t.expectEqual(result, @as(u64, @truncate(m.regs.v[0])));
+            try t.expectEqual(c.FPSR_IXC | (if (fpcr != 0) c.FPSR_IDC else 0), m.regs.fpsr);
+            if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        }
+    }
+}
+
+test "a64 jit: double FMLA and FMLS fuse with IXC set without host FMA" {
+    // Cancellation leaves an in-range, non-power-of-two product error.
+    // Separate multiply and add rounds that error away.
+    const unit = 0x1p-28;
+    const a: f64 = 1 + 3 * unit;
+    const b0: f64 = 1 + 5 * unit;
+    const b1: f64 = 1 + 7 * unit;
+    const cases = [_]struct { word: u32, subtract: bool, lanes: [2]usize }{
+        .{ .word = 0x4e62_cc20, .subtract = false, .lanes = .{ 0, 1 } }, // fmla v0.2d, v1.2d, v2.2d
+        .{ .word = 0x4ee2_cc20, .subtract = true, .lanes = .{ 0, 1 } }, // fmls v0.2d, v1.2d, v2.2d
+        .{ .word = 0x4fc2_1820, .subtract = false, .lanes = .{ 1, 1 } }, // fmla v0.2d, v1.2d, v2.d[1]
+        .{ .word = 0x4fc2_5020, .subtract = true, .lanes = .{ 0, 0 } }, // fmls v0.2d, v1.2d, v2.d[0]
+    };
+    for (cases) |case| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ case.word, svc });
+        m.regs.fpsr = c.FPSR_IXC;
+        m.regs.v[1] = @bitCast([2]f64{ a, a });
+        m.regs.v[2] = @bitCast([2]f64{ b0, b1 });
+        const sign: f64 = if (case.subtract) -1 else 1;
+        const rounded = [2]f64{ 1 + 8 * unit, 1 + 10 * unit };
+        const residue = [2]f64{ 15 * unit * unit, 21 * unit * unit };
+        m.regs.v[0] = @bitCast([2]f64{ -sign * rounded[case.lanes[0]], -sign * rounded[case.lanes[1]] });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual([2]f64{ sign * residue[case.lanes[0]], sign * residue[case.lanes[1]] }, @as([2]f64, @bitCast(m.regs.v[0])));
+        try t.expectEqual(c.FPSR_IXC, m.regs.fpsr);
+        if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        if (jc.enabled and kwemu.stats_on and jc.simd_ok and !jc.fma_ok) {
+            const generic = &m.cpu.priv.stats.jit.gen_words;
+            for (0..kwemu.gen_words_n) |entry| {
+                const key = @as(u64, case.word & 0xffff_fc00) | (1 << 32);
+                if (generic[3 * entry] == key) try t.expectEqual(@as(u64, 0), generic[3 * entry + 1]);
+            }
+        }
+    }
+}
+
+test "a64 jit: vector FADDP preserves pair order and clears inactive lanes" {
+    const cases = [_]struct { word: u32, n: u128, m: u128, result: u128 }{
+        .{ // faddp v1.2s, v1.2s, v2.2s, with a subnormal and NaN in inactive lanes
+            .word = 0x2e22_d421,
+            .n = @bitCast([4]u32{ 0x3f80_0000, 0x4000_0000, 1, 0x7f80_0001 }),
+            .m = @bitCast([4]f32{ 10, 20, 30, 40 }),
+            .result = @bitCast([4]f32{ 3, 30, 0, 0 }),
+        },
+        .{ // faddp v2.4s, v1.4s, v2.4s
+            .word = 0x6e22_d422,
+            .n = @bitCast([4]f32{ 1, 2, 3, 4 }),
+            .m = @bitCast([4]f32{ 10, 20, 30, 40 }),
+            .result = @bitCast([4]f32{ 3, 7, 30, 70 }),
+        },
+        .{ // faddp v0.2d, v1.2d, v2.2d
+            .word = 0x6e62_d420,
+            .n = @bitCast([2]f64{ 1, 2 }),
+            .m = @bitCast([2]f64{ 10, 20 }),
+            .result = @bitCast([2]f64{ 3, 30 }),
+        },
+    };
+    for (cases) |case| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ case.word, svc });
+        m.regs.v[1] = case.n;
+        m.regs.v[2] = case.m;
+        m.regs.fpcr = c.FPCR_FZ;
+        m.regs.fpsr = c.FPSR_IXC;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(case.result, m.regs.v[case.word & 31]);
+        try t.expectEqual(c.FPSR_IXC, m.regs.fpsr);
+        if (jc.enabled) try t.expect(jitStats(&m).compiles >= 1);
+        if (jc.enabled and jc.simd_ok and kwemu.stats_on) {
+            const key = @as(u64, case.word & 0xffff_fc00) | (1 << 32);
+            const generic = &m.cpu.priv.stats.jit.gen_words;
+            for (0..kwemu.gen_words_n) |entry| {
+                if (generic[3 * entry] == key) try t.expectEqual(@as(u64, 0), generic[3 * entry + 1]);
+            }
+        }
+    }
+}
+
+test "a64 jit: vector FADDP respects flush-to-zero and rounding flags" {
+    const cases = [_]struct { fpcr: u32, tiny: u32, result: u32, flags: u32 }{
+        .{ .fpcr = c.FPCR_FZ, .tiny = 1, .result = 0x3f80_0000, .flags = c.FPSR_IDC },
+        .{ .fpcr = 0, .tiny = 0x3300_0000, .result = 0x3f80_0000, .flags = c.FPSR_IXC },
+        .{ .fpcr = 1 << c.FPCR_RMODE_SHIFT, .tiny = 0x3300_0000, .result = 0x3f80_0001, .flags = c.FPSR_IXC },
+    };
+    for (cases) |case| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x6e22_d422, svc }); // faddp v2.4s, v1.4s, v2.4s
+        m.regs.fpcr = case.fpcr;
+        m.regs.fpsr = if (case.fpcr == c.FPCR_FZ) c.FPSR_IXC else 0;
+        const want_flags = m.regs.fpsr | case.flags;
+        m.regs.v[1] = @bitCast([4]u32{ 0x3f80_0000, case.tiny, 0x8000_0000, 0x8000_0000 });
+        m.regs.v[2] = @bitCast([4]f32{ 10, 20, 30, 40 });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        const want = [4]u32{ case.result, 0x8000_0000, @bitCast(@as(f32, 30)), @bitCast(@as(f32, 70)) };
+        try t.expectEqual(want, @as([4]u32, @bitCast(m.regs.v[2])));
+        try t.expectEqual(want_flags, m.regs.fpsr);
+    }
+}
+
+test "a64 jit: FCVTA preserves ties, saturation and exception flags" {
+    for ([_]u32{ 0x3eff_ffff, 0x3f00_0000, 0xbf00_0000, 0xc020_0000, 0x4020_0000, 0x4eff_ffff, 0x4f00_0000, 0x4f80_0000, 0x7f80_0001, 1 }) |bits| {
+        for ([_]u32{ 0x1e24_0020, 0x1e25_0020 }) |word| { // FCVTAS/U W0, S1
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.code(0x10000, &.{ word, svc });
+            m.regs.v[1] = bits;
+            m.regs.fpcr = c.FPCR_FZ | (2 << c.FPCR_RMODE_SHIFT);
+            const saved = m.regs;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+            const expected = m.regs;
+            m.regs = saved;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            try t.expectEqual(expected.x[0], m.regs.x[0]);
+            try t.expectEqual(expected.fpsr, m.regs.fpsr);
+        }
+    }
+}
+
+test "a64 jit: conditional FP compare only signals on the taken arm" {
+    for ([_]u32{ 0, c.Z }) |initial| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x10000, &.{ 0x1e22_0435, svc }); // FCCMPE S1, S2, #5, EQ
+        m.regs.v[1] = 0x7fc0_0001;
+        m.regs.nzcv = initial;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(if (initial == 0) @as(u32, 5 << 28) else c.C | c.V, m.regs.nzcv);
+        try t.expectEqual(if (initial == 0) @as(u32, 0) else c.FPSR_IOC, m.regs.fpsr);
+    }
+}
+
+test "a64 jit: exact widened integers and power-of-two scaling leave IXC clear" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const words = [_]u32{ 0x4e21_d821, 0x4e22_cc20 }; // SCVTF V1.4S,V1.4S; FMLA V0.4S,V1.4S,V2.4S
+    m.code(0x10000, &.{ words[0], words[1], svc });
+    m.regs.v[1] = @bitCast([4]i32{ -32768, 0, 32767, 1 << 24 });
+    m.regs.v[2] = @bitCast([4]f32{ 1, -1, 2, 0.5 });
+    m.regs.fpcr = c.FPCR_FZ;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expectEqual([4]f32{ -32768, 0, 65534, 1 << 23 }, @as([4]f32, @bitCast(m.regs.v[0])));
+    try t.expectEqual(@as(u32, 0), m.regs.fpsr);
+    if (jc.enabled and jc.fma_ok and kwemu.stats_on) {
+        const generic = &m.cpu.priv.stats.jit.gen_words;
+        for (words) |word| {
+            const key = @as(u64, word & 0xffff_fc00) | (1 << 32);
+            for (0..kwemu.gen_words_n) |entry| {
+                if (generic[3 * entry] == key) try t.expectEqual(@as(u64, 0), generic[3 * entry + 1]);
+            }
+        }
+    }
+}
+
+test "a64 jit: adjacent vector adds and multiply-adds match per-instruction rounding" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{
+        0x4e22_d423, // FADD V3.4S,V1.4S,V2.4S
+        0x6e23_d463, // FADDP V3.4S,V3.4S,V3.4S
+        0x4e22_cc23, // FMLA V3.4S,V1.4S,V2.4S
+        0x4e22_cc63, // FMLA V3.4S,V3.4S,V2.4S (uses an intermediate as a factor)
+        svc,
+    });
+    const initial = m.regs;
+    for ([_][4]u32{
+        .{ 0x2f80_0000, 0x4f7f_ffff, 0x8000_0000, 0x3f80_0001 },
+        .{ 0xaf80_0001, 0xaf80_0000, 0x3f7f_ffff, 0x8000_0000 },
+        .{ 0x2f7f_ffff, 0x4f80_0000, 1, 0x8000_0001 },
+        .{ 0x7f80_0001, 0x7f80_0000, 0xff7f_ffff, 0x7fc0_0001 },
+    }) |lanes| {
+        for ([_]u32{ 0, c.FPCR_FZ, c.FPCR_FZ | (1 << c.FPCR_RMODE_SHIFT) }) |fpcr| {
+            for ([_]u32{ 0, c.FPSR_IXC }) |fpsr| {
+                m.regs = initial;
+                m.regs.v[1] = @bitCast(lanes);
+                m.regs.v[2] = @bitCast([4]u32{ 0xaf80_0000, 0x2f80_0000, 0xbf7f_ffff, 0x8000_0000 });
+                m.regs.fpcr = fpcr;
+                m.regs.fpsr = fpsr;
+                const saved = m.regs;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+                const expected = m.regs;
+                m.regs = saved;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+                try t.expectEqual(expected.v, m.regs.v);
+                try t.expectEqual(expected.fpsr, m.regs.fpsr);
+            }
+        }
+    }
+}
+
+test "a64 jit: mixed-precision min/max retains exact register widths and FPSR" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{
+        0x1e22_c042, // FCVT D2,S2
+        0x1e22_c108, // FCVT D8,S8
+        0x1e68_7808, // FMINNM D8,D0,D8
+        0x1e62_6800, // FMAXNM D0,D0,D2
+        0x1e62_4108, // FCVT S8,D8
+        0x1e62_4002, // FCVT S2,D0 (D0 is also observable)
+        svc,
+    });
+    const initial = m.regs;
+    for ([_]u64{ 0, 1 << 63, 0xc021_0000_0000_0000, 0x3ff0_0000_0000_0001, 1, 0x7ff0_0000_0000_0000, 0x7ff0_0000_0000_0001 }) |d0| {
+        for ([_]u32{ 0, 0x8000_0000, 0x4280_0042, 1, 0x7f80_0001 }) |single| {
+            for ([_]u32{ 0, c.FPCR_FZ | c.FPCR_DN, 1 << c.FPCR_RMODE_SHIFT }) |fpcr| {
+                m.regs = initial;
+                m.regs.v[0] = d0;
+                m.regs.v[2] = single;
+                m.regs.v[8] = single ^ 0x8000_0000;
+                m.regs.fpcr = fpcr;
+                m.regs.fpsr = c.FPSR_DZC;
+                const saved = m.regs;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+                const expected = m.regs;
+                m.regs = saved;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+                try t.expectEqual(expected.v, m.regs.v);
+                try t.expectEqual(expected.fpsr, m.regs.fpsr);
+            }
+        }
+    }
+}
+
+test "a64 jit: exact FADDP cancellation with IXC clear ignores inactive lanes" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{ 0x2e22_d423, svc }); // FADDP V3.2S,V1.2S,V2.2S
+    m.regs.fpcr = c.FPCR_FZ;
+    m.regs.v[1] = @bitCast([4]u32{ 0xbf80_0000, 0x3f80_0000, 0x7f80_0001, 1 });
+    m.regs.v[2] = @bitCast([4]u32{ 0x8000_0000, 0x8000_0000, 1, 0x7f80_0001 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expectEqual([4]u32{ 0, 0x8000_0000, 0, 0 }, @as([4]u32, @bitCast(m.regs.v[3])));
+    try t.expectEqual(@as(u32, 0), m.regs.fpsr);
+}
+
+test "a64 jit: grouped zero products preserve signs and exceptional factors" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{
+        0x4e22_cc23, // FMLA V3.4S,V1.4S,V2.4S
+        0x4ea2_cc24, // FMLS V4.4S,V1.4S,V2.4S
+        0x6e24_d465, // FADDP V5.4S,V3.4S,V4.4S
+        svc,
+    });
+    const initial = m.regs;
+    for ([_]u32{ 0x3f40_0000, 0xbf40_0000, 1, 0x7f80_0000, 0x7f80_0001 }) |factor| {
+        m.regs = initial;
+        m.regs.fpcr = c.FPCR_FZ;
+        m.regs.v[1] = @bitCast([4]u32{ 0, 0x8000_0000, 0x8000_0000, 0 });
+        m.regs.v[2] = @bitCast([_]u32{factor} ** 4);
+        m.regs.v[3] = m.regs.v[1];
+        const saved = m.regs;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+        const expected = m.regs;
+        m.regs = saved;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(expected.v, m.regs.v);
+        try t.expectEqual(expected.fpsr, m.regs.fpsr);
     }
 }
 

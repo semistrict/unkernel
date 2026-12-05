@@ -6,11 +6,11 @@
 //
 // The settings below are kept in localStorage (SETTINGS_KEY: {name: value},
 // only those that differ from the defaults). Each one except ?simulate,
-// ?showcase, ?routes and ?autohide has a control in Settings (Options.tsx); Reboot saves
+// ?showcase and ?routes has a control in Settings (Options.tsx); Reboot saves
 // them there (ui.ts nextSettings()) and loads the page's bare URL. A URL
 // parameter of the same name overrides the saved one for that load (links,
-// the browser tests); the page never writes the URL. ?simulate, ?showcase,
-// ?routes and ?autohide are read from the URL only.
+// the browser tests); the page never writes the URL. ?simulate, ?showcase
+// and ?routes are read from the URL only.
 //
 //   ?mem=MiB                           kernel memory (default: auto, from the SDK's autoMemoryMiB():
 //                                      512 on phones, 2048 otherwise, less on low-memory devices)
@@ -214,12 +214,8 @@
 //   ?showcase[=warm,<step>,...]        URL only: a fast scripted tour of the apps with captions;
 //                                      warm pre-installs them, step ids pick a subset
 //                                      (showcase.ts); read in launcher.ts
-//   ?autohide=0|1                      URL only: 0: the console never minimizes itself after
-//                                      boot; 1: it does even where Settings > Desktop turned it
-//                                      off or automation drives the browser (navigator.webdriver,
-//                                      off by default there); read in autohide.ts
 //   ?simulate=nojspi,oom,lowmem        URL only: fake a failure (for tests)
-import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
+import { DEFAULT_MEMORY_FALLBACK_MIB, MAX_CPUS, autoMemoryMiB, glUrl, kernelSmpUrl, kernelUrl, opfsBlocker, vkShaderUrl, webCpuBlocker } from "./sdk.ts";
 import { distros as DISTROS } from "virtual:unkernel-kernel";
 import { autoSuspendDefault, parseAutoSuspend } from "./autosuspend.ts";
 
@@ -243,8 +239,13 @@ export const DEFAULT_DISTRO = DISTROS_OFFERED.find((d) => d.name === "debian")?.
  * from a CORS-enabled mirror with the same paths under the base: Debian's
  * apt sources. ?routes=0 turns them off.
  */
+const envDebMirror = import.meta.env?.VITE_DEB_MIRROR as string | undefined;
+const debMirrorBase = envDebMirror
+	? (envDebMirror.startsWith("/") && typeof location !== "undefined" ? `${location.origin}${envDebMirror}` : envDebMirror)
+	: "https://mirror.unkernel.dev/deb";
+
 export const DEFAULT_ROUTES: Readonly<Record<string, string>> = Object.freeze({
-	"deb.debian.org": "https://mirror.unkernel.dev/deb",
+	"deb.debian.org": debMirrorBase,
 	// The mirror's other paths, under its own name: /github/OWNER/REPO/releases/download/TAG/ASSET
 	// (llama.cpp's and Ollama's) and /ollama/v2/library/NAME/{manifests/TAG,blobs/sha256:HEX}
 	// (Ollama's registry), which the llama.cpp and Ollama apps' scripts ask first (apps/agents), and
@@ -583,7 +584,7 @@ export async function vkAdapterBlocker(): Promise<string | null> {
 }
 
 /** The kernel's limit (NR_CPUS in kw_smp.config). */
-export const MAX_CPUS = 16;
+export { MAX_CPUS };
 
 /**
  * Why this page cannot boot the SMP kernel, or null: no SMP kernel in the

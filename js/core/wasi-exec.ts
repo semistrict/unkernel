@@ -59,10 +59,12 @@
 
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
-	CH_CPU0, CH_DATA, CH_INITIAL, CH_LEN, CH_MAX, CH_REP, CH_REQ, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, H_CPU, hostClockNs, OP_DATA, OP_END,
-	OP_EXIT, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	CH_CPU0, CH_DATA, CH_INITIAL, CH_LEN, CH_MAX, CH_REP, CH_REQ, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, H_CPU, H_CRYPTO, H_ZLIB, hostClockNs, KW_EXTRA_MODULES, OP_DATA, OP_END,
+	OP_EXIT, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, runHostCrypto, runHostZlib, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
 	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
+import { parseDylink, type DylinkMeta, type ThreadDylinkState } from "./dylink.ts";
+import { WALI_MEM_BYTES } from "./wali.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
 import { errorText } from "./output.ts";
 
@@ -125,6 +127,9 @@ export interface WasiExecStats {
 	idle: number;
 	/** Shared channels still served (sharedMemory; 0 once no program runs). */
 	channels: number;
+	/** Compiled shared objects (.so) kept across processes, and cache hits served. */
+	dsoCached: number;
+	dsoHits: number;
 }
 
 export interface WasiExecServer {
@@ -132,7 +137,7 @@ export interface WasiExecServer {
 	/** Requests go through a SharedArrayBuffer (WasiExecOptions.sharedMemory), not messages. */
 	readonly shared: boolean;
 	readonly stats: WasiExecStats;
-	/** Stop listening and end the idle workers (running programs go on). */
+	/** Stop listening and end the idle workers (running programs go on). The kernel's exit does it too. */
 	close(): void;
 }
 
@@ -212,23 +217,23 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 	const port = opts.port ?? WASI_EXEC_PORT;
 	const log = opts.log ?? (() => {});
 	const maxModule = opts.maxModuleBytes ?? 256 << 20;
-	const stats: WasiExecStats = { started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, workers: 0, idle: 0, channels: 0 };
+	const stats: WasiExecStats = { started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, workers: 0, idle: 0, channels: 0, dsoCached: 0, dsoHits: 0 };
 	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats);
+	const dsoCache = new DsoCache(64, 1024 << 20, stats);
 	const pool = new WorkerPool(opts.spawn, opts.idleWorkers ?? 2, stats);
 	const shared = opts.sharedMemory ?? wasiSharedChannelAvailable();
-	const ctx: RunContext = { log, maxModule, stats, cache, pool, shared, programs: new Map() };
+	const ctx: RunContext = { log, maxModule, stats, cache, dsoCache, pool, shared, programs: new Map() };
 	const listener: VsockListener = vsock.listen(port, (conn) => {
 		void accept(conn, ctx).catch((e) => log(`[wasi] ${errorText(e)}`));
 	});
-	return {
-		port,
-		shared,
-		stats,
-		close: () => {
-			listener.close();
-			pool.close();
-		},
+	const close = () => {
+		listener.close();
+		pool.close();
 	};
+	// With a handler, accept() resolves only with null: once the listener is closed or the kernel
+	// exited. Then end the idle workers, so that a stopped machine leaves no thread behind.
+	void listener.accept().then(close);
+	return { port, shared, stats, close };
 }
 
 interface RunContext {
@@ -236,6 +241,7 @@ interface RunContext {
 	maxModule: number;
 	stats: WasiExecStats;
 	cache: ModuleCache;
+	dsoCache: DsoCache;
 	pool: WorkerPool;
 	shared: boolean;
 	/** Running programs by their token (MODULE gave it to kwwasi; its THREAD frames bring it back). */
@@ -272,6 +278,7 @@ function programClock(ctx: RunContext, real: bigint, mono: bigint, host: bigint)
 interface Compiled {
 	module: WebAssembly.Module;
 	memory?: MemoryImport;
+	dylink?: DylinkMeta;
 }
 interface MemoryImport {
 	initial: number;
@@ -428,12 +435,14 @@ class ModuleCache {
 		const had = this.#touch(key);
 		if (had) return { key, module: had.module };
 		let memory: MemoryImport | undefined;
+		let dylink: DylinkMeta | undefined;
 		try {
 			memory = importedMemory(bytes);
+			dylink = parseDylink(bytes) ?? undefined;
 		} catch {
 			// not a valid module: compile() says why
 		}
-		const e = { module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => ({ module, memory })), bytes: bytes.length };
+		const e = { module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => ({ module, memory, dylink })), bytes: bytes.length };
 		e.module.catch(() => {
 			if (this.#modules.get(key) === e) this.#drop(key);
 		});
@@ -450,6 +459,51 @@ class ModuleCache {
 		this.#modules.delete(key);
 		this.#bytes -= e.bytes;
 		this.#stats.cached = this.#modules.size;
+	}
+}
+
+/**
+ * Cross-process LRU cache of compiled shared objects (.so), keyed by guest file
+ * identity (`dev:ino:size:mtime`). Keeps WebKitGTK/GTK4/ICU `.so`s compiled
+ * once and reused across epiphany, WebKitWebProcess, and WebKitNetworkProcess.
+ */
+class DsoCache {
+	#entries = new Map<string, { module: WebAssembly.Module; meta: DylinkMeta; bytes: number }>();
+	#bytes = 0;
+	#count: number;
+	#limit: number;
+	#stats: WasiExecStats;
+
+	constructor(count: number, bytes: number, stats: WasiExecStats) {
+		this.#count = Math.max(1, count);
+		this.#limit = bytes;
+		this.#stats = stats;
+	}
+
+	get(key: string): { module: WebAssembly.Module; meta: DylinkMeta } | undefined {
+		const e = this.#entries.get(key);
+		if (!e) return undefined;
+		this.#entries.delete(key);
+		this.#entries.set(key, e);
+		this.#stats.dsoHits++;
+		return e;
+	}
+
+	put(key: string, module: WebAssembly.Module, meta: DylinkMeta, bytes: number): void {
+		const prev = this.#entries.get(key);
+		if (prev) {
+			this.#bytes -= prev.bytes;
+			this.#entries.delete(key);
+		}
+		this.#entries.set(key, { module, meta, bytes });
+		this.#bytes += bytes;
+		while (this.#entries.size > 1 && (this.#entries.size > this.#count || this.#bytes > this.#limit)) {
+			const oldest = this.#entries.keys().next().value!;
+			const e = this.#entries.get(oldest)!;
+			this.#entries.delete(oldest);
+			this.#bytes -= e.bytes;
+		}
+		this.#stats.dsoCached = this.#entries.size;
 	}
 }
 
@@ -591,23 +645,25 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			got?.claim(key);
 		}
 	}
-	const { module } = compiled;
-	let threads = false, memoryImport = false;
+	const { module, dylink } = compiled;
+	let threads = false, memoryImport = false, hasWali = false;
 	for (const imp of WebAssembly.Module.imports(module)) {
-		if (WASI_MODULES.includes(imp.module)) continue;
+		if (imp.module === "wali") hasWali = true;
+		if (WASI_MODULES.includes(imp.module) || KW_EXTRA_MODULES.includes(imp.module)) continue;
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;
 		else if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") threads = true;
+		else if (dylink && (imp.module === "env" || imp.module === "GOT.mem" || imp.module === "GOT.func")) continue;
 		else {
 			return link.exit(126, `kwwasi: ${name}: imports ${imp.module}.${imp.name}; only wasi_snapshot_preview1, wasi_unstable, ` +
-				"and for wasi-threads wasi.thread-spawn and env.memory, are provided");
+				"kw_posix, kw_jit, kw_crypto, kw_zlib, and for wasi-threads wasi.thread-spawn and env.memory, are provided");
 		}
 	}
 	const exports = WebAssembly.Module.exports(module);
 	const hasStart = exports.some((e) => e.name === "_start" && e.kind === "function");
 	if (!hasStart) return link.exit(126, `kwwasi: ${name}: no _start export (not a WASI command)`);
-	if (compiled.memory?.own) return link.exit(126, `kwwasi: ${name}: a wasm64 module (64-bit memory); WASI preview 1 is wasm32 only`);
+	if (compiled.memory?.own && !hasWali) return link.exit(126, `kwwasi: ${name}: a wasm64 module (64-bit memory); WASI preview 1 is wasm32 only`);
 	const mem = memoryImport ? compiled.memory : undefined;
-	if (memoryImport && (!mem || mem.memory64)) return link.exit(126, `kwwasi: ${name}: imports a memory this host cannot make (${mem ? "64-bit" : "unreadable limits"})`);
+	if (memoryImport && (!mem || (mem.memory64 && !hasWali && !dylink))) return link.exit(126, `kwwasi: ${name}: imports a memory this host cannot make (${mem ? "64-bit" : "unreadable limits"})`);
 	if (threads && !mem?.shared) return link.exit(126, `kwwasi: ${name}: imports wasi.thread-spawn but no shared env.memory (wasi-threads needs one)`);
 	if (threads && !exports.some((e) => e.name === "wasi_thread_start" && e.kind === "function"))
 		return link.exit(126, `kwwasi: ${name}: imports wasi.thread-spawn but exports no wasi_thread_start`);
@@ -618,10 +674,23 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	}
 	let memory: WebAssembly.Memory | undefined;
 	if (mem?.shared) {
+		const initial = dylink ? Math.max(256, mem.initial) : mem.initial;
+		const maxRaw = mem.maximum !== undefined ? Math.max(initial, mem.maximum) : (dylink ? 65536 : undefined);
+		const makeMem = (max?: number) => new WebAssembly.Memory((mem.memory64
+			? { address: "i64", initial: BigInt(initial), maximum: max !== undefined ? BigInt(max) : undefined, shared: true }
+			: { initial, maximum: max, shared: true }) as unknown as WebAssembly.MemoryDescriptor);
 		try {
-			memory = new WebAssembly.Memory({ initial: mem.initial, maximum: mem.maximum, shared: true } as WebAssembly.MemoryDescriptor);
+			memory = makeMem(maxRaw);
 		} catch (e) {
-			return link.exit(126, `kwwasi: ${name}: cannot make its shared memory: ${(e as Error)?.message ?? e}`);
+			if (mem.memory64 && maxRaw !== undefined && maxRaw > 65536) {
+				try {
+					memory = makeMem(65536);
+				} catch (e2) {
+					return link.exit(126, `kwwasi: ${name}: cannot make its shared memory: ${(e2 as Error)?.message ?? e2}`);
+				}
+			} else {
+				return link.exit(126, `kwwasi: ${name}: cannot make its shared memory: ${(e as Error)?.message ?? e}`);
+			}
 		}
 	}
 	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock }, memory);
@@ -748,14 +817,30 @@ class Link {
 				if (seq === seen) continue;
 				seen = seq;
 				const len = Atomics.load(ctl, CH_LEN);
+				const opCode = op[0];
 				let n: number;
-				if (this.cpu && len === 8 && op[0] === H_CPU) {
+				if (this.cpu && len === 8 && opCode === H_CPU) {
 					const ns = await this.cpu();
 					if (this.stopped) return;
 					const dv = new DataView(channel, CH_DATA, 12);
 					dv.setInt32(0, 0, true);
 					dv.setBigUint64(4, ns, true);
 					n = 12;
+				} else if (opCode === H_CRYPTO || opCode === H_ZLIB) {
+					const payload = new Uint8Array(channel, CH_DATA + 8, Math.max(0, len - 8)).slice();
+					const res = opCode === H_CRYPTO ? await runHostCrypto(payload) : await runHostZlib(payload);
+					if (this.stopped) return;
+					const total = 4 + res.data.length;
+					if (!channelRoom(channel, total)) {
+						const dv = new DataView(channel, CH_DATA, 4);
+						dv.setInt32(0, 12, true); // ENOMEM
+						n = 4;
+					} else {
+						const dv = new DataView(channel, CH_DATA, total);
+						dv.setInt32(0, res.err, true);
+						new Uint8Array(channel, CH_DATA + 4, res.data.length).set(res.data);
+						n = total;
+					}
 				} else {
 					// The reply is read straight into the channel, over the request.
 					const body = await this.request(new Uint8Array(channel, CH_DATA, len), (n) => channelRoom(channel, n) ? new Uint8Array(channel, CH_DATA, n) : undefined);
@@ -838,6 +923,9 @@ class Program {
 	#cpu: SharedArrayBuffer | undefined;
 	#cpuDone: BigInt64Array | undefined;
 	#cpuLive: Int32Array | undefined;
+	#waliMem: SharedArrayBuffer | undefined;
+	#dylinkState: ThreadDylinkState | undefined;
+	#dylinkWaiters: Array<() => void> = [];
 	#main: Part | undefined;
 	#parts = new Set<Part>();
 
@@ -852,6 +940,7 @@ class Program {
 			this.#cpu = new SharedArrayBuffer(CPU_BYTES);
 			this.#cpuDone = new BigInt64Array(this.#cpu, 0, 1);
 			this.#cpuLive = new Int32Array(this.#cpu, CPU_LIVE * 4, 1);
+			this.#waliMem = new SharedArrayBuffer(WALI_MEM_BYTES);
 		}
 	}
 
@@ -896,6 +985,14 @@ class Program {
 					link.after(() => this.end({ code: m.code, msg: m.msg }, worker));
 				} else if (m.t === "done") {
 					this.#threadDone(part, m.cpu);
+				} else if (m.t === "dylink-state") {
+					this.#dylinkState = m.state;
+					for (const w of this.#dylinkWaiters.splice(0)) w();
+				} else if (m.t === "dso-get") {
+					const hit = ctx.dsoCache.get(m.key);
+					worker.ep.post(hit ? { t: "dso-got", reqId: m.reqId, module: hit.module, meta: hit.meta } : { t: "dso-got", reqId: m.reqId });
+				} else if (m.t === "dso-put") {
+					ctx.dsoCache.put(m.key, m.module, m.meta, m.bytes);
 				} else if (m.t === "log") {
 					ctx.log(m.msg);
 				}
@@ -911,11 +1008,34 @@ class Program {
 			ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
 			this.end();
 		});
-		const { module, memory: mem } = this.#compiled;
-		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu };
+		const { module, memory: mem, dylink } = this.#compiled;
+		const start: Extract<WasiToProgram, { t: "start" }> = {
+			t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu, waliMem: this.#waliMem,
+		};
 		if (this.#memory) start.memory = this.#memory;
-		else if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
-		worker.ep.post(start);
+		else if (mem && !mem.own) {
+			const initial = dylink ? Math.max(256, mem.initial) : mem.initial;
+			start.memoryType = { initial, maximum: mem.maximum, memory64: mem.memory64 };
+		}
+		if (mem?.memory64) start.memory64 = true;
+		if (mem?.maximum !== undefined) start.memoryMax = mem.maximum;
+		if (!thread && dylink) {
+			start.dylink = dylink;
+			worker.ep.post(start);
+		} else if (thread && dylink) {
+			if (this.#dylinkState) {
+				start.dylinkState = this.#dylinkState;
+				worker.ep.post(start);
+			} else {
+				this.#dylinkWaiters.push(() => {
+					if (this.ended || part.done) return;
+					start.dylinkState = this.#dylinkState;
+					worker.ep.post(start);
+				});
+			}
+		} else {
+			worker.ep.post(start);
+		}
 	}
 
 	/** A thread returned (`cpu`: its CPU time, ns): its connection ends (and kwwasi's pthread for it), its worker can run something else. */

@@ -157,20 +157,39 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
+#include <sys/timerfd.h>
 #include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
@@ -226,6 +245,56 @@ enum {
 	R_SHUTDOWN = 42,  /* u32 fd, u32 WASI sdflags (1 read, 2 write) */
 	R_SPAWN = 43,     /* u32 start argument -> u32 tid (its THREAD came on a connection of its own) */
 	R_ALLOCATE = 44,  /* u32 fd, u64 offset, u64 len (posix_fallocate: fallocate mode 0) */
+	/* Extended Linux/POSIX ops for kw_posix imports (universal binaries / kwnode). */
+	R_GETCWD = 48,           /* -> bytes */
+	R_CHDIR = 49,            /* path -> () */
+	R_GETIDS = 50,           /* -> u32 pid, ppid, uid, gid, euid, egid */
+	R_READFILE = 51,         /* u32 max_len, path -> u32 total_size, bytes */
+	R_WRITEFILE = 52,        /* u32 flags, u32 mode, string path, bytes data -> u32 written */
+	R_STATPATH = 53,         /* u32 follow, path -> stat */
+	R_REALPATH = 54,         /* path -> bytes */
+	R_READDIR_PATH = 55,     /* path -> entries: (u8 d_type, u16 name_len, name)... */
+	R_OPEN_PATH = 56,        /* u32 flags, u32 mode, path -> u32 fd */
+	R_MKDIR_PATH = 57,       /* u32 mode, u32 recursive, path -> () */
+	R_RM_PATH = 58,          /* u32 flags (1 rmdir, 2 recursive), path -> () */
+	R_RENAME_PATH = 59,      /* string old, string new -> () */
+	R_SYMLINK_PATH = 60,     /* string target, string linkpath -> () */
+	R_READLINK_PATH = 61,    /* path -> bytes */
+	R_CHMOD = 62,            /* u32 mode, path -> () */
+	R_ACCESS = 63,           /* u32 mode, path -> () */
+	R_MKDTEMP = 64,          /* path -> bytes */
+	R_PIPE2 = 65,            /* u32 flags -> u32 rfd, u32 wfd */
+	R_DUP2 = 66,             /* u32 oldfd, u32 newfd -> u32 fd */
+	R_SOCK_OPEN = 67,        /* u32 domain, u32 type, u32 proto -> u32 fd */
+	R_SOCK_CONNECT = 68,     /* u32 fd, u32 family, u16 port, string addr -> () */
+	R_SOCK_BIND = 69,        /* u32 fd, u32 family, u16 port, string addr -> () */
+	R_SOCK_LISTEN = 70,      /* u32 fd, u32 backlog -> () */
+	R_SOCK_ACCEPT_PEER = 71, /* u32 fd, u32 flags -> u32 nfd, u16 family, u16 port, string addr */
+	R_SOCK_GETSOCKNAME = 72, /* u32 fd, u32 peer -> u16 family, u16 port, string addr */
+	R_DNS_LOOKUP = 73,       /* u32 family, string host -> u32 count, count x (u16 family, string ip) */
+	R_PROC_SPAWN = 74,       /* u32 flags, u32 argc, u32 envc, string exe, string cwd, args..., env... -> u32 pid, i32 in, out, err */
+	R_PROC_WAITPID = 75,     /* i32 pid, u32 flags -> i32 pid, i32 status */
+	R_PROC_KILL = 76,        /* i32 pid, i32 sig -> () */
+	R_TTY_WINSIZE = 77,      /* u32 fd -> u16 rows, u16 cols */
+	R_UNAME = 78,            /* -> 5 strings: sysname, nodename, release, version, machine */
+	/* WALI Linux syscall proxy ops (wasm32-wali-linux-musl). */
+	R_WALI_STAT = 80,          /* i32 dirfd, u32 flags (0xffffffff=fstat), path -> 144B x86-64 kstat */
+	R_WALI_STATFS = 81,        /* i32 fd (>=0: fstatfs, <0: statfs), path -> 120B Linux statfs */
+	R_WALI_OPENAT = 82,        /* i32 dirfd, u32 flags (x86-64), u32 mode, path -> u32 fd */
+	R_WALI_GETDENTS64 = 83,    /* u32 fd, u32 count -> raw linux_dirent64 bytes */
+	R_WALI_EPOLL_CREATE1 = 84, /* u32 flags -> u32 fd */
+	R_WALI_EPOLL_CTL = 85,     /* u32 epfd, u32 op, u32 fd, u32 has_ev, u32 events, u64 data -> () */
+	R_WALI_EPOLL_PWAIT = 86,   /* u32 epfd, u32 maxevents, i32 timeout -> n x (u32 events, u64 data) */
+	R_WALI_EVENTFD2 = 87,      /* u32 initval, u32 flags -> u32 fd */
+	R_WALI_TIMERFD = 88,       /* u32 subop (0 create, 1 settime, 2 gettime), ... */
+	R_WALI_FCNTL = 89,         /* u32 fd, u32 cmd, i64 arg -> i64 res */
+	R_WALI_IOCTL = 90,         /* u32 fd, u32 req, bytes in -> i32 res, bytes out */
+	R_WALI_DUP = 91,           /* u32 mode (0 dup, 1 dup2, 2 dup3), u32 oldfd, u32 newfd, u32 flags -> u32 fd */
+	R_WALI_SOCKPAIR = 92,      /* u32 dom, u32 typ, u32 proto -> u32 fd0, u32 fd1 */
+	R_WALI_SOCK_RAW = 93,      /* u32 subop, u32 fd, ... -> raw Linux sockaddr / sockopt / sendto / recvfrom */
+	R_WALI_FSAT = 94,          /* u32 subop, ... -> direct Linux *at / fs syscalls */
+	R_WALI_SYS = 95,           /* u32 subop, ... -> prlimit64, sysinfo, rusage, affinity, wait4, inotify, ids, memfd_create */
+	R_WALI_POSIX_SPAWN = 96,   /* u32 flags, string path, argv[], envp[], fdops[] -> u32 pid */
 };
 
 /*
@@ -242,7 +311,7 @@ static int virt_fd = -1, root_fd = -1;
 /* KWWASI_CWD: undecided collisions go to "/" ("root"); warn about the first one (unset); no guessing ("cwd"). */
 static int prefer_root, warn_collision, strict_cwd;
 
-static void die(const char *what)
+static _Noreturn void die(const char *what)
 {
 	fprintf(stderr, "kwwasi: %s: %s\n", what, strerror(errno));
 	exit(126);
@@ -692,6 +761,78 @@ static int flags_to_wire(int fl)
 	return wire;
 }
 
+static const struct { int wire, flag; } wali_open_flags[] = {
+	{ 0x40, O_CREAT }, { 0x80, O_EXCL }, { 0x100, O_NOCTTY }, { 0x200, O_TRUNC },
+	{ 0x400, O_APPEND }, { 0x800, O_NONBLOCK }, { 0x1000, O_DSYNC }, { 0x2000, O_ASYNC },
+	{ 0x4000, O_DIRECT }, { 0x8000, O_LARGEFILE }, { 0x10000, O_DIRECTORY }, { 0x20000, O_NOFOLLOW },
+	{ 0x40000, O_NOATIME }, { 0x80000, O_CLOEXEC }, { 0x101000, O_SYNC }, { 0x200000, O_PATH },
+};
+
+static int wali_flags_from_wire(int wire)
+{
+	int fl = wire & O_ACCMODE;
+
+	for (size_t i = 0; i < sizeof(wali_open_flags) / sizeof(*wali_open_flags); i++)
+		if ((wire & wali_open_flags[i].wire) == wali_open_flags[i].wire)
+			fl |= wali_open_flags[i].flag;
+	return fl;
+}
+
+static int wali_flags_to_wire(int fl)
+{
+	int wire = fl & O_ACCMODE;
+
+	for (size_t i = 0; i < sizeof(wali_open_flags) / sizeof(*wali_open_flags); i++)
+		if ((fl & wali_open_flags[i].flag) == wali_open_flags[i].flag)
+			wire |= wali_open_flags[i].wire;
+	return wire;
+}
+
+/* Pack Linux stat into WALI's 144-byte x86-64 struct kstat layout. */
+static void put_wali_kstat(struct buf *b, const struct stat *st)
+{
+	bu64(b, (uint64_t)st->st_dev);
+	bu64(b, (uint64_t)st->st_ino);
+	bu64(b, (uint64_t)st->st_nlink);
+	bu32(b, (uint32_t)st->st_mode);
+	bu32(b, (uint32_t)st->st_uid);
+	bu32(b, (uint32_t)st->st_gid);
+	bu32(b, 0);
+	bu64(b, (uint64_t)st->st_rdev);
+	bu64(b, (uint64_t)st->st_size);
+	bu64(b, (uint64_t)st->st_blksize);
+	bu64(b, (uint64_t)st->st_blocks);
+	bu64(b, (uint64_t)st->st_atim.tv_sec);
+	bu64(b, (uint64_t)st->st_atim.tv_nsec);
+	bu64(b, (uint64_t)st->st_mtim.tv_sec);
+	bu64(b, (uint64_t)st->st_mtim.tv_nsec);
+	bu64(b, (uint64_t)st->st_ctim.tv_sec);
+	bu64(b, (uint64_t)st->st_ctim.tv_nsec);
+	bu64(b, 0);
+	bu64(b, 0);
+	bu64(b, 0);
+}
+
+/* Pack Linux statfs into WALI's 120-byte 64-bit struct statfs layout. */
+static void put_wali_statfs(struct buf *b, const struct statfs *sf)
+{
+	bu64(b, (uint64_t)sf->f_type);
+	bu64(b, (uint64_t)sf->f_bsize);
+	bu64(b, (uint64_t)sf->f_blocks);
+	bu64(b, (uint64_t)sf->f_bfree);
+	bu64(b, (uint64_t)sf->f_bavail);
+	bu64(b, (uint64_t)sf->f_files);
+	bu64(b, (uint64_t)sf->f_ffree);
+	bput(b, &sf->f_fsid, 8);
+	bu64(b, (uint64_t)sf->f_namelen);
+	bu64(b, (uint64_t)sf->f_frsize);
+	bu64(b, (uint64_t)sf->f_flags);
+	bu64(b, 0);
+	bu64(b, 0);
+	bu64(b, 0);
+	bu64(b, 0);
+}
+
 static uint8_t wasi_type(unsigned char d_type)
 {
 	switch (d_type) {
@@ -761,10 +902,15 @@ static struct timespec ts_of(int64_t ns)
 	return (struct timespec){ .tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000 };
 }
 
+/* The module, kept open (above the program's descriptors) until the host has it; its path and size. */
+static int mod_fd = -1;
+static const char *mod_path;
+static uint64_t mod_size;
+
 /* The module's identity (see the top). */
 static void put_identity(struct buf *b, const struct stat *st, uint64_t flags)
 {
-	bu64(b, st->st_size);
+	bu64(b, (uint64_t)st->st_size);
 	bu64(b, st->st_dev);
 	bu64(b, st->st_ino);
 	bu64(b, (uint64_t)st->st_mtim.tv_sec * 1000000000u + st->st_mtim.tv_nsec);
@@ -781,7 +927,7 @@ static void send_module(int fd, const char *path, uint64_t size)
 
 	for (uint64_t at = 0; at < size;) {
 		size_t want = size - at < CHUNK ? size - at : CHUNK;
-		ssize_t n = pread(fd, piece + HDR, want, at);
+		ssize_t n = pread(fd, piece + HDR, want, (off_t)at);
 		uint32_t h[2] = { OP_DATA, n };
 
 		if (n < 0 && errno == EINTR)
@@ -866,6 +1012,153 @@ static int resolve(int dirfd, const char *path, int creating)
 			"KWWASI_CWD=auto, root, cwd or off chooses and silences this\n", path, path, path, use == AT_FDCWD ? "./" : "/", path);
 	}
 	return use;
+}
+
+/* Helpers for kw_posix extended requests. */
+static int mkdir_p(const char *path, mode_t mode)
+{
+	char tmp[PATH_MAX];
+	size_t n = strlen(path);
+
+	if (!n || n >= sizeof(tmp))
+		return ENAMETOOLONG;
+	memcpy(tmp, path, n + 1);
+	for (char *p = tmp + 1; *p; p++) {
+		if (*p == '/') {
+			*p = 0;
+			if (mkdir(tmp, mode) < 0 && errno != EEXIST)
+				return errno;
+			*p = '/';
+		}
+	}
+	if (mkdir(tmp, mode) < 0 && errno != EEXIST)
+		return errno;
+	return 0;
+}
+
+static int rm_recursive(const char *path)
+{
+	struct stat st;
+
+	if (lstat(path, &st) < 0)
+		return errno;
+	if (!S_ISDIR(st.st_mode))
+		return unlink(path) < 0 ? errno : 0;
+	DIR *d = opendir(path);
+
+	if (!d)
+		return errno;
+	struct dirent *de;
+	int err = 0;
+
+	while (!err && (de = readdir(d))) {
+		char child[PATH_MAX];
+
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+			continue;
+		if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) >= (int)sizeof(child)) {
+			err = ENAMETOOLONG;
+			break;
+		}
+		err = rm_recursive(child);
+	}
+	closedir(d);
+	if (err)
+		return err;
+	return rmdir(path) < 0 ? errno : 0;
+}
+
+static int parse_sockaddr(uint32_t family, uint16_t port, const char *addr,
+			  struct sockaddr_storage *ss, socklen_t *slen)
+{
+	memset(ss, 0, sizeof(*ss));
+	if (family == 2) { /* AF_INET */
+		struct sockaddr_in *in = (struct sockaddr_in *)ss;
+
+		in->sin_family = AF_INET;
+		in->sin_port = htons(port);
+		if (!*addr || !strcmp(addr, "0.0.0.0")) {
+			in->sin_addr.s_addr = htonl(INADDR_ANY);
+		} else if (inet_pton(AF_INET, addr, &in->sin_addr) != 1) {
+			return EINVAL;
+		}
+		*slen = sizeof(*in);
+		return 0;
+	}
+	if (family == 10) { /* AF_INET6 */
+		struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)ss;
+
+		in6->sin6_family = AF_INET6;
+		in6->sin6_port = htons(port);
+		if (!*addr || !strcmp(addr, "::")) {
+			in6->sin6_addr = in6addr_any;
+		} else if (inet_pton(AF_INET6, addr, &in6->sin6_addr) != 1) {
+			return EINVAL;
+		}
+		*slen = sizeof(*in6);
+		return 0;
+	}
+	if (family == 1) { /* AF_UNIX */
+		struct sockaddr_un *un = (struct sockaddr_un *)ss;
+		size_t n = strlen(addr);
+
+		if (n >= sizeof(un->sun_path))
+			return ENAMETOOLONG;
+		un->sun_family = AF_UNIX;
+		memcpy(un->sun_path, addr, n + 1);
+		*slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1);
+		return 0;
+	}
+	return EAFNOSUPPORT;
+}
+
+static void put_sockaddr(struct buf *out, const struct sockaddr_storage *ss)
+{
+	char ip[INET6_ADDRSTRLEN] = "";
+	uint16_t fam = 0, port = 0;
+
+	if (ss->ss_family == AF_INET) {
+		const struct sockaddr_in *in = (const struct sockaddr_in *)ss;
+
+		fam = 2;
+		port = ntohs(in->sin_port);
+		inet_ntop(AF_INET, &in->sin_addr, ip, sizeof(ip));
+	} else if (ss->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)ss;
+
+		fam = 10;
+		port = ntohs(in6->sin6_port);
+		inet_ntop(AF_INET6, &in6->sin6_addr, ip, sizeof(ip));
+	} else if (ss->ss_family == AF_UNIX) {
+		const struct sockaddr_un *un = (const struct sockaddr_un *)ss;
+
+		fam = 1;
+		bu32(out, ((uint32_t)port << 16) | fam);
+		bstr(out, un->sun_path);
+		return;
+	}
+	bu32(out, ((uint32_t)port << 16) | fam);
+	bstr(out, ip);
+}
+
+static char *rstr_alloc(struct req *r)
+{
+	uint32_t n = ru32(r);
+	char *s;
+
+	if (r->bad || (size_t)(r->end - r->p) < n) {
+		r->bad = 1;
+		return NULL;
+	}
+	s = malloc(n + 1);
+	if (!s) {
+		r->bad = 1;
+		return NULL;
+	}
+	memcpy(s, r->p, n);
+	s[n] = 0;
+	r->p += n;
+	return s;
 }
 
 static int spawn_thread(uint32_t arg, int *tid);
@@ -1248,6 +1541,1446 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 			bu32(out, tid);
 		break;
 	}
+	case R_GETCWD: {
+		char tmp[PATH_MAX];
+
+		if (!getcwd(tmp, sizeof(tmp)))
+			e = errno;
+		else
+			bput(out, tmp, strlen(tmp));
+		break;
+	}
+	case R_CHDIR: {
+		char *path = rrest(r, owned);
+
+		SYS(chdir(path));
+		break;
+	}
+	case R_GETIDS: {
+		bu32(out, getpid());
+		bu32(out, getppid());
+		bu32(out, getuid());
+		bu32(out, getgid());
+		bu32(out, geteuid());
+		bu32(out, getegid());
+		break;
+	}
+	case R_READFILE: {
+		uint32_t max_len = ru32(r);
+		char *path = rrest(r, owned);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+		if (fd < 0) {
+			e = errno;
+			break;
+		}
+		struct stat st;
+		size_t cap = max_len ? max_len : (MAX_FRAME / 2);
+
+		if (cap > MAX_FRAME / 2)
+			cap = MAX_FRAME / 2;
+		size_t guess = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 && (uint64_t)st.st_size <= cap)
+			? (size_t)st.st_size : 4096;
+		if (guess > cap)
+			guess = cap;
+		size_t at = out->len;
+
+		bu32(out, 0);
+		size_t got = 0;
+
+		for (;;) {
+			size_t chunk = guess > got ? guess - got : 4096;
+
+			if (got + chunk > cap)
+				chunk = cap - got;
+			if (!chunk)
+				break;
+			void *dst = bspace(out, chunk);
+			ssize_t n;
+
+			do
+				n = read(fd, dst, chunk);
+			while (n < 0 && errno == EINTR);
+			if (n < 0) {
+				e = errno;
+				out->len = at;
+				break;
+			}
+			out->len -= chunk - (size_t)n;
+			got += (size_t)n;
+			if (n == 0)
+				break;
+		}
+		close(fd);
+		if (!e) {
+			uint32_t tot = (uint32_t)got;
+
+			memcpy(out->p + at, &tot, 4);
+		}
+		break;
+	}
+	case R_WRITEFILE: {
+		int fl = flags_from_wire(ru32(r));
+		mode_t mode = ru32(r);
+		char *path = rstr(r, owned);
+
+		if (r->bad)
+			return EINVAL;
+		int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC | fl, mode ? mode : 0666);
+
+		if (fd < 0) {
+			e = errno;
+			break;
+		}
+		size_t total = (size_t)(r->end - r->p), sent = 0;
+
+		while (sent < total) {
+			ssize_t n = write(fd, r->p + sent, total - sent);
+
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n < 0) {
+				e = errno;
+				break;
+			}
+			sent += (size_t)n;
+		}
+		close(fd);
+		if (!e)
+			bu32(out, (uint32_t)sent);
+		break;
+	}
+	case R_STATPATH: {
+		uint32_t follow = ru32(r);
+		char *path = rrest(r, owned);
+		struct stat st;
+
+		if ((follow ? stat(path, &st) : lstat(path, &st)) < 0)
+			e = errno;
+		else
+			put_stat(out, &st);
+		break;
+	}
+	case R_REALPATH: {
+		char *path = rrest(r, owned), tmp[PATH_MAX];
+
+		if (!realpath(path, tmp))
+			e = errno;
+		else
+			bput(out, tmp, strlen(tmp));
+		break;
+	}
+	case R_READDIR_PATH: {
+		char *path = rrest(r, owned);
+		DIR *d = opendir(path);
+
+		if (!d) {
+			e = errno;
+			break;
+		}
+		struct dirent *de;
+
+		while ((de = readdir(d))) {
+			size_t nl;
+
+			if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+				continue;
+			nl = strlen(de->d_name);
+			if (nl > 65535)
+				nl = 65535;
+			uint8_t dt = wasi_type(de->d_type);
+			uint16_t nl16 = (uint16_t)nl;
+
+			bput(out, &dt, 1);
+			bput(out, &nl16, 2);
+			bput(out, de->d_name, nl);
+		}
+		closedir(d);
+		break;
+	}
+	case R_OPEN_PATH: {
+		int fl = flags_from_wire(ru32(r));
+		mode_t mode = ru32(r);
+		char *path = rrest(r, owned);
+		int fd = open(path, fl, mode ? mode : 0666);
+
+		if (fd < 0) {
+			e = errno;
+		} else {
+			forget_kind(fd);
+			bu32(out, fd);
+		}
+		break;
+	}
+	case R_MKDIR_PATH: {
+		mode_t mode = ru32(r);
+		uint32_t rec = ru32(r);
+		char *path = rrest(r, owned);
+
+		if (rec)
+			e = mkdir_p(path, mode ? mode : 0777);
+		else
+			SYS(mkdir(path, mode ? mode : 0777));
+		break;
+	}
+	case R_RM_PATH: {
+		uint32_t fl = ru32(r);
+		char *path = rrest(r, owned);
+
+		if (fl & 2)
+			e = rm_recursive(path);
+		else if (fl & 1)
+			SYS(rmdir(path));
+		else
+			SYS(unlink(path));
+		break;
+	}
+	case R_RENAME_PATH: {
+		char *from = rstr(r, owned), *to = rstr(r, owned);
+
+		if (!r->bad)
+			SYS(rename(from, to));
+		break;
+	}
+	case R_SYMLINK_PATH: {
+		char *target = rstr(r, owned), *linkpath = rstr(r, owned);
+
+		if (!r->bad)
+			SYS(symlink(target, linkpath));
+		break;
+	}
+	case R_READLINK_PATH: {
+		char *path = rrest(r, owned), tmp[PATH_MAX];
+		ssize_t n = readlink(path, tmp, sizeof(tmp));
+
+		if (n < 0)
+			e = errno;
+		else
+			bput(out, tmp, n);
+		break;
+	}
+	case R_CHMOD: {
+		mode_t mode = ru32(r);
+		char *path = rrest(r, owned);
+
+		SYS(chmod(path, mode));
+		break;
+	}
+	case R_ACCESS: {
+		int mode = ru32(r);
+		char *path = rrest(r, owned);
+
+		SYS(access(path, mode));
+		break;
+	}
+	case R_MKDTEMP: {
+		char *path = rrest(r, owned);
+
+		if (!mkdtemp(path))
+			e = errno;
+		else
+			bput(out, path, strlen(path));
+		break;
+	}
+	case R_PIPE2: {
+		int fl = flags_from_wire(ru32(r)), fds[2];
+
+		if (pipe2(fds, fl & O_NONBLOCK) < 0) {
+			e = errno;
+		} else {
+			forget_kind(fds[0]);
+			forget_kind(fds[1]);
+			bu32(out, fds[0]);
+			bu32(out, fds[1]);
+		}
+		break;
+	}
+	case R_DUP2: {
+		int a = ru32(r), b = ru32(r);
+		int res = dup2(a, b);
+
+		if (res < 0) {
+			e = errno;
+		} else {
+			forget_kind(res);
+			bu32(out, res);
+		}
+		break;
+	}
+	case R_SOCK_OPEN: {
+		uint32_t dom = ru32(r), typ = ru32(r), proto = ru32(r);
+		int af = dom == 1 ? AF_UNIX : dom == 10 ? AF_INET6 : AF_INET;
+		int st = ((typ & 0xff) == 2 ? SOCK_DGRAM : SOCK_STREAM) | (typ & O_NONBLOCK ? SOCK_NONBLOCK : 0);
+		int s = socket(af, st, proto);
+
+		if (s < 0) {
+			e = errno;
+		} else {
+			forget_kind(s);
+			bu32(out, s);
+		}
+		break;
+	}
+	case R_SOCK_CONNECT: {
+		int fd = ru32(r);
+		uint32_t fp = ru32(r);
+		char *addr = rrest(r, owned);
+		struct sockaddr_storage ss;
+		socklen_t slen = 0;
+
+		if (r->bad)
+			return EINVAL;
+		e = parse_sockaddr(fp & 0xffff, fp >> 16, addr, &ss, &slen);
+		if (!e) {
+			int rc;
+
+			do
+				rc = connect(fd, (struct sockaddr *)&ss, slen);
+			while (rc < 0 && errno == EINTR);
+			if (rc < 0)
+				e = errno;
+		}
+		break;
+	}
+	case R_SOCK_BIND: {
+		int fd = ru32(r);
+		uint32_t fp = ru32(r);
+		char *addr = rrest(r, owned);
+		struct sockaddr_storage ss;
+		socklen_t slen = 0;
+		int one = 1;
+
+		if (r->bad)
+			return EINVAL;
+		e = parse_sockaddr(fp & 0xffff, fp >> 16, addr, &ss, &slen);
+		if (!e) {
+			setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+			SYS(bind(fd, (struct sockaddr *)&ss, slen));
+		}
+		break;
+	}
+	case R_SOCK_LISTEN: {
+		int fd = ru32(r), backlog = ru32(r);
+
+		SYS(listen(fd, backlog > 0 ? backlog : 128));
+		break;
+	}
+	case R_SOCK_ACCEPT_PEER: {
+		int fd = ru32(r), fl = flags_from_wire(ru32(r)), nfd;
+		struct sockaddr_storage ss;
+		socklen_t slen = sizeof(ss);
+
+		if (r->bad)
+			return EINVAL;
+		if (may_block(fd) && wait_ready(fd, POLLIN))
+			return 0;
+		do
+			nfd = accept4(fd, (struct sockaddr *)&ss, &slen, fl & O_NONBLOCK ? SOCK_NONBLOCK : 0);
+		while (nfd < 0 && errno == EINTR);
+		if (nfd < 0) {
+			e = errno;
+		} else {
+			forget_kind(nfd);
+			bu32(out, nfd);
+			put_sockaddr(out, &ss);
+		}
+		break;
+	}
+	case R_SOCK_GETSOCKNAME: {
+		int fd = ru32(r), peer = ru32(r);
+		struct sockaddr_storage ss;
+		socklen_t slen = sizeof(ss);
+
+		if ((peer ? getpeername(fd, (struct sockaddr *)&ss, &slen) : getsockname(fd, (struct sockaddr *)&ss, &slen)) < 0)
+			e = errno;
+		else
+			put_sockaddr(out, &ss);
+		break;
+	}
+	case R_DNS_LOOKUP: {
+		uint32_t fam = ru32(r);
+		char *host = rrest(r, owned);
+		struct addrinfo hints = { 0 }, *res = NULL;
+
+		hints.ai_family = fam == 4 ? AF_INET : fam == 6 ? AF_INET6 : AF_UNSPEC;
+		hints.ai_socktype = SOCK_STREAM;
+		if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+			e = ENOENT;
+		} else {
+			size_t at = out->len;
+			uint32_t count = 0;
+
+			bu32(out, 0);
+			for (struct addrinfo *ai = res; ai && count < 16; ai = ai->ai_next) {
+				char ip[INET6_ADDRSTRLEN];
+
+				if (ai->ai_family == AF_INET) {
+					inet_ntop(AF_INET, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, ip, sizeof(ip));
+					bu32(out, 4);
+					bstr(out, ip);
+					count++;
+				} else if (ai->ai_family == AF_INET6) {
+					inet_ntop(AF_INET6, &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr, ip, sizeof(ip));
+					bu32(out, 6);
+					bstr(out, ip);
+					count++;
+				}
+			}
+			memcpy(out->p + at, &count, 4);
+			freeaddrinfo(res);
+		}
+		break;
+	}
+	case R_PROC_SPAWN: {
+		uint32_t fl = ru32(r), argc = ru32(r), envc = ru32(r);
+		char *exe = rstr_alloc(r), *cwd = rstr_alloc(r);
+		char **cargv = NULL, **cenvp = NULL;
+		extern char **environ;
+		int pin[2] = { -1, -1 }, pout[2] = { -1, -1 }, perr[2] = { -1, -1 };
+		int devnull = -1;
+		pid_t pid = -1;
+		char saved_cwd[PATH_MAX];
+		int chd = 0;
+
+		if (r->bad || argc == 0 || argc > 1024 || envc > 1024) {
+			free(exe);
+			free(cwd);
+			return EINVAL;
+		}
+		cargv = calloc(argc + 1, sizeof(*cargv));
+		for (uint32_t i = 0; i < argc; i++)
+			cargv[i] = rstr_alloc(r);
+		if (envc > 0) {
+			cenvp = calloc(envc + 1, sizeof(*cenvp));
+			for (uint32_t i = 0; i < envc; i++)
+				cenvp[i] = rstr_alloc(r);
+		}
+		if (r->bad) {
+			e = EINVAL;
+			goto spawn_cleanup;
+		}
+		if ((fl & 1) && pipe2(pin, O_CLOEXEC) < 0) { e = errno; goto spawn_cleanup; }
+		if ((fl & 2) && pipe2(pout, O_CLOEXEC) < 0) { e = errno; goto spawn_cleanup; }
+		if ((fl & 4) && pipe2(perr, O_CLOEXEC) < 0) { e = errno; goto spawn_cleanup; }
+		if (fl & (32 | 64 | 128)) {
+			devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+			if (devnull < 0) { e = errno; goto spawn_cleanup; }
+		}
+		posix_spawn_file_actions_t fa;
+
+		posix_spawn_file_actions_init(&fa);
+		if (fl & 1) {
+			posix_spawn_file_actions_adddup2(&fa, pin[0], 0);
+			posix_spawn_file_actions_addclose(&fa, pin[0]);
+			posix_spawn_file_actions_addclose(&fa, pin[1]);
+		} else if (fl & 32) {
+			posix_spawn_file_actions_adddup2(&fa, devnull, 0);
+		}
+		if (fl & 2) {
+			posix_spawn_file_actions_adddup2(&fa, pout[1], 1);
+			posix_spawn_file_actions_addclose(&fa, pout[0]);
+			posix_spawn_file_actions_addclose(&fa, pout[1]);
+		} else if (fl & 64) {
+			posix_spawn_file_actions_adddup2(&fa, devnull, 1);
+		}
+		if (fl & 4) {
+			posix_spawn_file_actions_adddup2(&fa, perr[1], 2);
+			posix_spawn_file_actions_addclose(&fa, perr[0]);
+			posix_spawn_file_actions_addclose(&fa, perr[1]);
+		} else if (fl & 128) {
+			posix_spawn_file_actions_adddup2(&fa, devnull, 2);
+		}
+		if (cwd && *cwd) {
+			if (getcwd(saved_cwd, sizeof(saved_cwd)) && chdir(cwd) == 0)
+				chd = 1;
+			else {
+				e = errno;
+				posix_spawn_file_actions_destroy(&fa);
+				goto spawn_cleanup;
+			}
+		}
+		char **use_env = (envc > 0 || !(fl & 8)) ? (cenvp ? cenvp : (char *[]){ NULL }) : environ;
+
+		e = (fl & 16) ? posix_spawnp(&pid, exe, &fa, NULL, cargv, use_env)
+			      : posix_spawn(&pid, exe, &fa, NULL, cargv, use_env);
+		posix_spawn_file_actions_destroy(&fa);
+		if (chd)
+			(void)chdir(saved_cwd);
+		if (!e) {
+			int r_in = -1, r_out = -1, r_err = -1;
+
+			if (pin[0] >= 0) { close(pin[0]); pin[0] = -1; r_in = pin[1]; pin[1] = -1; forget_kind(r_in); }
+			if (pout[1] >= 0) { close(pout[1]); pout[1] = -1; r_out = pout[0]; pout[0] = -1; forget_kind(r_out); }
+			if (perr[1] >= 0) { close(perr[1]); perr[1] = -1; r_err = perr[0]; perr[0] = -1; forget_kind(r_err); }
+			bu32(out, (uint32_t)pid);
+			bu32(out, (uint32_t)r_in);
+			bu32(out, (uint32_t)r_out);
+			bu32(out, (uint32_t)r_err);
+		}
+	spawn_cleanup:
+		if (pin[0] >= 0) close(pin[0]);
+		if (pin[1] >= 0) close(pin[1]);
+		if (pout[0] >= 0) close(pout[0]);
+		if (pout[1] >= 0) close(pout[1]);
+		if (perr[0] >= 0) close(perr[0]);
+		if (perr[1] >= 0) close(perr[1]);
+		if (devnull >= 0) close(devnull);
+		free(exe);
+		free(cwd);
+		if (cargv) { for (uint32_t i = 0; i < argc; i++) free(cargv[i]); free(cargv); }
+		if (cenvp) { for (uint32_t i = 0; i < envc; i++) free(cenvp[i]); free(cenvp); }
+		break;
+	}
+	case R_PROC_WAITPID: {
+		pid_t pid = (int32_t)ru32(r);
+		int fl = (ru32(r) & 1) ? WNOHANG : 0, st = 0;
+		pid_t got;
+
+		do
+			got = waitpid(pid, &st, fl);
+		while (got < 0 && errno == EINTR);
+		if (got < 0) {
+			e = errno;
+		} else {
+			bu32(out, (uint32_t)got);
+			bu32(out, (uint32_t)st);
+		}
+		break;
+	}
+	case R_PROC_KILL: {
+		pid_t pid = (int32_t)ru32(r);
+		int sig = (int32_t)ru32(r);
+
+		SYS(kill(pid, sig));
+		break;
+	}
+	case R_TTY_WINSIZE: {
+		int fd = ru32(r);
+		struct winsize ws = { 0 };
+
+		if (ioctl(fd, TIOCGWINSZ, &ws) < 0)
+			e = errno;
+		else
+			bu32(out, ((uint32_t)ws.ws_col << 16) | ws.ws_row);
+		break;
+	}
+	case R_UNAME: {
+		struct utsname u;
+
+		if (uname(&u) < 0) {
+			e = errno;
+		} else {
+			bstr(out, u.sysname);
+			bstr(out, u.nodename);
+			bstr(out, u.release);
+			bstr(out, u.version);
+			bstr(out, u.machine);
+		}
+		break;
+	}
+	case R_WALI_STAT: {
+		int dirfd = (int32_t)ru32(r);
+		uint32_t fl = ru32(r);
+		char *path = rrest(r, owned);
+		struct stat st;
+
+		if (fl == 0xffffffffu) {
+			if (fstat(dirfd, &st) < 0)
+				e = errno;
+			else
+				put_wali_kstat(out, &st);
+		} else {
+			int kfl = 0;
+
+			if (fl & 0x100) kfl |= AT_SYMLINK_NOFOLLOW;
+			if (fl & 0x1000) kfl |= AT_EMPTY_PATH;
+			if (fstatat(dirfd, path, &st, kfl) < 0)
+				e = errno;
+			else
+				put_wali_kstat(out, &st);
+		}
+		break;
+	}
+	case R_WALI_STATFS: {
+		int fd = (int32_t)ru32(r);
+		char *path = rrest(r, owned);
+		struct statfs sf;
+
+		if ((fd >= 0 ? fstatfs(fd, &sf) : statfs(path, &sf)) < 0)
+			e = errno;
+		else
+			put_wali_statfs(out, &sf);
+		break;
+	}
+	case R_WALI_OPENAT: {
+		int dirfd = (int32_t)ru32(r);
+		int fl = wali_flags_from_wire((int)ru32(r));
+		mode_t mode = ru32(r);
+		char *path = rrest(r, owned);
+		int fd = openat(dirfd, path, fl, mode);
+
+		if (fd < 0) {
+			e = errno;
+		} else {
+			forget_kind(fd);
+			bu32(out, fd);
+		}
+		break;
+	}
+	case R_WALI_GETDENTS64: {
+		int fd = (int32_t)ru32(r);
+		uint32_t count = ru32(r);
+
+		if (r->bad)
+			return EINVAL;
+		if (count > MAX_FRAME / 2)
+			count = MAX_FRAME / 2;
+		void *p = bspace(out, count);
+		long n = syscall(SYS_getdents64, fd, p, count);
+
+		out->len -= count - (n > 0 ? (size_t)n : 0);
+		if (n < 0)
+			e = errno;
+		break;
+	}
+	case R_WALI_EPOLL_CREATE1: {
+		int fl = (ru32(r) & 0x80000) ? EPOLL_CLOEXEC : 0;
+		int fd = epoll_create1(fl);
+
+		if (fd < 0) {
+			e = errno;
+		} else {
+			forget_kind(fd);
+			bu32(out, fd);
+		}
+		break;
+	}
+	case R_WALI_EPOLL_CTL: {
+		int epfd = (int32_t)ru32(r), ctl_op = (int32_t)ru32(r), fd = (int32_t)ru32(r);
+		uint32_t has_ev = ru32(r), ev_mask = ru32(r);
+		uint64_t ev_data = ru64(r);
+		struct epoll_event ev = { .events = ev_mask, .data.u64 = ev_data };
+
+		SYS(epoll_ctl(epfd, ctl_op, fd, has_ev ? &ev : NULL));
+		break;
+	}
+	case R_WALI_EPOLL_PWAIT: {
+		int epfd = (int32_t)ru32(r);
+		uint32_t maxev = ru32(r);
+		int timeout = (int32_t)ru32(r);
+
+		if (r->bad || maxev == 0 || maxev > 4096)
+			return EINVAL;
+		/* If blocking, poll both epfd and the vsock connection so host disconnect wakes immediately. */
+		if (timeout != 0) {
+			struct pollfd p[2] = {
+				{ .fd = epfd, .events = POLLIN },
+				{ .fd = sock, .events = POLLIN },
+			};
+			if (rx_pending())
+				host_spoke = 1;
+			while (!host_spoke) {
+				int k = poll(p, 2, timeout);
+
+				if (k < 0) {
+					if (errno == EINTR)
+						continue;
+					e = errno;
+					break;
+				}
+				if (k == 0)
+					goto epoll_done;
+				if (p[1].revents) {
+					char c;
+					ssize_t got = recv(sock, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+
+					if (got > 0) {
+						host_spoke = 1;
+						break;
+					}
+					if (got < 0 && (errno == EAGAIN || errno == EINTR)) {
+						p[1].revents = 0;
+						if (k == 1)
+							continue;
+					} else {
+						lost(got < 0 ? errno : 0);
+					}
+				}
+				break;
+			}
+		}
+		if (!e && !host_spoke) {
+			struct epoll_event *evs = calloc(maxev, sizeof(*evs));
+
+			if (!evs) {
+				e = ENOMEM;
+			} else {
+				int n = epoll_wait(epfd, evs, (int)maxev, 0);
+
+				if (n < 0) {
+					e = errno;
+				} else {
+					for (int i = 0; i < n; i++) {
+						bu32(out, evs[i].events);
+						bu64(out, evs[i].data.u64);
+					}
+				}
+				free(evs);
+			}
+		}
+	epoll_done:
+		break;
+	}
+	case R_WALI_EVENTFD2: {
+		unsigned int initval = ru32(r);
+		uint32_t wfl = ru32(r);
+		int fl = 0;
+
+		if (wfl & 0x800) fl |= EFD_NONBLOCK;
+		if (wfl & 0x80000) fl |= EFD_CLOEXEC;
+		if (wfl & 1) fl |= EFD_SEMAPHORE;
+		int fd = eventfd(initval, fl);
+
+		if (fd < 0) {
+			e = errno;
+		} else {
+			forget_kind(fd);
+			bu32(out, fd);
+		}
+		break;
+	}
+	case R_WALI_TIMERFD: {
+		uint32_t sub = ru32(r);
+
+		if (sub == 0) {
+			int clk = (int32_t)ru32(r);
+			uint32_t wfl = ru32(r);
+			int fl = ((wfl & 0x800) ? TFD_NONBLOCK : 0) | ((wfl & 0x80000) ? TFD_CLOEXEC : 0);
+			int fd = timerfd_create(clk, fl);
+
+			if (fd < 0) {
+				e = errno;
+			} else {
+				forget_kind(fd);
+				bu32(out, fd);
+			}
+		} else if (sub == 1) {
+			int fd = (int32_t)ru32(r), fl = (int32_t)ru32(r);
+			struct itimerspec nv, ov = { 0 };
+
+			nv.it_interval.tv_sec = (time_t)ru64(r);
+			nv.it_interval.tv_nsec = (long)ru64(r);
+			nv.it_value.tv_sec = (time_t)ru64(r);
+			nv.it_value.tv_nsec = (long)ru64(r);
+			if (timerfd_settime(fd, fl, &nv, &ov) < 0) {
+				e = errno;
+			} else {
+				bu64(out, (uint64_t)ov.it_interval.tv_sec);
+				bu64(out, (uint64_t)ov.it_interval.tv_nsec);
+				bu64(out, (uint64_t)ov.it_value.tv_sec);
+				bu64(out, (uint64_t)ov.it_value.tv_nsec);
+			}
+		} else if (sub == 2) {
+			int fd = (int32_t)ru32(r);
+			struct itimerspec ov = { 0 };
+
+			if (timerfd_gettime(fd, &ov) < 0) {
+				e = errno;
+			} else {
+				bu64(out, (uint64_t)ov.it_interval.tv_sec);
+				bu64(out, (uint64_t)ov.it_interval.tv_nsec);
+				bu64(out, (uint64_t)ov.it_value.tv_sec);
+				bu64(out, (uint64_t)ov.it_value.tv_nsec);
+			}
+		} else {
+			e = EINVAL;
+		}
+		break;
+	}
+	case R_WALI_FCNTL: {
+		int fd = (int32_t)ru32(r), cmd = (int32_t)ru32(r);
+		int64_t arg = (int64_t)ru64(r);
+		int res;
+
+		if (cmd == F_SETFL) {
+			res = fcntl(fd, F_SETFL, wali_flags_from_wire((int)arg));
+		} else if (cmd == F_GETFL) {
+			res = fcntl(fd, F_GETFL);
+			if (res >= 0)
+				res = wali_flags_to_wire(res);
+		} else if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC || cmd == F_GETFD || cmd == F_SETFD ||
+			   cmd == F_GETPIPE_SZ || cmd == F_SETPIPE_SZ) {
+			res = fcntl(fd, cmd, (int)arg);
+			if (res >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC))
+				forget_kind(res);
+		} else if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW ||
+			   cmd == 36 /* F_OFD_GETLK */ || cmd == 37 /* F_OFD_SETLK */ || cmd == 38 /* F_OFD_SETLKW */) {
+			struct flock fl;
+			if ((size_t)(r->end - r->p) < sizeof(fl)) {
+				errno = EFAULT;
+				res = -1;
+			} else {
+				memcpy(&fl, r->p, sizeof(fl));
+				r->p += sizeof(fl);
+				res = fcntl(fd, cmd, &fl);
+				if (res >= 0) {
+					bu64(out, (uint64_t)(int64_t)res);
+					if (cmd == F_GETLK || cmd == 36)
+						bput(out, &fl, sizeof(fl));
+					break;
+				}
+			}
+		} else {
+			errno = ENOSYS;
+			res = -1;
+		}
+		if (res < 0)
+			e = errno;
+		else
+			bu64(out, (uint64_t)(int64_t)res);
+		break;
+	}
+	case R_WALI_IOCTL: {
+		int fd = (int32_t)ru32(r);
+		uint32_t req_id = ru32(r);
+		size_t inlen = (size_t)(r->end - r->p);
+		int res = 0;
+
+		if (req_id == TIOCGWINSZ) {
+			struct winsize ws = { 0 };
+
+			res = ioctl(fd, TIOCGWINSZ, &ws);
+			if (res < 0) e = errno;
+			else { bu32(out, (uint32_t)res); bput(out, &ws, sizeof(ws)); }
+		} else if (req_id == TIOCSWINSZ && inlen >= sizeof(struct winsize)) {
+			struct winsize ws;
+
+			memcpy(&ws, r->p, sizeof(ws));
+			res = ioctl(fd, TIOCSWINSZ, &ws);
+			if (res < 0) e = errno; else bu32(out, (uint32_t)res);
+		} else if (req_id == TCGETS) {
+			struct termios tio;
+
+			memset(&tio, 0, sizeof(tio));
+			res = ioctl(fd, TCGETS, &tio);
+			if (res < 0) e = errno;
+			else { bu32(out, (uint32_t)res); bput(out, &tio, sizeof(tio)); }
+		} else if ((req_id == TCSETS || req_id == TCSETSW || req_id == TCSETSF) && inlen >= sizeof(struct termios)) {
+			struct termios tio;
+
+			memcpy(&tio, r->p, sizeof(tio));
+			res = ioctl(fd, req_id, &tio);
+			if (res < 0) e = errno; else bu32(out, (uint32_t)res);
+		} else if (req_id == FIONBIO && inlen >= 4) {
+			int v = 0;
+
+			memcpy(&v, r->p, 4);
+			res = ioctl(fd, FIONBIO, &v);
+			if (res < 0) e = errno; else bu32(out, (uint32_t)res);
+		} else if (req_id == FIONREAD) {
+			int v = 0;
+
+			res = ioctl(fd, FIONREAD, &v);
+			if (res < 0) e = errno;
+			else { bu32(out, (uint32_t)res); bu32(out, (uint32_t)v); }
+		} else if (req_id == FIOCLEX || req_id == FIONCLEX) {
+			res = ioctl(fd, req_id);
+			if (res < 0) e = errno; else bu32(out, (uint32_t)res);
+		} else if (req_id == TIOCGPGRP) {
+			pid_t pg = 0;
+
+			res = ioctl(fd, TIOCGPGRP, &pg);
+			if (res < 0) e = errno;
+			else { bu32(out, (uint32_t)res); bu32(out, (uint32_t)pg); }
+		} else {
+			e = ENOTTY;
+		}
+		break;
+	}
+	case R_WALI_DUP: {
+		uint32_t mode = ru32(r);
+		int oldfd = (int32_t)ru32(r), newfd = (int32_t)ru32(r), fl = (int32_t)ru32(r);
+		int res = mode == 0 ? dup(oldfd) : mode == 1 ? dup2(oldfd, newfd) : dup3(oldfd, newfd, (fl & 0x80000) ? O_CLOEXEC : 0);
+
+		if (res < 0) {
+			e = errno;
+		} else {
+			forget_kind(res);
+			bu32(out, (uint32_t)res);
+		}
+		break;
+	}
+	case R_WALI_SOCKPAIR: {
+		int dom = (int32_t)ru32(r), typ = (int32_t)ru32(r), proto = (int32_t)ru32(r), sv[2];
+		int ktyp = (typ & 0xff) | ((typ & 0x800) ? SOCK_NONBLOCK : 0) | ((typ & 0x80000) ? SOCK_CLOEXEC : 0);
+
+		if (socketpair(dom, ktyp, proto, sv) < 0) {
+			e = errno;
+		} else {
+			forget_kind(sv[0]);
+			forget_kind(sv[1]);
+			bu32(out, (uint32_t)sv[0]);
+			bu32(out, (uint32_t)sv[1]);
+		}
+		break;
+	}
+	case R_WALI_SOCK_RAW: {
+		uint32_t sub = ru32(r);
+		int fd = (int32_t)ru32(r);
+
+		if (sub == 0 || sub == 1) { /* connect / bind */
+			size_t salen = (size_t)(r->end - r->p);
+			int rc;
+
+			do
+				rc = sub == 0 ? connect(fd, (const struct sockaddr *)r->p, (socklen_t)salen)
+					      : bind(fd, (const struct sockaddr *)r->p, (socklen_t)salen);
+			while (rc < 0 && errno == EINTR);
+			if (rc < 0) e = errno;
+		} else if (sub == 2) { /* accept4 */
+			uint32_t wfl = ru32(r);
+			int fl = ((wfl & 0x800) ? SOCK_NONBLOCK : 0) | ((wfl & 0x80000) ? SOCK_CLOEXEC : 0);
+			struct sockaddr_storage ss;
+			socklen_t slen = sizeof(ss);
+			int nfd;
+
+			if (may_block(fd) && wait_ready(fd, POLLIN))
+				return 0;
+			do
+				nfd = accept4(fd, (struct sockaddr *)&ss, &slen, fl);
+			while (nfd < 0 && errno == EINTR);
+			if (nfd < 0) {
+				e = errno;
+			} else {
+				forget_kind(nfd);
+				bu32(out, (uint32_t)nfd);
+				bput(out, &ss, slen);
+			}
+		} else if (sub == 3 || sub == 4) { /* getsockname / getpeername */
+			struct sockaddr_storage ss;
+			socklen_t slen = sizeof(ss);
+
+			if ((sub == 3 ? getsockname(fd, (struct sockaddr *)&ss, &slen)
+				      : getpeername(fd, (struct sockaddr *)&ss, &slen)) < 0)
+				e = errno;
+			else
+				bput(out, &ss, slen);
+		} else if (sub == 5) { /* setsockopt */
+			int lvl = (int32_t)ru32(r), opt = (int32_t)ru32(r);
+
+			SYS(setsockopt(fd, lvl, opt, r->p, (socklen_t)(r->end - r->p)));
+		} else if (sub == 6) { /* getsockopt */
+			int lvl = (int32_t)ru32(r), opt = (int32_t)ru32(r);
+			socklen_t cap = ru32(r);
+
+			if (cap > 4096) cap = 4096;
+			uint8_t tmp[4096];
+
+			if (getsockopt(fd, lvl, opt, tmp, &cap) < 0)
+				e = errno;
+			else
+				bput(out, tmp, cap);
+		} else if (sub == 7) { /* sendto */
+			int flags = (int32_t)ru32(r);
+			uint32_t salen = ru32(r);
+
+			if (r->bad || (size_t)(r->end - r->p) < salen) return EINVAL;
+			const struct sockaddr *sa = salen ? (const struct sockaddr *)r->p : NULL;
+			const uint8_t *data = r->p + salen;
+			size_t dlen = (size_t)(r->end - data);
+			ssize_t n;
+
+			if (may_block(fd) && wait_ready(fd, POLLOUT))
+				return 0;
+			do
+				n = sendto(fd, data, dlen, flags | MSG_NOSIGNAL, sa, (socklen_t)salen);
+			while (n < 0 && errno == EINTR);
+			if (n < 0) e = errno;
+			else bu32(out, (uint32_t)n);
+		} else if (sub == 8) { /* recvfrom */
+			uint32_t len = ru32(r);
+			int flags = (int32_t)ru32(r);
+			struct sockaddr_storage ss;
+			socklen_t slen = sizeof(ss);
+
+			if (r->bad) return EINVAL;
+			if (len > MAX_FRAME / 2) len = MAX_FRAME / 2;
+			if (!(flags & MSG_DONTWAIT) && may_block(fd) && wait_ready(fd, POLLIN))
+				return 0;
+			uint8_t *buf = malloc(len ? len : 1);
+
+			if (!buf) {
+				e = ENOMEM;
+			} else {
+				ssize_t n;
+
+				do
+					n = recvfrom(fd, buf, len, flags, (struct sockaddr *)&ss, &slen);
+				while (n < 0 && errno == EINTR);
+				if (n < 0) {
+					e = errno;
+				} else {
+					bu32(out, (uint32_t)slen);
+					bput(out, &ss, slen);
+					bput(out, buf, (size_t)n);
+				}
+				free(buf);
+			}
+		} else if (sub == 9) { /* socket(dom, typ, proto) with full flags */
+			int dom = fd, typ = (int32_t)ru32(r), proto = (int32_t)ru32(r);
+			int ktyp = (typ & 0xff) | ((typ & 0x800) ? SOCK_NONBLOCK : 0) | ((typ & 0x80000) ? SOCK_CLOEXEC : 0);
+			int s = socket(dom, ktyp, proto);
+
+			if (s < 0) { e = errno; }
+			else { forget_kind(s); bu32(out, (uint32_t)s); }
+		} else if (sub == 10) { /* sendmsg with optional sockaddr + SCM_RIGHTS fds */
+			int flags = (int32_t)ru32(r);
+			uint32_t salen = ru32(r);
+			uint32_t nfds = ru32(r);
+
+			if (r->bad || nfds > 64 || (size_t)(r->end - r->p) < (size_t)nfds * 4 + salen)
+				return EINVAL;
+			int fds[64];
+			for (uint32_t i = 0; i < nfds; i++)
+				fds[i] = (int32_t)ru32(r);
+			const void *sa = salen ? (const void *)r->p : NULL;
+			r->p += salen;
+			const uint8_t *data = r->p;
+			size_t dlen = (size_t)(r->end - data);
+
+			struct iovec iov = { .iov_base = (void *)data, .iov_len = dlen };
+			struct msghdr msg;
+			union {
+				char buf[CMSG_SPACE(sizeof(int) * 64)];
+				struct cmsghdr align;
+			} cbuf;
+
+			memset(&msg, 0, sizeof(msg));
+			msg.msg_name = (void *)sa;
+			msg.msg_namelen = salen;
+			msg.msg_iov = &iov;
+			msg.msg_iovlen = 1;
+			if (nfds > 0) {
+				memset(&cbuf, 0, sizeof(cbuf));
+				msg.msg_control = cbuf.buf;
+				msg.msg_controllen = CMSG_SPACE(sizeof(int) * nfds);
+				struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+				cm->cmsg_level = SOL_SOCKET;
+				cm->cmsg_type = SCM_RIGHTS;
+				cm->cmsg_len = CMSG_LEN(sizeof(int) * nfds);
+				memcpy(CMSG_DATA(cm), fds, sizeof(int) * nfds);
+			}
+			if (!(flags & MSG_DONTWAIT) && may_block(fd) && wait_ready(fd, POLLOUT))
+				return 0;
+			ssize_t n;
+			do
+				n = sendmsg(fd, &msg, flags | MSG_NOSIGNAL);
+			while (n < 0 && errno == EINTR);
+			if (n < 0) e = errno;
+			else bu32(out, (uint32_t)n);
+		} else if (sub == 11) { /* recvmsg with optional sockaddr + SCM_RIGHTS fds */
+			uint32_t max_data = ru32(r);
+			uint32_t max_fds = ru32(r);
+			int flags = (int32_t)ru32(r);
+
+			if (r->bad) return EINVAL;
+			if (max_data > MAX_FRAME / 2) max_data = MAX_FRAME / 2;
+			if (max_fds > 64) max_fds = 64;
+			if (!(flags & MSG_DONTWAIT) && may_block(fd) && wait_ready(fd, POLLIN))
+				return 0;
+			uint8_t *buf = malloc(max_data ? max_data : 1);
+			if (!buf) {
+				e = ENOMEM;
+			} else {
+				struct sockaddr_storage ss;
+				struct iovec iov = { .iov_base = buf, .iov_len = max_data };
+				union {
+					char buf[CMSG_SPACE(sizeof(int) * 64)];
+					struct cmsghdr align;
+				} cbuf;
+				struct msghdr msg;
+
+				memset(&msg, 0, sizeof(msg));
+				msg.msg_name = &ss;
+				msg.msg_namelen = sizeof(ss);
+				msg.msg_iov = &iov;
+				msg.msg_iovlen = 1;
+				if (max_fds > 0) {
+					msg.msg_control = cbuf.buf;
+					msg.msg_controllen = CMSG_SPACE(sizeof(int) * max_fds);
+				}
+				ssize_t n;
+				do
+					n = recvmsg(fd, &msg, flags);
+				while (n < 0 && errno == EINTR);
+				if (n < 0) {
+					e = errno;
+				} else {
+					int rfds[64];
+					uint32_t nfds = 0;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+					for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+#pragma GCC diagnostic pop
+						if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS && cm->cmsg_len >= CMSG_LEN(0)) {
+							size_t bytes = cm->cmsg_len - CMSG_LEN(0);
+							size_t cnt = bytes / sizeof(int);
+							const uint8_t *p = CMSG_DATA(cm);
+							for (size_t i = 0; i < cnt && nfds < 64; i++) {
+								int rfd;
+								memcpy(&rfd, p + i * sizeof(int), sizeof(int));
+								forget_kind(rfd);
+								rfds[nfds++] = rfd;
+							}
+						}
+					}
+					bu32(out, (uint32_t)msg.msg_flags);
+					bu32(out, (uint32_t)msg.msg_namelen);
+					bu32(out, nfds);
+					for (uint32_t i = 0; i < nfds; i++)
+						bu32(out, (uint32_t)rfds[i]);
+					if (msg.msg_namelen > 0)
+						bput(out, &ss, msg.msg_namelen);
+					if (n > 0)
+						bput(out, buf, (size_t)n);
+				}
+				free(buf);
+			}
+		} else {
+			e = EINVAL;
+		}
+		break;
+	}
+	case R_WALI_FSAT: {
+		uint32_t sub = ru32(r);
+
+		if (sub == 0) { /* mkdirat */
+			int dirfd = (int32_t)ru32(r);
+			mode_t mode = ru32(r);
+			char *path = rrest(r, owned);
+
+			SYS(mkdirat(dirfd, path, mode));
+		} else if (sub == 1) { /* unlinkat */
+			int dirfd = (int32_t)ru32(r), fl = (int32_t)ru32(r);
+			char *path = rrest(r, owned);
+
+			SYS(unlinkat(dirfd, path, fl));
+		} else if (sub == 2) { /* renameat2 */
+			int a = (int32_t)ru32(r), b = (int32_t)ru32(r), fl = (int32_t)ru32(r);
+			char *from = rstr(r, owned), *to = rstr(r, owned);
+
+			if (!r->bad)
+				SYS(fl ? (int)syscall(SYS_renameat2, a, from, b, to, fl) : renameat(a, from, b, to));
+		} else if (sub == 3) { /* linkat */
+			int a = (int32_t)ru32(r), b = (int32_t)ru32(r), fl = (int32_t)ru32(r);
+			char *from = rstr(r, owned), *to = rstr(r, owned);
+
+			if (!r->bad) SYS(linkat(a, from, b, to, fl));
+		} else if (sub == 4) { /* symlinkat */
+			int dirfd = (int32_t)ru32(r);
+			char *target = rstr(r, owned), *linkpath = rstr(r, owned);
+
+			if (!r->bad) SYS(symlinkat(target, dirfd, linkpath));
+		} else if (sub == 5) { /* readlinkat */
+			int dirfd = (int32_t)ru32(r);
+			char *path = rrest(r, owned), tmp[4096];
+			ssize_t n = readlinkat(dirfd, path, tmp, sizeof(tmp));
+
+			if (n < 0) e = errno; else bput(out, tmp, (size_t)n);
+		} else if (sub == 6) { /* fchmod / fchmodat */
+			int dirfd = (int32_t)ru32(r);
+			mode_t mode = ru32(r);
+			int fl = (int32_t)ru32(r);
+			char *path = rrest(r, owned);
+
+			SYS(*path ? fchmodat(dirfd, path, mode, fl) : fchmod(dirfd, mode));
+		} else if (sub == 7) { /* fchown / fchownat */
+			int dirfd = (int32_t)ru32(r);
+			uid_t uid = ru32(r);
+			gid_t gid = ru32(r);
+			int fl = (int32_t)ru32(r);
+			char *path = rrest(r, owned);
+
+			SYS(*path ? fchownat(dirfd, path, uid, gid, fl) : fchown(dirfd, uid, gid));
+		} else if (sub == 8) { /* faccessat */
+			int dirfd = (int32_t)ru32(r), mode = (int32_t)ru32(r), fl = (int32_t)ru32(r);
+			char *path = rrest(r, owned);
+
+			SYS(faccessat(dirfd, path, mode, fl));
+		} else if (sub == 9) { /* utimensat */
+			int dirfd = (int32_t)ru32(r), fl = (int32_t)ru32(r);
+			struct timespec ts[2];
+
+			ts[0].tv_sec = (time_t)ru64(r);
+			ts[0].tv_nsec = (long)ru64(r);
+			ts[1].tv_sec = (time_t)ru64(r);
+			ts[1].tv_nsec = (long)ru64(r);
+			char *path = rrest(r, owned);
+
+			SYS(*path ? utimensat(dirfd, path, ts, fl) : futimens(dirfd, ts));
+		} else if (sub == 10) { /* fchdir */
+			SYS(fchdir((int32_t)ru32(r)));
+		} else if (sub == 11) { /* umask */
+			bu32(out, (uint32_t)umask(ru32(r)));
+		} else if (sub == 12) { /* truncate */
+			off_t len = (off_t)ru64(r);
+			char *path = rrest(r, owned);
+
+			SYS(truncate(path, len));
+		} else if (sub == 13) { /* flock */
+			int fd = (int32_t)ru32(r), lop = (int32_t)ru32(r);
+
+			SYS(flock(fd, lop));
+		} else if (sub == 14) { /* copy_file_range */
+			int fd_in = (int32_t)ru32(r);
+			uint32_t has_in = ru32(r);
+			off_t off_in = (off_t)ru64(r);
+			int fd_out = (int32_t)ru32(r);
+			uint32_t has_out = ru32(r);
+			off_t off_out = (off_t)ru64(r);
+			size_t len = (size_t)ru64(r);
+			unsigned int fl = ru32(r);
+			ssize_t n = copy_file_range(fd_in, has_in ? &off_in : NULL, fd_out, has_out ? &off_out : NULL, len, fl);
+
+			if (n < 0) {
+				e = errno;
+			} else {
+				bu64(out, (uint64_t)n);
+				bu64(out, (uint64_t)off_in);
+				bu64(out, (uint64_t)off_out);
+			}
+		} else if (sub == 15) { /* sendfile */
+			int out_fd = (int32_t)ru32(r), in_fd = (int32_t)ru32(r);
+			uint32_t has_off = ru32(r);
+			off_t off = (off_t)ru64(r);
+			size_t cnt = (size_t)ru64(r);
+			ssize_t n = sendfile(out_fd, in_fd, has_off ? &off : NULL, cnt);
+
+			if (n < 0) {
+				e = errno;
+			} else {
+				bu64(out, (uint64_t)n);
+				bu64(out, (uint64_t)off);
+			}
+		} else if (sub == 16) { /* pipe2 with full flags */
+			uint32_t wfl = ru32(r);
+			int fl = ((wfl & 0x800) ? O_NONBLOCK : 0) | ((wfl & 0x80000) ? O_CLOEXEC : 0), fds[2];
+
+			if (pipe2(fds, fl) < 0) {
+				e = errno;
+			} else {
+				forget_kind(fds[0]);
+				forget_kind(fds[1]);
+				bu32(out, (uint32_t)fds[0]);
+				bu32(out, (uint32_t)fds[1]);
+			}
+		} else {
+			e = EINVAL;
+		}
+		break;
+	}
+	case R_WALI_SYS: {
+		uint32_t sub = ru32(r);
+
+		if (sub == 0) { /* prlimit64 */
+			pid_t pid = (int32_t)ru32(r);
+			int res = (int32_t)ru32(r);
+			uint32_t has_new = ru32(r);
+			struct rlimit nl, ol = { 0 };
+
+			nl.rlim_cur = ru64(r);
+			nl.rlim_max = ru64(r);
+			if (prlimit(pid, res, has_new ? &nl : NULL, &ol) < 0) {
+				e = errno;
+			} else {
+				bu64(out, (uint64_t)ol.rlim_cur);
+				bu64(out, (uint64_t)ol.rlim_max);
+			}
+		} else if (sub == 1) { /* sysinfo */
+			struct sysinfo si;
+
+			memset(&si, 0, sizeof(si));
+			if (sysinfo(&si) < 0) e = errno;
+			else bput(out, &si, sizeof(si));
+		} else if (sub == 2) { /* getrusage */
+			int who = (int32_t)ru32(r);
+			struct rusage ru;
+
+			memset(&ru, 0, sizeof(ru));
+			if (getrusage(who, &ru) < 0) e = errno;
+			else bput(out, &ru, sizeof(ru));
+		} else if (sub == 3) { /* sched_getaffinity */
+			pid_t pid = (int32_t)ru32(r);
+			uint32_t sz = ru32(r);
+
+			if (sz > 1024) sz = 1024;
+			uint8_t mask[1024];
+			long n = syscall(SYS_sched_getaffinity, pid, sz, mask);
+
+			if (n < 0) e = errno; else bput(out, mask, (size_t)n);
+		} else if (sub == 4) { /* getgroups */
+			int sz = (int32_t)ru32(r);
+			gid_t gids[128];
+
+			if (sz > 128) sz = 128;
+			int n = getgroups(sz, sz > 0 ? gids : NULL);
+
+			if (n < 0) {
+				e = errno;
+			} else {
+				bu32(out, (uint32_t)n);
+				if (sz > 0 && n > 0) bput(out, gids, (size_t)n * sizeof(gid_t));
+			}
+		} else if (sub == 5) { /* pgid/sid ops */
+			uint32_t which = ru32(r);
+			pid_t a = (int32_t)ru32(r), b = (int32_t)ru32(r);
+			pid_t res = which == 0 ? getpgid(a) : which == 1 ? getsid(a) : which == 2 ? setsid() : setpgid(a, b);
+
+			if (res < 0) e = errno; else bu32(out, (uint32_t)res);
+		} else if (sub == 6) { /* gettid */
+			bu32(out, (uint32_t)gettid());
+		} else if (sub == 7) { /* wait4 */
+			pid_t pid = (int32_t)ru32(r);
+			int opts = (int32_t)ru32(r), st = 0;
+			struct rusage ru;
+			pid_t got;
+
+			memset(&ru, 0, sizeof(ru));
+			do
+				got = wait4(pid, &st, opts, &ru);
+			while (got < 0 && errno == EINTR);
+			if (got < 0) {
+				e = errno;
+			} else {
+				bu32(out, (uint32_t)got);
+				bu32(out, (uint32_t)st);
+				bput(out, &ru, sizeof(ru));
+			}
+		} else if (sub == 8) { /* inotify_init1 */
+			uint32_t wfl = ru32(r);
+			int fl = ((wfl & 0x800) ? IN_NONBLOCK : 0) | ((wfl & 0x80000) ? IN_CLOEXEC : 0);
+			int fd = inotify_init1(fl);
+
+			if (fd < 0) { e = errno; }
+			else { forget_kind(fd); bu32(out, (uint32_t)fd); }
+		} else if (sub == 9) { /* inotify_add_watch */
+			int fd = (int32_t)ru32(r);
+			uint32_t mask = ru32(r);
+			char *path = rrest(r, owned);
+			int wd = inotify_add_watch(fd, path, mask);
+
+			if (wd < 0) e = errno; else bu32(out, (uint32_t)wd);
+		} else if (sub == 10) { /* inotify_rm_watch */
+			int fd = (int32_t)ru32(r), wd = (int32_t)ru32(r);
+
+			SYS(inotify_rm_watch(fd, wd));
+		} else if (sub == 11) { /* setuid/setgid/setreuid/setregid/setresuid/setresgid */
+			uint32_t which = ru32(r), a = ru32(r), b = ru32(r), c = ru32(r);
+			int rc = which == 0 ? setuid(a) : which == 1 ? setgid(a) : which == 2 ? setreuid(a, b) :
+				 which == 3 ? setregid(a, b) : which == 4 ? setresuid(a, b, c) : setresgid(a, b, c);
+
+			if (rc < 0) e = errno;
+		} else if (sub == 12) { /* memfd_create */
+			unsigned int fl = ru32(r);
+			char *name = rrest(r, owned);
+			int mfd = (int)syscall(SYS_memfd_create, name ? name : "wali-memfd", fl);
+
+			if (mfd < 0) { e = errno; }
+			else { forget_kind(mfd); bu32(out, (uint32_t)mfd); }
+		} else {
+			e = EINVAL;
+		}
+		break;
+	}
+	case R_WALI_POSIX_SPAWN: {
+		/* u32 search_path, u32 attr_flags, u32 argc, u32 envc, u32 nops, string exe, args..., env..., fdops... */
+		uint32_t search_path = ru32(r);
+		uint32_t attr_flags = ru32(r);
+		uint32_t argc = ru32(r), envc = ru32(r), nops = ru32(r);
+		char *exe = rstr(r, owned);
+
+		if (r->bad || argc > 1024 || envc > 1024 || nops > 256)
+			return EINVAL;
+		char **sargv = calloc(argc + 1, sizeof(char *));
+		char **senvp = calloc(envc + 1, sizeof(char *));
+		char **oppaths = nops ? calloc(nops, sizeof(char *)) : NULL;
+		if (!sargv || !senvp || (nops && !oppaths)) {
+			free(sargv);
+			free(senvp);
+			free(oppaths);
+			e = ENOMEM;
+			break;
+		}
+		for (uint32_t i = 0; i < argc && !r->bad; i++) {
+			uint32_t n = ru32(r);
+			if (r->bad || (size_t)(r->end - r->p) < n) { r->bad = 1; break; }
+			sargv[i] = malloc(n + 1);
+			if (!sargv[i]) { r->bad = 1; break; }
+			memcpy(sargv[i], r->p, n);
+			sargv[i][n] = 0;
+			r->p += n;
+		}
+		for (uint32_t i = 0; i < envc && !r->bad; i++) {
+			uint32_t n = ru32(r);
+			if (r->bad || (size_t)(r->end - r->p) < n) { r->bad = 1; break; }
+			senvp[i] = malloc(n + 1);
+			if (!senvp[i]) { r->bad = 1; break; }
+			memcpy(senvp[i], r->p, n);
+			senvp[i][n] = 0;
+			r->p += n;
+		}
+		posix_spawn_file_actions_t fa;
+		posix_spawnattr_t attr;
+		posix_spawn_file_actions_init(&fa);
+		posix_spawnattr_init(&attr);
+		if (attr_flags)
+			posix_spawnattr_setflags(&attr, (short)(attr_flags & (POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSID)));
+		for (uint32_t i = 0; i < nops && !r->bad; i++) {
+			uint32_t cmd = ru32(r);
+			int opfd = (int32_t)ru32(r);
+			int srcfd = (int32_t)ru32(r);
+			int oflag = (int32_t)ru32(r);
+			mode_t omode = ru32(r);
+			uint32_t plen = ru32(r);
+			if (r->bad || (size_t)(r->end - r->p) < plen) { r->bad = 1; break; }
+			if (plen > 0) {
+				oppaths[i] = malloc(plen + 1);
+				if (!oppaths[i]) { r->bad = 1; break; }
+				memcpy(oppaths[i], r->p, plen);
+				oppaths[i][plen] = 0;
+				r->p += plen;
+			}
+			if (cmd == 1) /* FDOP_CLOSE */
+				posix_spawn_file_actions_addclose(&fa, opfd);
+			else if (cmd == 2) /* FDOP_DUP2 */
+				posix_spawn_file_actions_adddup2(&fa, srcfd, opfd);
+			else if (cmd == 3 && oppaths[i]) /* FDOP_OPEN */
+				posix_spawn_file_actions_addopen(&fa, opfd, oppaths[i], wali_flags_from_wire(oflag), omode);
+			else if (cmd == 4 && oppaths[i]) /* FDOP_CHDIR */
+				posix_spawn_file_actions_addchdir_np(&fa, oppaths[i]);
+			else if (cmd == 5) /* FDOP_FCHDIR */
+				posix_spawn_file_actions_addfchdir_np(&fa, opfd);
+		}
+		if (!r->bad) {
+			extern char **environ;
+			pid_t pid = -1;
+			char **use_env = envc > 0 ? senvp : environ;
+			int rc = search_path
+				? posix_spawnp(&pid, exe, &fa, &attr, sargv, use_env)
+				: posix_spawn(&pid, exe, &fa, &attr, sargv, use_env);
+			if (rc != 0) e = rc;
+			else bu32(out, (uint32_t)pid);
+		}
+		posix_spawn_file_actions_destroy(&fa);
+		posix_spawnattr_destroy(&attr);
+		for (uint32_t i = 0; i < argc; i++) free(sargv[i]);
+		for (uint32_t i = 0; i < envc; i++) free(senvp[i]);
+		for (uint32_t i = 0; i < nops; i++) free(oppaths[i]);
+		free(sargv);
+		free(senvp);
+		free(oppaths);
+		break;
+	}
 	default:
 		e = ENOSYS;
 	}
@@ -1417,11 +3150,6 @@ static int connect_host(void)
 	return hi;
 }
 
-/* The module, kept open (above the program's descriptors) until the host has it; its path and size. */
-static int mod_fd = -1;
-static const char *mod_path;
-static uint64_t mod_size;
-
 /* MODULE (the program's connection): send the module if asked, and keep the program's token. */
 static void module_asked(const uint8_t *payload, uint32_t len)
 {
@@ -1557,9 +3285,9 @@ int main(int argc, char **argv)
 	fd = open(argv[1], O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || fstat(fd, &st) < 0)
 		die(argv[1]);
-	mod_fd = high(fd, 530);
 	mod_path = argv[1];
-	mod_size = st.st_size;
+	mod_size = (uint64_t)st.st_size;
+	mod_fd = high(fd, 530);
 
 	tcp_listen();
 	sock = connect_host();

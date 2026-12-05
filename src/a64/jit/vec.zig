@@ -135,10 +135,11 @@ pub const Kind = enum(u8) {
     /// FP binary ops (FADD, FSUB, FMUL, FDIV, vector & by-element FMUL): x
     /// 0 add, 1 sub, 2 mul, 3 div; size 2 S, 3 D
     fp_bin,
+    /// FADDP (vector): size 2 S, 3 D
+    fp_addp,
     /// FP min/max (FMAX, FMIN, FMAXNM, FMINNM): size 2 S, 3 D
     fp_minmax,
-    /// FMLA (x 0), FMLS (x 1) (vector & by-element; D lanes only with
-    /// fused multiply-adds, jc.fma_ok): size 2 S, 3 D
+    /// FMLA (x 0), FMLS (x 1) (vector & by-element): size 2 S, 3 D
     fp_mla,
     /// FSQRT (vector): size 2 S, 3 D
     fp_sqrt,
@@ -207,6 +208,7 @@ const v128_andnot = 0x4f;
 const v128_or = 0x50;
 const v128_xor = 0x51;
 const v128_bitselect = 0x52;
+const v128_any_true = 0x53;
 const i8x16_popcnt = 0x62;
 const i8x16_swizzle = 0x0e;
 const i8x16_lt_u = 0x26;
@@ -309,8 +311,7 @@ fn byElem(raw: u32) ?V {
                 v.x = 2;
                 v.code = if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul;
             },
-            0b0001, 0b0101 => { // FMLA, FMLS by element (double only fused)
-                if (dbl and !jc.fma_ok) return null;
+            0b0001, 0b0101 => { // FMLA, FMLS by element
                 v.k = .fp_mla;
                 v.x = @intFromBool(opcode == 0b0101);
             },
@@ -418,8 +419,7 @@ fn threeSame(raw: u32, sc: bool) ?V {
 }
 
 /// simd_fp.threeSame (vector only): FADD, FSUB, FMUL, FDIV, FMAX, FMIN,
-/// FMAXNM, FMINNM, FMLA, FMLS, FCMEQ, FCMGE, FCMGT (2S, 4S, 2D; FMLA/FMLS 2D
-/// only with fused multiply-adds).
+/// FADDP, FMAXNM, FMINNM, FMLA, FMLS, FCMEQ, FCMGE, FCMGT (2S, 4S, 2D).
 fn threeSameFp(raw: u32) ?V {
     var v = regs3(raw, .fp_bin);
     const u = bit(raw, 29);
@@ -432,6 +432,10 @@ fn threeSameFp(raw: u32) ?V {
     switch (k) {
         0b0_0_11010 => {
             v.x = 0;
+            v.code = if (dbl) cm.S.f64x2_add else cm.S.f32x4_add;
+        },
+        0b1_0_11010 => {
+            v.k = .fp_addp;
             v.code = if (dbl) cm.S.f64x2_add else cm.S.f32x4_add;
         },
         0b0_1_11010 => {
@@ -451,7 +455,6 @@ fn threeSameFp(raw: u32) ?V {
             v.code = if (a) (if (dbl) cm.S.f64x2_min else cm.S.f32x4_min) else (if (dbl) cm.S.f64x2_max else cm.S.f32x4_max);
         },
         0b0_0_11001, 0b0_1_11001 => {
-            if (dbl and !jc.fma_ok) return null;
             v.k = .fp_mla;
             v.x = @intFromBool(a);
         },
@@ -1039,7 +1042,7 @@ fn xs(r: u8) u8 {
 pub fn usage(v: V) Use {
     const nm = vr(v.n).with(vr(v.m));
     return switch (v.k) {
-        .bin, .shlreg, .cmtst, .cmhu64, .pair, .pmull, .fp_bin, .fp_minmax, .fp_cmp => nm.with(vw(v.d)),
+        .bin, .shlreg, .cmtst, .cmhu64, .pair, .pmull, .fp_bin, .fp_addp, .fp_minmax, .fp_cmp => nm.with(vw(v.d)),
         .un, .cmz, .shift, .shll, .across, .paird, .aesmc, .aesimc, .sha1h, .fp_sqrt, .fp_cmp0, .fp_cvtf, .fp_cvtz => vr(v.n).with(vw(v.d)),
         .sra, .ins_shift, .narrow, .aese, .aesd, .sha256su0, .sha1su1, .sha512su0 => vr(v.n).with(vr(v.d)).with(vw(v.d)),
         .bsl, .long, .mla, .fp_mla, .sha1c, .sha1p, .sha1m, .sha1su0, .sha256h, .sha256h2, .sha256su1, .sha512h, .sha512h2, .sha512su1 => nm.with(vr(v.d)).with(vw(v.d)),
@@ -1109,6 +1112,27 @@ fn getM(e: *Emit, v: V) void {
     get(e, v.m);
     shuffle(e, v.bidx);
 }
+/// Gather the even or odd operands of Vn's pairs followed by Vm's. For
+/// Q = 0, repeat the active lanes in the upper half so guards ignore
+/// the source high halves. The destination clears its own upper half.
+fn pairOperand(e: *Emit, v: V, odd: u8) void {
+    const esz = @as(u8, 1) << v.size;
+    const lanes = (if (v.q) @as(u8, 16) else 8) / esz;
+    var idx: [16]u8 = undefined;
+    for (&idx, 0..) |*b, i| {
+        const lane: u8 = @intCast((i / esz) % lanes);
+        const byte: u8 = @intCast(i % esz);
+        const src = if (lane < lanes / 2)
+            (2 * lane + odd) * esz
+        else
+            16 + (2 * (lane - lanes / 2) + odd) * esz;
+        b.* = src + byte;
+    }
+    get(e, v.n);
+    get(e, v.m);
+    shuffle(e, idx);
+}
+
 fn vop(e: *Emit, code: u16) void {
     std.debug.assert(code != none);
     e.vop(code);
@@ -1329,25 +1353,8 @@ pub fn emit(e: *Emit, v: V, at: At) void {
             cm.setScalar(e, ops.v0_slot + 2 * v.d);
         },
         .pair => {
-            const esz = @as(u8, 1) << v.size;
-            const nl: u8 = (if (v.q) @as(u8, 16) else 8) / esz; // lanes per source
-            for (0..2) |odd| {
-                get(e, v.n);
-                get(e, v.m);
-                var idx: [16]u8 = undefined;
-                for (&idx, 0..) |*b, i| {
-                    const lane: u8 = @intCast(i / esz);
-                    const byte: u8 = @intCast(i % esz);
-                    const l = lane % nl; // Q = 0: the upper half repeats (zeroed)
-                    const src = if (l < nl / 2) (2 * l + @as(u8, @intCast(odd))) * esz else 16 + (2 * (l - nl / 2) + @as(u8, @intCast(odd))) * esz;
-                    b.* = src + byte;
-                }
-                shuffle(e, idx);
-                if (odd == 0) e.set(lq);
-            }
-            e.set(lq + 1);
-            e.get(lq);
-            e.get(lq + 1);
+            pairOperand(e, v, 0);
+            pairOperand(e, v, 1);
             vop(e, v.code);
             cm.setVq(e, v.d, v.q);
         },
@@ -1529,9 +1536,10 @@ pub fn emit(e: *Emit, v: V, at: At) void {
             vop(e, op_add[3]);
             cm.setV(e, v.d);
         },
-        .fp_bin => emitFpBin(e, v, at),
+        .fp_bin, .fp_addp, .fp_mla => {
+            if (at.k >= e.x.vec.fp_end and !emitFpRun(e, v, at)) emitFpSingle(e, v, at);
+        },
         .fp_minmax => emitFpMinmax(e, v, at),
-        .fp_mla => emitFpMla(e, v, at),
         .fp_sqrt => emitFpSqrt(e, v, at),
         .fp_cmp => emitFpCmp(e, v, at),
         .fp_cmp0 => emitFpCmp0(e, v, at),
@@ -1544,7 +1552,9 @@ pub fn emit(e: *Emit, v: V, at: At) void {
 
 const fpcr_off = cm.off(ops.nzcv_slot) + 4;
 const fpsr_off = fpcr_off + 4;
-const fpcr_fast_mask: i32 = @bitCast(c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT));
+// FZ is not in the mask: with FPCR.FZ set the fast paths also need no
+// operand lane to be a denormal (fzOkV), and then FZ changes nothing.
+const fpcr_fast_mask: i32 = @bitCast(@as(u32, 3 << c.FPCR_RMODE_SHIFT));
 
 fn fpcrFast(e: *Emit) void {
     e.get(jc.l_x);
@@ -1572,6 +1582,55 @@ fn ixcSet(e: *Emit) void {
     e.op(W.i32_and);
 }
 
+/// Push the v128 lane mask "lane of local l is a denormal" (S or D lanes).
+fn denormMask(e: *Emit, l: u32, dbl: bool) void {
+    if (dbl) {
+        e.get(l);
+        e.k32(1);
+        e.vop(cm.S.i64x2_shl);
+        e.set(lq + 6);
+        e.get(lq + 6);
+        e.k32(53);
+        e.vop(cm.S.i64x2_shr_u);
+        k128(e, 0, 0);
+        e.vop(cm.S.i64x2_eq);
+        e.get(lq + 6);
+        k128(e, 0, 0);
+        e.vop(cm.S.i64x2_ne);
+        e.vop(v128_and);
+    } else {
+        // (x << 1) - 1 below 2^24 - 1 (unsigned): exponent 0, not zero
+        e.get(l);
+        e.k32(1);
+        e.vop(cm.S.i32x4_shl);
+        k32x4(e, 1);
+        e.vop(cm.S.i32x4_sub);
+        k32x4(e, 0x00ff_ffff);
+        e.vop(cm.S.i32x4_lt_u);
+    }
+}
+
+/// Push the i32 "FPCR.FZ is clear, or no active lane of the operands in
+/// `ls` is a denormal" (Q = 0: lanes 0 and 1 of S lanes). One branch on FZ,
+/// so FZ = 0 code runs no operand checks.
+fn fzOkV(e: *Emit, ls: []const u32, dbl: bool, q: bool) void {
+    fzClear(e);
+    e.open(W.@"if", W.i32_t);
+    e.k32(1);
+    e.op(W.@"else");
+    for (ls, 0..) |l, i| {
+        denormMask(e, l, dbl);
+        if (i > 0) e.vop(v128_or);
+    }
+    if (!q) {
+        k128(e, ~@as(u64, 0), 0);
+        e.vop(v128_and);
+    }
+    e.vop(v128_any_true);
+    e.op(W.i32_eqz);
+    e.close();
+}
+
 /// Slow path for AdvSIMD FP: flush only the V registers `v` reads, run the
 /// interpreter once, and reload `Vd` without disturbing unrelated locals.
 fn vecFpSlow(e: *Emit, v: V, at: At) void {
@@ -1580,7 +1639,10 @@ fn vecFpSlow(e: *Emit, v: V, at: At) void {
         return;
     }
     cm.storeV(e, v.n);
-    if ((v.k == .fp_bin or v.k == .fp_minmax or v.k == .fp_mla or v.k == .fp_cmp) and v.m != v.n) cm.storeV(e, v.m);
+    switch (v.k) {
+        .fp_bin, .fp_addp, .fp_minmax, .fp_mla, .fp_cmp => if (v.m != v.n) cm.storeV(e, v.m),
+        else => {},
+    }
     if (v.k == .fp_mla and v.d != v.n and v.d != v.m) cm.storeV(e, v.d);
     e.get(jc.l_x);
     e.get(jc.l_cpu);
@@ -1636,14 +1698,100 @@ fn isZeroMask(e: *Emit, l: u32, dbl: bool) void {
     e.vop(if (dbl) cm.S.i64x2_eq else cm.S.i32x4_eq);
 }
 
+fn emitFpSingle(e: *Emit, v: V, at: At) void {
+    if (v.k == .fp_mla) emitFpMla(e, v, at) else emitFpBin(e, v, at);
+}
+
+fn canGroup(v: V) bool {
+    return v.q and v.size == 2 and !v.bc and switch (v.k) {
+        .fp_bin => v.x < 2,
+        .fp_addp => true,
+        .fp_mla => jc.fma_ok,
+        else => false,
+    };
+}
+
+/// Share one guard over a straight-line run of adds and fused multiply-adds.
+/// External lanes are zero or have magnitude in [2^-32, 2^32). They are
+/// multiples of 2^-55, so products of two external lanes lie on the 2^-110
+/// grid. No computed lane is used as a factor. Even doubling a sum at each
+/// of 16 steps cannot overflow, and rounding to binary32 preserves the grid.
+/// Thus only IXC could be raised; the fast arm requires it already sticky.
+fn emitFpRun(e: *Emit, first: V, at: At) bool {
+    if (!canGroup(first)) return false;
+    var run: [16]V = undefined;
+    var count: usize = 0;
+    var inputs: u32 = 0;
+    var writes: u32 = 0;
+    for (e.x.member[at.k..]) |o| {
+        if (count == run.len or o.h != .generic) break;
+        const v = if (count == 0) first else decode(@truncate(o.aux())) orelse break;
+        if (!canGroup(v)) break;
+        const factors = (@as(u32, 1) << @intCast(v.n)) | (@as(u32, 1) << @intCast(v.m));
+        const dest = @as(u32, 1) << @intCast(v.d);
+        if (v.k == .fp_mla and writes & factors != 0) break;
+        inputs |= (factors | if (v.k == .fp_mla) dest else 0) & ~writes;
+        writes |= dest;
+        run[count] = v;
+        count += 1;
+    }
+    if (count < 3) return false;
+    e.x.vec.fp_end = at.k + count;
+    fpcrFast(e);
+    ixcSet(e);
+    e.op(W.i32_and);
+    var first_mask = true;
+    while (inputs != 0) : (inputs &= inputs - 1) {
+        get(e, @ctz(inputs));
+        e.vop(cm.S.f32x4_abs);
+        e.tee(lq);
+        k32x4(e, 0x2f80_0000); // 2^-32
+        e.vop(cm.S.i32x4_sub);
+        k32x4(e, 0x4f80_0000 - 0x2f80_0000); // 2^32 minus lower bound in bit space
+        e.vop(cm.S.i32x4_lt_u);
+        e.get(lq);
+        k128(e, 0, 0);
+        e.vop(cm.S.i32x4_eq);
+        e.vop(v128_or);
+        if (!first_mask) e.vop(v128_and);
+        first_mask = false;
+    }
+    e.vop(cm.S.i32x4_all_true);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    for (run[0..count]) |v| {
+        if (v.k == .fp_addp) {
+            pairOperand(e, v, 0);
+            pairOperand(e, v, 1);
+        } else {
+            get(e, v.n);
+            get(e, v.m);
+        }
+        if (v.k == .fp_mla) {
+            get(e, v.d);
+            e.vop(if (v.x == 0) cm.S.f32x4_relaxed_madd else cm.S.f32x4_relaxed_nmadd);
+        } else vop(e, v.code);
+        cm.setV(e, v.d);
+    }
+    e.op(W.@"else");
+    for (run[0..count], 0..) |v, i| {
+        var next = at;
+        next.k += i;
+        next.pc +%= 4 * i;
+        emitFpSingle(e, v, next);
+    }
+    e.close();
+    return true;
+}
+
 fn emitFpBin(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
     const a_loc = lq;
     const b_loc = lq + 1;
     const r_loc = lq + 2;
-    normOp(e, v, false, 0x4080_0000); // 4.0f
+    if (v.k == .fp_addp) pairOperand(e, v, 0) else normOp(e, v, false, 0x4080_0000); // 4.0f
     e.set(a_loc);
-    normOp(e, v, true, 0x3f80_0000); // 1.0f
+    if (v.k == .fp_addp) pairOperand(e, v, 1) else normOp(e, v, true, 0x3f80_0000); // 1.0f
     e.set(b_loc);
     e.get(a_loc);
     e.get(b_loc);
@@ -1665,6 +1813,21 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
     fpcrFast(e);
     e.op(W.i32_and);
     ixcSet(e);
+    if (v.k == .fp_addp) {
+        // Addition of binary floats is on the subnormal grid. A result of
+        // zero is exact; fzOkV still checks for an input flushed by Arm.
+        e.get(r_loc);
+        e.vop(if (dbl) cm.S.f64x2_abs else cm.S.f32x4_abs);
+        if (!v.q) {
+            k128(e, ~@as(u64, 0), 0);
+            e.vop(v128_and);
+        }
+        e.vop(v128_any_true);
+        e.op(W.i32_eqz);
+        e.op(W.i32_or);
+    }
+    e.op(W.i32_and);
+    fzOkV(e, &.{ a_loc, b_loc }, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r_loc);
@@ -1677,7 +1840,9 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
 fn emitFpSqrt(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
     const r_loc = lq + 1;
+    const a_loc = lq + 2;
     normOp(e, v, false, 0x4080_0000);
+    e.tee(a_loc);
     vop(e, v.code);
     e.set(r_loc);
     inRangeMask(e, r_loc, dbl);
@@ -1687,6 +1852,8 @@ fn emitFpSqrt(e: *Emit, v: V, at: At) void {
     fpcrFast(e);
     e.op(W.i32_and);
     ixcSet(e);
+    e.op(W.i32_and);
+    fzOkV(e, &.{a_loc}, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r_loc);
@@ -1700,14 +1867,16 @@ fn emitFpMinmax(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
     const r_loc = lq;
     normOp(e, v, false, 0x4080_0000);
+    e.tee(lq + 1);
     normOp(e, v, true, 0x3f80_0000);
+    e.tee(lq + 2);
     vop(e, v.code);
     e.set(r_loc);
     e.get(r_loc);
     e.get(r_loc);
     e.vop(if (dbl) cm.S.f64x2_eq else cm.S.f32x4_eq);
     e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
-    fzClear(e);
+    fzOkV(e, &.{ lq + 1, lq + 2 }, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r_loc);
@@ -1734,7 +1903,7 @@ fn emitFpCmp(e: *Emit, v: V, at: At) void {
     e.vop(eq);
     e.vop(v128_and);
     e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
-    fzClear(e);
+    fzOkV(e, &.{ a_loc, b_loc }, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(a_loc);
@@ -1756,7 +1925,7 @@ fn emitFpCmp0(e: *Emit, v: V, at: At) void {
     e.get(a_loc);
     e.vop(eq);
     e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
-    fzClear(e);
+    fzOkV(e, &.{a_loc}, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(a_loc);
@@ -1818,8 +1987,9 @@ fn emitMlaPair(e: *Emit, l_a: u32, l_b: u32, l_d: u32, hi: bool, sub: bool, s_lo
 /// and Vd; with Q = 0 the high lanes of all three are neutral (4 * 1 + 1).
 /// Every lane must be in range or an exact zero (a zero addend and a zero
 /// factor: a zero from no flag, unless the other factor is an infinity or
-/// a NaN, which the result shows), with FPCR fast and FPSR.IXC set (as
-/// FADD's vector path).
+/// a NaN, which the result shows). With IXC clear, also require a zero
+/// addend and either a zero multiplicand or a power-of-two scale in
+/// every active lane.
 fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
     const n_loc = lq;
@@ -1856,6 +2026,31 @@ fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
     fpcrFast(e);
     e.op(W.i32_and);
     ixcSet(e);
+    e.open(W.@"if", W.i32_t);
+    e.k32(1);
+    e.op(W.@"else");
+    // A zero addend and a power-of-two scale have no rounding error for
+    // the normal results admitted above. The zero-result guard rules out
+    // a nonzero product rounded to zero. FZ inputs are still checked below.
+    e.get(d_loc);
+    e.vop(if (dbl) cm.S.f64x2_abs else cm.S.f32x4_abs);
+    e.get(m_loc);
+    if (dbl) k64x2(e, 0x000f_ffff_ffff_ffff) else k32x4(e, 0x007f_ffff);
+    e.vop(v128_and);
+    // A zero multiplicand also gives an exact zero with any finite
+    // multiplier. The result guard rejects 0 times infinity or NaN.
+    isZeroMask(e, n_loc, dbl);
+    e.vop(cm.S.v128_andnot);
+    e.vop(v128_or);
+    if (!v.q) {
+        k128(e, ~@as(u64, 0), 0);
+        e.vop(v128_and);
+    }
+    e.vop(v128_any_true);
+    e.op(W.i32_eqz);
+    e.close();
+    e.op(W.i32_and);
+    fzOkV(e, &.{ n_loc, m_loc, d_loc }, dbl, true);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r_loc);
@@ -1865,8 +2060,176 @@ fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
     e.close();
 }
 
+/// Push the v128 i64x2 mask "double lane of local l has a biased exponent
+/// in 580..1460" (where Dekker's TwoProd and Knuth's TwoSum are exact; as
+/// generic.zig's fmaRangeD).
+fn fmaRangeV(e: *Emit, l: u32) void {
+    e.get(l);
+    e.k32(52);
+    e.vop(cm.S.i64x2_shr_u);
+    k64x2(e, 0x7ff);
+    e.vop(v128_and);
+    k64x2(e, 580);
+    e.vop(cm.S.i64x2_sub);
+    e.set(lq + 3);
+    e.get(lq + 3);
+    k64x2(e, 0);
+    e.vop(cm.S.i64x2_ge_s);
+    e.get(lq + 3);
+    k64x2(e, 881);
+    e.vop(cm.S.i64x2_lt_s);
+    e.vop(v128_and);
+}
+
+/// Veltkamp split of the f64x2 in local l: hi into `hi`, lo into `lo` (tmp scratch).
+fn splitV(e: *Emit, l: u32, hi: u32, lo: u32, tmp: u32) void {
+    e.get(l);
+    k64x2(e, @bitCast(@as(f64, 134217729.0)));
+    e.vop(cm.S.f64x2_mul);
+    e.set(tmp);
+    e.get(tmp);
+    e.get(tmp);
+    e.get(l);
+    e.vop(cm.S.f64x2_sub);
+    e.vop(cm.S.f64x2_sub);
+    e.set(hi);
+    e.get(l);
+    e.get(hi);
+    e.vop(cm.S.f64x2_sub);
+    e.set(lo);
+}
+
+/// Knuth TwoSum of f64x2 locals a, b: s = fl(a + b) into `s`, the exact
+/// error into `err` (bb scratch).
+fn twoSumV(e: *Emit, a: u32, b: u32, s_: u32, err: u32, bb: u32) void {
+    e.get(a);
+    e.get(b);
+    e.vop(cm.S.f64x2_add);
+    e.set(s_);
+    e.get(s_);
+    e.get(a);
+    e.vop(cm.S.f64x2_sub);
+    e.set(bb);
+    e.get(a);
+    e.get(s_);
+    e.get(bb);
+    e.vop(cm.S.f64x2_sub);
+    e.vop(cm.S.f64x2_sub);
+    e.get(b);
+    e.get(bb);
+    e.vop(cm.S.f64x2_sub);
+    e.vop(cm.S.f64x2_add);
+    e.set(err);
+}
+
+/// FMLA/FMLS (vector and by element) on D lanes: the fused d +- n * m of
+/// each lane by generic.zig's scalar double FMADD method, lane-wise
+/// (Dekker TwoProd, three TwoSums; operands with exponents in 580..1460 or
+/// zero, a result in that range, not a power of two, and an error bound
+/// away from half an ulp), with FPSR.IXC already set; else the interpreter.
+/// Locals lq .. lq + 7 (lq + 3 also scratch for the range checks).
+fn emitFpMlaD(e: *Emit, v: V, at: At) void {
+    const sub = v.x == 1;
+    const m = lq;
+    const n_ = cm.vloc(v.n & 31);
+    const d_ = cm.vloc(v.d & 31);
+    getM(e, v);
+    e.set(m);
+    // operands in range or zero
+    fmaRangeV(e, n_);
+    isZeroMask(e, n_, true);
+    e.vop(v128_or);
+    fmaRangeV(e, m);
+    isZeroMask(e, m, true);
+    e.vop(v128_or);
+    e.vop(v128_and);
+    fmaRangeV(e, d_);
+    isZeroMask(e, d_, true);
+    e.vop(v128_or);
+    e.vop(v128_and);
+    e.vop(cm.S.i64x2_all_true);
+    fpcrFast(e);
+    e.op(W.i32_and);
+    ixcSet(e);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.i32_t);
+    {
+        // u = +-n (lq + 1); split u (hi lq + 4, lo lq + 5) and m (hi lq + 6, lo lq + 7)
+        e.get(n_);
+        if (sub) e.vop(cm.S.f64x2_neg);
+        e.set(lq + 1);
+        splitV(e, lq + 1, lq + 4, lq + 5, lq + 2);
+        splitV(e, m, lq + 6, lq + 7, lq + 2);
+        // p = u * m (lq + 2); perr (lq + 1) = ((uh*mh - p) + uh*ml + ul*mh) + ul*ml
+        e.get(lq + 1);
+        e.get(m);
+        e.vop(cm.S.f64x2_mul);
+        e.set(lq + 2);
+        e.get(lq + 4);
+        e.get(lq + 6);
+        e.vop(cm.S.f64x2_mul);
+        e.get(lq + 2);
+        e.vop(cm.S.f64x2_sub);
+        e.get(lq + 4);
+        e.get(lq + 7);
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_add);
+        e.get(lq + 5);
+        e.get(lq + 6);
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_add);
+        e.get(lq + 5);
+        e.get(lq + 7);
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_add);
+        e.set(lq + 1);
+        // s, serr = TwoSum(p, d)          -> lq + 4, lq + 5
+        twoSumV(e, lq + 2, d_, lq + 4, lq + 5, lq + 3);
+        // e, eerr = TwoSum(serr, perr)    -> lq + 6, lq + 7
+        twoSumV(e, lq + 5, lq + 1, lq + 6, lq + 7, lq + 3);
+        // r, rerr = TwoSum(s, e)          -> lq + 2, lq + 1
+        twoSumV(e, lq + 4, lq + 6, lq + 2, lq + 1, lq + 3);
+        // r in range and not a power of two
+        fmaRangeV(e, lq + 2);
+        e.get(lq + 2);
+        k64x2(e, 0x000f_ffff_ffff_ffff);
+        e.vop(v128_and);
+        k64x2(e, 0);
+        e.vop(cm.S.i64x2_ne);
+        e.vop(v128_and);
+        // |rerr| + 2 |eerr| < 0.99 * 2^(exp(r) - 53)
+        e.get(lq + 1);
+        e.vop(cm.S.f64x2_abs);
+        k64x2(e, @bitCast(@as(f64, 2.0)));
+        e.get(lq + 7);
+        e.vop(cm.S.f64x2_abs);
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_add);
+        e.get(lq + 2);
+        k64x2(e, 0x7ff0_0000_0000_0000);
+        e.vop(v128_and);
+        k64x2(e, @as(u64, 53) << 52);
+        e.vop(cm.S.i64x2_sub);
+        k64x2(e, @bitCast(@as(f64, 0.99)));
+        e.vop(cm.S.f64x2_mul);
+        e.vop(cm.S.f64x2_lt);
+        e.vop(v128_and);
+        e.vop(cm.S.i64x2_all_true);
+    }
+    e.op(W.@"else");
+    e.k32(0);
+    e.close();
+    e.open(W.@"if", W.void_t);
+    e.get(lq + 2);
+    cm.setV(e, v.d);
+    e.op(W.@"else");
+    vecFpSlow(e, v, at);
+    e.close();
+}
+
 fn emitFpMla(e: *Emit, v: V, at: At) void {
     if (jc.fma_ok) return emitFpMlaFused(e, v, at);
+    if (v.size == 3) return emitFpMlaD(e, v, at);
     const sub = v.x == 1;
     const m_loc = lq;
     const s_loc = lq + 1;
@@ -1889,6 +2252,8 @@ fn emitFpMla(e: *Emit, v: V, at: At) void {
     e.op(W.i32_and);
     ixcSet(e);
     e.op(W.i32_and);
+    fzOkV(e, &.{ a_loc, m_loc, d_loc }, false, v.q);
+    e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(r0_loc);
     if (v.q) {
@@ -1904,6 +2269,17 @@ fn emitFpMla(e: *Emit, v: V, at: At) void {
 fn emitFpCvtf(e: *Emit, v: V, at: At) void {
     fpcrFast(e);
     ixcSet(e);
+    e.open(W.@"if", W.i32_t);
+    e.k32(1);
+    e.op(W.@"else");
+    // Every integer through 2^24 in magnitude is exactly representable.
+    // Mask inactive lanes before reducing the per-lane comparison.
+    normOp(e, v, false, 0);
+    if (v.x == 0) e.vop(op_abs[2]);
+    k32x4(e, 0x0100_0001);
+    e.vop(cm.S.i32x4_lt_u);
+    e.vop(cm.S.i32x4_all_true);
+    e.close();
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     get(e, v.n);
@@ -1934,7 +2310,7 @@ fn emitFpCvtz(e: *Emit, v: V, at: At) void {
     }
     e.vop(v128_and);
     e.vop(cm.S.i32x4_all_true);
-    fzClear(e);
+    fzOkV(e, &.{a_loc}, false, true);
     e.op(W.i32_and);
     ixcSet(e);
     e.op(W.i32_and);
@@ -2086,6 +2462,7 @@ fn ldstSingle(e: *Emit, v: V, at: At) void {
 /// path out, `sync`). Nothing can leave between the two ops of a pair (both
 /// are translated, neither can fault), so the fused pair is exact.
 pub const Ext = struct {
+    fp_end: usize = 0,
     pend: u8 = no_pend,
     dec: bool = false,
 };
@@ -2706,8 +3083,8 @@ fn genFpVec(r: std.Random, out: []u32, pc: u64) usize {
         5, 6, 7, 8 => { // three same FP (FADD, FSUB, FMUL, FDIV, FMLA, FMLS, FMIN/FMAX/NM, FCMEQ/GE/GT + neighbours)
             const k = pick(r, u32, &.{
                 0b0_0_11000, 0b0_0_11001, 0b0_0_11010, 0b0_0_11100, 0b0_0_11110,
-                0b0_1_11000, 0b0_1_11001, 0b0_1_11010, 0b0_1_11110,
-                0b1_0_11011, 0b1_0_11100, 0b1_0_11111, 0b1_1_11100,
+                0b0_1_11000, 0b0_1_11001, 0b0_1_11010, 0b0_1_11110, 0b1_0_11011,
+                0b1_0_11100, 0b1_0_11111, 0b1_1_11100,
                 0b1_0_11010, // FADDP
             });
             const u = (k >> 6) & 1;

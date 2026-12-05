@@ -54,8 +54,8 @@ parts that are easy to get wrong.
   each entry (not a shared chunk) computes
   `new URL("./unkernel.wasm", import.meta.url)`, and that `dist/node.mjs`
   and `dist/cli.mjs` compute the package root (`new URL("..",
-  import.meta.url)`, for `fetchDistro()`) themselves. `dist/web.mjs` (not a
-  chunk) computes `new URL("./virgl.mjs", import.meta.url)`, no entry
+  String(import.meta.url))`, for `fetchDistro()`) themselves. `dist/web.mjs`
+  (not a chunk) computes `new URL("./virgl.mjs", import.meta.url)`, no entry
   imports `virgl.mjs` statically (only `createKernel({ gl })` imports it,
   by that URL), `dist/web.mjs` computes `new URL("./virgl.wasm",
   import.meta.url)` too, which it hands to virgl.mjs (`locateFile`) so
@@ -733,9 +733,12 @@ parts that are easy to get wrong.
 - Packaging: from source, `js/node/worker.ts` starts
   `new URL("./worker-entry.ts", import.meta.url)`. `pnpm build` bundles
   each entry with rolldown, and the `unkernel:inline-worker` plugin
-  replaces that expression (it must occur once) with the code as a string
-  (`new Worker(code, { eval: true })`), so the dist has no worker file and
-  needs nothing from a downstream bundler. In browsers `js/web/worker.ts`
+  replaces that expression (it must occur once) with a
+  `data:text/javascript` URL of the code, so the dist has no worker file and
+  needs nothing from a downstream bundler. Not `new Worker(code, { eval:
+  true })`: that runs the code as an ES module only when Node detects its
+  syntax, which `--no-experimental-detect-module` (inherited by workers)
+  turns off. In browsers `js/web/worker.ts`
   uses `new Worker(new URL("./web-worker-entry.ts", import.meta.url), {
   type: "module" })`, which Vite bundles when the page builds from source
   (`worker.format: "es"`); for the dist the plugin replaces it with
@@ -1122,7 +1125,8 @@ parts that are easy to get wrong.
   computation or not. `stats`: `running` programs, `threads` running
   besides them, live `workers` (Node: until its exit event), `idle` ones,
   `channels` whose owner loop still runs (shared path; 0 a task turn after
-  the program ended). `close()` stops listening and ends the idle workers.
+  the program ended). `close()` stops listening and ends the idle workers;
+  the kernel's exit (or `stop()`) does the same.
 - Snapshots: programs are not in them and do not hold the snapshot point
   up (no `hostBusy`, no `keep`), so the restored kernel resets kwwasi's
   connection and kwwasi exits 126 ("lost the connection to the host"); it
@@ -2132,9 +2136,9 @@ parts that are easy to get wrong.
   fails. Everything written goes to a unique name first and is renamed into
   place. Errors are `DistroFetchError` (`offline` when the
   network failed and nothing usable was cached). The package root and
-  version come from the entry's `new URL("..", import.meta.url)`. The web
-  entry has no downloader: GitHub release assets send no CORS headers, so a
-  page hosts its images and passes their URLs.
+  version come from the entry's `new URL("..", String(import.meta.url))`.
+  The web entry has no downloader: GitHub release assets send no CORS
+  headers, so a page hosts its images and passes their URLs.
 - `CowDisk` with a store loads lazily: memory holds only the blocks written
   since their last committed save. Writes to one block apply in submission
   order, so a stale fetch never overwrites a newer write.
@@ -2213,7 +2217,7 @@ parts that are easy to get wrong.
   tunnel, net-tunnel.ts) goes to the backend's optional `ping` (3 s, at
   most 64 in flight, more are dropped), and the reply carries the guest's
   id, sequence and data. Neither built-in backend has `ping` (it is a hook
-  for other backends; `fetchRoutes` forwards it), and without it the
+  for other backends; `fetchRoutes` and `policyBackend` forward it), and without it the
   gateway answers ICMP administratively prohibited.
 - A UDP flow is a guest port and one remote address and port (replies
   from anywhere else are not delivered); it closes after `UDP_IDLE_MS`
@@ -2272,6 +2276,27 @@ parts that are easy to get wrong.
   takes the string form as `routes` (`buildNet()`). The page routes
   `deb.debian.org` to a CORS mirror (`web/src/config.ts` DEFAULT_ROUTES,
   `?routes=0` turns it off).
+- `policyBackend(inner, policy, opts)` (`net-policy.ts`) wraps a backend
+  and asks `policy` (`{ transport, host, port, dnsName, protocol, name }`,
+  sync or a Promise) before each TCP connection and UDP flow reaches
+  `inner`: `true` or nothing connects, `false` refuses, `{ host, port }`
+  connects `inner` there; a throw or rejection refuses. `dnsName` is the
+  name last looked up through it for `host` (4096 addresses kept). On the
+  `sniff` ports (default 443 as TLS, 80 as HTTP) it reports `onConnect` at
+  once and holds the guest's bytes (counted in `buffered`, so they close
+  the window) until the ClientHello's SNI host_name or the request's Host
+  is in, reassembled across segments and TLS records; past `maxBytes`
+  (32 KiB), `timeoutMs` (10 s), the guest's FIN or bytes of another
+  protocol it asks without a name. Then it connects `inner` and replays
+  the bytes after the inner `onConnect` (with a held `end()` and
+  `pause()`), so a refusal or a failed inner connect there is a reset.
+  Other ports and UDP (sends queued up to `UDP_QUEUE`) are decided at once
+  without a name; a refusal is a refused connect or ECONNREFUSED. With
+  `connectByName` (default off: it would change where connections to
+  /etc/hosts entries, pinned addresses or the `hostLoopback` gateway go)
+  `inner` gets the sniffed name instead of the address. `lookup`, `ping`
+  (when `inner` has one) and `close` go to `inner`. The policy is a
+  function, so the worker's `net` spec cannot carry it.
 - Not implemented: IPv6, IP fragments, ICMP other than echo, SACK,
   timestamps and inbound connections and datagrams (except from a
   tunnel's peers: `NetSpec.tailscale`; the guest then gets the tailnet

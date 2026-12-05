@@ -1,0 +1,1198 @@
+diff --git a/Source/JavaScriptCore/heap/RegisterState.h b/Source/JavaScriptCore/heap/RegisterState.h
+index 3a260ed6554..08241d268a6 100644
+--- a/Source/JavaScriptCore/heap/RegisterState.h
++++ b/Source/JavaScriptCore/heap/RegisterState.h
+@@ -157,6 +157,14 @@ struct RegisterState {
+     SAVE_REG(22, registers.r22); \
+     SAVE_REG(23, registers.r23)
+ 
++#elif defined(__wasm__)
++struct RegisterState {
++    uintptr_t dummy;
++};
++
++#define ALLOCATE_AND_GET_REGISTER_STATE(registers) \
++    RegisterState registers { 0 }
++
+ #endif
+ #endif // !OS(WINDOWS)
+ 
+diff --git a/Source/JavaScriptCore/heap/StructureAlignedMemoryAllocator.cpp b/Source/JavaScriptCore/heap/StructureAlignedMemoryAllocator.cpp
+index 4d4f048f29d..6438474ceba 100644
+--- a/Source/JavaScriptCore/heap/StructureAlignedMemoryAllocator.cpp
++++ b/Source/JavaScriptCore/heap/StructureAlignedMemoryAllocator.cpp
+@@ -32,7 +32,7 @@
+ #include "StructureID.h"
+ #include <wtf/BitVector.h>
+ 
+-#if CPU(ADDRESS64)
++#if CPU(ADDRESS64) && !defined(__wasm__)
+ #include <wtf/NeverDestroyed.h>
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+ #if !USE(SYSTEM_MALLOC)
+@@ -83,7 +83,7 @@ void* StructureAlignedMemoryAllocator::tryReallocateMemory(void*, size_t)
+     RELEASE_ASSERT_NOT_REACHED();
+ }
+ 
+-#if CPU(ADDRESS64)
++#if CPU(ADDRESS64) && !defined(__wasm__)
+ #if !USE(SYSTEM_MALLOC)
+ 
+ static const bmalloc_type structureHeapType { BMALLOC_TYPE_INITIALIZER(MarkedBlock::blockSize, MarkedBlock::blockSize, "Structure Heap") };
+diff --git a/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp b/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
+index 26e825ace46..267dc1ae574 100644
+--- a/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
++++ b/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
+@@ -31,7 +31,7 @@
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/text/SuperFastHash.h>
+ 
+-#if OS(UNIX)
++#if OS(UNIX) && !defined(__wasm__)
+ #include <dlfcn.h>
+ #if OS(DARWIN)
+ #include <mach-o/dyld.h>
+@@ -68,7 +68,7 @@ uint32_t computeJSCBytecodeCacheVersion()
+         }
+         cacheVersion.construct(0);
+         dataLogLnIf(JSCBytecodeCacheVersionInternal::verbose, "Failed to get UUID for JavaScriptCore framework");
+-#elif OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(HAIKU) && !OS(QNX)
++#elif OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(HAIKU) && !OS(QNX) && !defined(__wasm__)
+         auto result = ([&] -> std::optional<uint32_t> {
+             Dl_info info { };
+             if (!dladdr(jsFunctionAddr, &info))
+diff --git a/Source/JavaScriptCore/runtime/LiteralParser.cpp b/Source/JavaScriptCore/runtime/LiteralParser.cpp
+index 6e986127d2f..b439b31615d 100644
+--- a/Source/JavaScriptCore/runtime/LiteralParser.cpp
++++ b/Source/JavaScriptCore/runtime/LiteralParser.cpp
+@@ -43,6 +43,12 @@
+ 
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+ 
++#if defined(__wasm__)
++#pragma push_macro("ALWAYS_INLINE")
++#undef ALWAYS_INLINE
++#define ALWAYS_INLINE NEVER_INLINE
++#endif
++
+ namespace JSC {
+ 
+ template<typename CharType, JSONReviverMode reviverMode>
+@@ -1937,4 +1943,8 @@ template class LiteralParser<char16_t, JSONReviverMode::Disabled>;
+ 
+ }
+ 
++#if defined(__wasm__)
++#pragma pop_macro("ALWAYS_INLINE")
++#endif
++
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+diff --git a/Source/JavaScriptCore/runtime/StructureID.h b/Source/JavaScriptCore/runtime/StructureID.h
+index 7b6792a0e47..8be4c5f750a 100644
+--- a/Source/JavaScriptCore/runtime/StructureID.h
++++ b/Source/JavaScriptCore/runtime/StructureID.h
+@@ -86,7 +86,7 @@ private:
+ };
+ static_assert(sizeof(StructureID) == sizeof(uint32_t));
+ 
+-#if CPU(ADDRESS64)
++#if CPU(ADDRESS64) && !defined(__wasm__)
+ 
+ ALWAYS_INLINE Structure* StructureID::decode() const
+ {
+@@ -114,23 +114,23 @@ ALWAYS_INLINE StructureID StructureID::encode(const Structure* structure)
+     return result;
+ }
+ 
+-#else // CPU(ADDRESS64)
++#else // CPU(ADDRESS64) && !defined(__wasm__)
+ 
+ ALWAYS_INLINE Structure* StructureID::decode() const
+ {
+     ASSERT(decontaminate());
+-    return reinterpret_cast<Structure*>(decontaminate().m_bits);
++    return reinterpret_cast<Structure*>(static_cast<uintptr_t>(decontaminate().m_bits));
+ }
+ 
+ ALWAYS_INLINE Structure* StructureID::tryDecode() const
+ {
+-    return reinterpret_cast<Structure*>(decontaminate().m_bits);
++    return reinterpret_cast<Structure*>(static_cast<uintptr_t>(decontaminate().m_bits));
+ }
+ 
+ ALWAYS_INLINE StructureID StructureID::encode(const Structure* structure)
+ {
+     ASSERT(structure);
+-    return StructureID(reinterpret_cast<uint32_t>(structure));
++    return StructureID(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(structure)));
+ }
+ 
+ #endif
+diff --git a/Source/ThirdParty/xdgmime/src/xdgmime.h b/Source/ThirdParty/xdgmime/src/xdgmime.h
+index 8d33272c841..d47d67dc85b 100644
+--- a/Source/ThirdParty/xdgmime/src/xdgmime.h
++++ b/Source/ThirdParty/xdgmime/src/xdgmime.h
+@@ -79,6 +79,11 @@ typedef void (*XdgMimeDestroy)  (void *user_data);
+ #define _xdg_mime_unalias_mime_type           XDG_RESERVED_ENTRY(unalias_mime_type)  
+ #endif
+ 
++#if defined(__wasm__)
++#define _caches _wk_xdgmime_caches
++#define _xdg_binary_or_text_fallback _wk_xdg_binary_or_text_fallback
++#endif
++
+ extern const char xdg_mime_type_unknown[];
+ extern const char xdg_mime_type_empty[];
+ extern const char xdg_mime_type_textplain[];
+diff --git a/Source/WTF/wtf/PlatformRegisters.h b/Source/WTF/wtf/PlatformRegisters.h
+index 37efb86df10..2c19d81369b 100644
+--- a/Source/WTF/wtf/PlatformRegisters.h
++++ b/Source/WTF/wtf/PlatformRegisters.h
+@@ -39,6 +39,8 @@
+ typedef ucontext_t mcontext_t;
+ #elif OS(QNX)
+ #include <ucontext.h>
++#elif defined(__wasm__)
++// No ucontext on wasm; HAVE(MACHINE_CONTEXT) is false.
+ #else
+ #include <sys/ucontext.h>
+ #endif
+diff --git a/Source/WTF/wtf/StackBounds.cpp b/Source/WTF/wtf/StackBounds.cpp
+index d928bed898e..36312e8371e 100644
+--- a/Source/WTF/wtf/StackBounds.cpp
++++ b/Source/WTF/wtf/StackBounds.cpp
+@@ -93,6 +93,32 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+     return StackBounds { origin, bound };
+ }
+ 
++#elif defined(__wasm__)
++
++extern "C" {
++extern char __stack_high[];
++extern char __stack_low[];
++}
++
++StackBounds StackBounds::newThreadStackBounds(PlatformThreadHandle)
++{
++    void* sp = currentStackPointer();
++    if (sp >= __stack_low && sp <= __stack_high) {
++        char* bound = __stack_low + 4096;
++        if (bound >= __stack_high)
++            bound = __stack_low + 16;
++        return StackBounds { __stack_high, bound };
++    }
++    uintptr_t origin = (reinterpret_cast<uintptr_t>(sp) + 65535) & ~static_cast<uintptr_t>(65535);
++    uintptr_t bound = origin > (1 * MB) ? (origin - 1 * MB) : 4096;
++    return StackBounds { reinterpret_cast<void*>(origin), reinterpret_cast<void*>(bound) };
++}
++
++StackBounds StackBounds::currentThreadStackBoundsInternal()
++{
++    return newThreadStackBounds(pthread_self());
++}
++
+ #elif OS(UNIX) || OS(HAIKU)
+ 
+ #if OS(OPENBSD)
+diff --git a/Source/WTF/wtf/Threading.h b/Source/WTF/wtf/Threading.h
+index 71cd04133d3..cbc4c3eae4a 100644
+--- a/Source/WTF/wtf/Threading.h
++++ b/Source/WTF/wtf/Threading.h
+@@ -329,7 +329,7 @@ protected:
+     void establishPlatformSpecificHandle(PlatformThreadHandle, ThreadIdentifier);
+ #endif
+ 
+-#if USE(PTHREADS) && !OS(DARWIN)
++#if USE(PTHREADS) && !OS(DARWIN) && !defined(__wasm__)
+     static void signalHandlerSuspendResume(int, siginfo_t*, void* ucontext);
+ #endif
+ 
+diff --git a/Source/WTF/wtf/dtoa/utils.h b/Source/WTF/wtf/dtoa/utils.h
+index 4ea62c77d4d..5b67e8eab40 100644
+--- a/Source/WTF/wtf/dtoa/utils.h
++++ b/Source/WTF/wtf/dtoa/utils.h
+@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
+     defined(__AARCH64EL__) || defined(__aarch64__) || defined(__AARCH64EB__) || \
+     defined(__riscv) || \
+     defined(__or1k__) || defined(__arc__) || \
+-    defined(__EMSCRIPTEN__)
++    defined(__EMSCRIPTEN__) || defined(__wasm__)
+ #define DOUBLE_CONVERSION_CORRECT_DOUBLE_OPERATIONS 1
+ #elif defined(__mc68000__) || \
+     defined(__pnacl__) || defined(__native_client__)
+diff --git a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+index 0c4ab9e45e7..089385dee9b 100644
+--- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
++++ b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+@@ -57,6 +57,21 @@ namespace WTF {
+ 
+ void* OSAllocator::tryReserveAndCommit(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd)
+ {
++#if defined(__wasm__)
++    UNUSED_PARAM(usage);
++    UNUSED_PARAM(address);
++    UNUSED_PARAM(writable);
++    UNUSED_PARAM(executable);
++    UNUSED_PARAM(jitCageEnabled);
++    UNUSED_PARAM(numGuardPagesToAddOnEachEnd);
++    if (!bytes)
++        bytes = pageSize();
++    void* ptr = nullptr;
++    if (posix_memalign(&ptr, pageSize(), bytes) != 0 || !ptr)
++        return nullptr;
++    memset(ptr, 0, bytes);
++    return ptr;
++#else
+     // All POSIX reservations start out logically committed.
+     int protection = PROT_READ;
+     if (writable)
+@@ -111,11 +126,14 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+     // Since we're only interested in the starting address, we don't have to specify the actual end of the
+     // subspan to exclude the trailing guard pages.
+     return result.leakSpan().subspan(guardSize).data();
++#endif
+ }
+ 
+ void* OSAllocator::tryReserveUncommitted(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd)
+ {
+-#if OS(LINUX) || OS(HAIKU)
++#if defined(__wasm__)
++    void* result = tryReserveAndCommit(bytes, usage, address, writable, executable, jitCageEnabled, numGuardPagesToAddOnEachEnd);
++#elif OS(LINUX) || OS(HAIKU)
+     UNUSED_PARAM(usage);
+     void* result = tryReserveAndCommit(bytes, OSAllocator::UncommittedPages, address, writable, executable, jitCageEnabled, numGuardPagesToAddOnEachEnd);
+     if (result)
+@@ -144,7 +162,21 @@ void* OSAllocator::tryReserveUncommittedAligned(size_t bytes, size_t alignment,
+ {
+     ASSERT(hasOneBitSet(alignment) && alignment >= pageSize());
+ 
+-#if PLATFORM(MAC) || USE(APPLE_INTERNAL_SDK)
++#if defined(__wasm__)
++    UNUSED_PARAM(usage);
++    UNUSED_PARAM(address);
++    UNUSED_PARAM(writable);
++    UNUSED_PARAM(executable);
++    UNUSED_PARAM(jitCageEnabled);
++    UNUSED_PARAM(numGuardPagesToAddOnEachEnd);
++    if (!bytes)
++        bytes = alignment;
++    void* ptr = nullptr;
++    if (posix_memalign(&ptr, alignment, bytes) != 0 || !ptr)
++        return nullptr;
++    memset(ptr, 0, bytes);
++    return ptr;
++#elif PLATFORM(MAC) || USE(APPLE_INTERNAL_SDK)
+     ASSERT_UNUSED(numGuardPagesToAddOnEachEnd, !numGuardPagesToAddOnEachEnd);
+     ASSERT_UNUSED(jitCageEnabled, !jitCageEnabled); // Not supported for mach API.
+     vm_prot_t protections = VM_PROT_READ;
+@@ -267,6 +299,11 @@ void OSAllocator::hintMemoryNotNeededSoon(void* address, size_t bytes)
+ 
+ void OSAllocator::releaseDecommitted(void* address, size_t bytes, unsigned numberOfGuardPagesOnEachEnd = 0)
+ {
++#if defined(__wasm__)
++    UNUSED_PARAM(bytes);
++    UNUSED_PARAM(numberOfGuardPagesOnEachEnd);
++    free(address);
++#else
+     void* base = address;
+     size_t size = bytes;
+     if (numberOfGuardPagesOnEachEnd) {
+@@ -278,10 +315,18 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+     int result = munmap(base, size);
+     if (result == -1)
+         CRASH();
++#endif
+ }
+ 
+ bool OSAllocator::tryProtect(void* address, size_t bytes, bool readable, bool writable)
+ {
++#if defined(__wasm__)
++    UNUSED_PARAM(address);
++    UNUSED_PARAM(bytes);
++    UNUSED_PARAM(readable);
++    UNUSED_PARAM(writable);
++    return true;
++#else
+     int protection = 0;
+     if (readable) {
+         if (writable)
+@@ -293,6 +338,7 @@ bool OSAllocator::tryProtect(void* address, size_t bytes, bool readable, bool wr
+         protection = PROT_NONE;
+     }
+     return !mprotect(address, bytes, protection);
++#endif
+ }
+ 
+ void OSAllocator::protect(void* address, size_t bytes, bool readable, bool writable)
+diff --git a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+index a3e0d45073e..21488a6b861 100644
+--- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
++++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+@@ -112,6 +112,7 @@ public:
+ private:
+     sem_t m_platformSemaphore;
+ };
++#if !defined(__wasm__)
+ static LazyNeverDestroyed<Semaphore> globalSemaphoreForSuspendResume;
+ 
+ static std::atomic<Thread*> targetThread { nullptr };
+@@ -173,6 +174,7 @@ void Thread::signalHandlerSuspendResume(int, siginfo_t*, void* ucontext)
+     // Allow resume caller to see that this thread is resumed.
+     globalSemaphoreForSuspendResume->post();
+ }
++#endif // !defined(__wasm__)
+ 
+ #endif // !OS(DARWIN)
+ 
+@@ -190,7 +192,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+     }
+     g_wtfConfig.isThreadSuspendResumeSignalConfigured = true;
+ 
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !defined(__wasm__)
+     globalSemaphoreForSuspendResume.construct(0);
+ 
+     // Signal handlers are process global configuration.
+@@ -231,7 +233,7 @@ ThreadIdentifier Thread::currentID()
+ 
+ void Thread::initializeCurrentThreadEvenIfNonWTFCreated()
+ {
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !defined(__wasm__)
+     RELEASE_ASSERT(g_wtfConfig.isThreadSuspendResumeSignalConfigured);
+     sigset_t mask;
+     sigemptyset(&mask);
+@@ -450,14 +452,22 @@ bool Thread::signal(int signalNumber)
+     Locker locker { m_mutex };
+     if (hasExited())
+         return false;
++#if defined(__wasm__)
++    UNUSED_PARAM(signalNumber);
++    return false;
++#else
+     int errNo = pthread_kill(m_handle, signalNumber);
+     return !errNo; // A 0 errNo means success.
++#endif
+ }
+ 
+ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspendError>
+ {
+     RELEASE_ASSERT_WITH_MESSAGE(this != &Thread::currentSingleton(), "We do not support suspending the current thread itself.");
+-#if OS(DARWIN)
++#if defined(__wasm__)
++    RELEASE_ASSERT_WITH_MESSAGE(false, "Thread::suspend is unsupported under wasm");
++    return makeUnexpected(ENOTSUP);
++#elif OS(DARWIN)
+     kern_return_t result = thread_suspend(m_platformThread);
+     if (result != KERN_SUCCESS)
+         return makeUnexpected(result);
+@@ -486,7 +496,9 @@ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspe
+ 
+ void Thread::resume(const ThreadSuspendLocker&)
+ {
+-#if OS(DARWIN)
++#if defined(__wasm__)
++    RELEASE_ASSERT_NOT_REACHED();
++#elif OS(DARWIN)
+     thread_resume(m_platformThread);
+ #else
+     if (m_suspendCount == 1) {
+diff --git a/Source/WTF/wtf/simde/arm/neon.h b/Source/WTF/wtf/simde/arm/neon.h
+index 28dc5821f3f..3e42c3975b7 100644
+--- a/Source/WTF/wtf/simde/arm/neon.h
++++ b/Source/WTF/wtf/simde/arm/neon.h
+@@ -8788,7 +8788,7 @@ SIMDE_BEGIN_DECLS_
+     !(defined(HEDLEY_MSVC_VERSION) && defined(__clang__)) && \
+     !(defined(SIMDE_ARCH_MIPS) && defined(__clang__)) && \
+     !(defined(SIMDE_ARCH_ZARCH) && defined(__clang__)) && \
+-    !(defined(__clang__) && defined(SIMDE_ARCH_RISCV64)) && ( \
++    !(defined(__clang__) && defined(SIMDE_ARCH_RISCV64)) && !defined(__wasm__) && ( \
+       defined(SIMDE_X86_AVX512FP16_NATIVE) || \
+       (defined(SIMDE_ARCH_X86_SSE2) && HEDLEY_GCC_VERSION_CHECK(12,0,0)) || \
+       (defined(SIMDE_ARCH_AARCH64) && HEDLEY_GCC_VERSION_CHECK(7,0,0) && !defined(__cplusplus)) || \
+diff --git a/Source/WTF/wtf/threads/Signals.cpp b/Source/WTF/wtf/threads/Signals.cpp
+index 589877278f6..addb630c3a5 100644
+--- a/Source/WTF/wtf/threads/Signals.cpp
++++ b/Source/WTF/wtf/threads/Signals.cpp
+@@ -485,6 +485,7 @@ void addSignalHandler(Signal signal, SignalHandler&& handler)
+     g_wtfConfig.signalHandlers.add(signal, WTF::move(handler));
+ }
+ 
++#if !defined(__wasm__)
+ static void jscSignalHandler(int sig, siginfo_t* info, void* ucontext)
+ {
+     Signal signal = fromSystemSignal(sig);
+@@ -554,6 +555,7 @@ static void jscSignalHandler(int sig, siginfo_t* info, void* ucontext)
+         return;
+     }
+ }
++#endif // !defined(__wasm__)
+ 
+ void SignalHandlers::initialize()
+ {
+@@ -584,6 +586,7 @@ void SignalHandlers::finalize()
+         initMachExceptionHandlerThread();
+ #endif
+ 
++#if !defined(__wasm__)
+     if (!handlers.useMach) {
+         for (unsigned i = 0; i < numberOfSignals; ++i) {
+             if (!handlers.numberOfHandlers[i])
+@@ -606,6 +609,7 @@ void SignalHandlers::finalize()
+             RELEASE_ASSERT(!result);
+         }
+     }
++#endif
+ }
+ 
+ } // namespace WTF
+diff --git a/Source/WTF/wtf/threads/Signals.h b/Source/WTF/wtf/threads/Signals.h
+index 166b8848dbb..49c3ac9b8b0 100644
+--- a/Source/WTF/wtf/threads/Signals.h
++++ b/Source/WTF/wtf/threads/Signals.h
+@@ -123,7 +123,7 @@ struct SignalHandlers {
+     std::array<uint8_t, numberOfSignals> numberOfHandlers;
+     std::array<std::array<SignalHandlerMemory, maxNumberOfHandlers>, numberOfSignals> handlers;
+ 
+-#if OS(UNIX)
++#if OS(UNIX) && !defined(__wasm__)
+     std::array<struct sigaction, numberOfSignals> oldActions;
+ #endif
+ };
+diff --git a/Source/WebCore/loader/DocumentLoader.cpp b/Source/WebCore/loader/DocumentLoader.cpp
+index 2c9b359bdf6..9e44b75c10a 100644
+--- a/Source/WebCore/loader/DocumentLoader.cpp
++++ b/Source/WebCore/loader/DocumentLoader.cpp
+@@ -53,6 +53,7 @@
+ #include "DocumentWriter.h"
+ #include "ElementChildIteratorInlines.h"
+ #include "Event.h"
++#include "EventLoop.h"
+ #include "EventNames.h"
+ #include "ExtensionStyleSheets.h"
+ #include "FormSubmission.h"
+diff --git a/Source/WebCore/platform/graphics/skia/ImageBufferSkiaAcceleratedBackend.cpp b/Source/WebCore/platform/graphics/skia/ImageBufferSkiaAcceleratedBackend.cpp
+index 5731b7e2be0..ca01cbb560b 100644
+--- a/Source/WebCore/platform/graphics/skia/ImageBufferSkiaAcceleratedBackend.cpp
++++ b/Source/WebCore/platform/graphics/skia/ImageBufferSkiaAcceleratedBackend.cpp
+@@ -99,6 +99,11 @@ static inline bool shouldEnableDynamicMSAA()
+ 
+ std::unique_ptr<ImageBufferSkiaAcceleratedBackend> ImageBufferSkiaAcceleratedBackend::create(const Parameters& parameters, const ImageBufferCreationContext& creationContext)
+ {
++#if defined(__wasm__)
++    UNUSED_PARAM(parameters);
++    UNUSED_PARAM(creationContext);
++    return nullptr;
++#endif
+     IntSize backendSize = calculateSafeBackendSize(parameters);
+     if (backendSize.isEmpty())
+         return nullptr;
+diff --git a/Source/WebKit/NetworkProcess/soup/NetworkProcessMainSoup.cpp b/Source/WebKit/NetworkProcess/soup/NetworkProcessMainSoup.cpp
+index dc26ae7acb8..8b3cedab75f 100644
+--- a/Source/WebKit/NetworkProcess/soup/NetworkProcessMainSoup.cpp
++++ b/Source/WebKit/NetworkProcess/soup/NetworkProcessMainSoup.cpp
+@@ -36,12 +36,64 @@
+ #include <pal/crypto/gcrypt/Initialization.h>
+ #endif
+ 
++#if defined(__wasm__)
++#include <gio/gio.h>
++extern "C" void g_io_openssl_load(GIOModule*);
++namespace {
++struct WasmStaticTypeModule { GTypeModule parent; };
++struct WasmStaticTypeModuleClass { GTypeModuleClass parent_class; };
++static gboolean wasmStaticTypeModuleLoad(GTypeModule*) { return TRUE; }
++static void wasmStaticTypeModuleUnload(GTypeModule*) { }
++static void wasmStaticTypeModuleClassInit(WasmStaticTypeModuleClass* klass)
++{
++    GTypeModuleClass* mod = G_TYPE_MODULE_CLASS(klass);
++    mod->load = wasmStaticTypeModuleLoad;
++    mod->unload = wasmStaticTypeModuleUnload;
++}
++static GType wasmStaticTypeModuleGetType()
++{
++    static GType t = 0;
++    if (!t) {
++        static const GTypeInfo info = {
++            sizeof(WasmStaticTypeModuleClass), nullptr, nullptr,
++            reinterpret_cast<GClassInitFunc>(wasmStaticTypeModuleClassInit),
++            nullptr, nullptr, sizeof(WasmStaticTypeModule), 0, nullptr, nullptr
++        };
++        t = g_type_register_static(G_TYPE_TYPE_MODULE, "WasmStaticTypeModule", &info, static_cast<GTypeFlags>(0));
++    }
++    return t;
++}
++static void registerStaticGioOpenSSL()
++{
++    static gboolean done = FALSE;
++    if (done)
++        return;
++    done = TRUE;
++    if (!g_getenv("SSL_CERT_FILE") && g_file_test("/etc/ssl/certs/ca-certificates.crt", G_FILE_TEST_EXISTS))
++        g_setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", FALSE);
++    if (!g_getenv("SSL_CERT_DIR") && g_file_test("/etc/ssl/certs", G_FILE_TEST_IS_DIR))
++        g_setenv("SSL_CERT_DIR", "/etc/ssl/certs", FALSE);
++    if (!g_io_extension_point_lookup(G_TLS_BACKEND_EXTENSION_POINT_NAME)) {
++        auto* ep = g_io_extension_point_register(G_TLS_BACKEND_EXTENSION_POINT_NAME);
++        g_io_extension_point_set_required_type(ep, G_TYPE_TLS_BACKEND);
++    }
++    auto* mod = G_TYPE_MODULE(g_object_new(wasmStaticTypeModuleGetType(), nullptr));
++    g_type_module_set_name(mod, "gioopenssl");
++    g_type_module_use(mod);
++    g_io_openssl_load(reinterpret_cast<GIOModule*>(mod));
++}
++} // namespace
++#endif
++
+ namespace WebKit {
+ 
+ class NetworkProcessMainSoup final: public AuxiliaryProcessMainBaseNoSingleton<NetworkProcess> {
+ public:
+     bool platformInitialize() override
+     {
++#if defined(__wasm__)
++        registerStaticGioOpenSSL();
++#endif
+ #if USE(GCRYPT)
+         PAL::GCrypt::initialize();
+ #endif
+diff --git a/Source/WebKit/Platform/IPC/glib/ArgumentCodersGlib.h b/Source/WebKit/Platform/IPC/glib/ArgumentCodersGlib.h
+index 89c924dc986..c3a207a7980 100644
+--- a/Source/WebKit/Platform/IPC/glib/ArgumentCodersGlib.h
++++ b/Source/WebKit/Platform/IPC/glib/ArgumentCodersGlib.h
+@@ -26,6 +26,7 @@
+ #include <wtf/glib/GSpanExtras.h>
+ #include <wtf/glib/GUniquePtr.h>
+ #include <wtf/text/CString.h>
++#include "../../../Shared/glib/ArgumentCodersGLib.h"
+ 
+ namespace IPC {
+ 
+diff --git a/Source/WebKit/PlatformGTK.cmake b/Source/WebKit/PlatformGTK.cmake
+index 1985f6a66df..f8756c02263 100644
+--- a/Source/WebKit/PlatformGTK.cmake
++++ b/Source/WebKit/PlatformGTK.cmake
+@@ -57,6 +57,49 @@ list(APPEND WebKit_LIBRARIES
+     GLib::Module
+ )
+ 
++if (CMAKE_SYSTEM_PROCESSOR MATCHES "wasm64")
++    list(APPEND WebKit_LIBRARIES
++        gioopenssl
++        tlsbase
++        ssl
++        crypto
++        nghttp2
++        psl
++        brotlidec
++        brotlicommon
++        sharpyuv
++        gtk-4
++        pangocairo-1.0
++        pangoft2-1.0
++        pango-1.0
++        harfbuzz-gobject
++        harfbuzz
++        fribidi
++        cairo-gobject
++        cairo
++        pixman-1
++        gdk_pixbuf-2.0
++        graphene-1.0
++        wayland-client
++        xkbcommon
++        epoxy
++        png16
++        jpeg
++        tiff4
++        gio-2.0
++        gobject-2.0
++        gmodule-2.0
++        glib-2.0
++        pcre2-8
++        ffi
++        expat
++        z
++        icui18n
++        icuuc
++        icudata
++    )
++endif ()
++
+ list(APPEND WebKit_MESSAGES_IN_FILES
+     UIProcess/ViewGestureController
+ 
+diff --git a/Source/WebKit/PlatformWPE.cmake b/Source/WebKit/PlatformWPE.cmake
+index d409f5bbe7b..b8516ccc7ad 100644
+--- a/Source/WebKit/PlatformWPE.cmake
++++ b/Source/WebKit/PlatformWPE.cmake
+@@ -99,6 +99,31 @@ list(APPEND NetworkProcess_SOURCES
+     NetworkProcess/EntryPoint/unix/NetworkProcessMain.cpp
+ )
+ 
++if (CMAKE_SYSTEM_PROCESSOR MATCHES "wasm64")
++    list(APPEND WebKit_LIBRARIES
++        gioopenssl
++        tlsbase
++        ssl
++        crypto
++        nghttp2
++        psl
++        brotlidec
++        brotlicommon
++        sharpyuv
++        gio-2.0
++        gobject-2.0
++        gmodule-2.0
++        glib-2.0
++        pcre2-8
++        ffi
++        expat
++        z
++        icui18n
++        icuuc
++        icudata
++    )
++endif ()
++
+ list(APPEND NetworkProcess_INCLUDE_DIRECTORIES ${WebKit_PRIVATE_INCLUDE_DIRECTORIES})
+ 
+ list(APPEND GPUProcess_SOURCES
+diff --git a/Source/WebKit/Scripts/webkit/messages.py b/Source/WebKit/Scripts/webkit/messages.py
+index dfea8579aff..a0fcaba46a8 100644
+--- a/Source/WebKit/Scripts/webkit/messages.py
++++ b/Source/WebKit/Scripts/webkit/messages.py
+@@ -965,11 +965,13 @@ def async_message_statement(receiver, message):
+             result.append('            decoder.markInvalid();\n')
+             result.append('            return;\n')
+             result.append('        }\n')
++        result.append('        (void)sizeof(Messages::%s::%s::Arguments);\n' % (receiver.name, message.name))
+         append_with_dispatch_function_args(receiver, result, '        IPC::%s<Messages::%s::%s>(%s%%s);\n' % (dispatch_function, receiver.name, message.name, connection))
+         result.append('        return;\n')
+         result.append('    }\n')
+     else:
+         result.append('    if (decoder.messageName() == Messages::%s::%s::name()) {\n' % (receiver.name, message.name))
++        result.append('        (void)sizeof(Messages::%s::%s::Arguments);\n' % (receiver.name, message.name))
+         append_with_dispatch_function_args(receiver, result, '        IPC::%s<Messages::%s::%s>(%s%%s);\n' % (dispatch_function, receiver.name, message.name, connection))
+         result.append('        return;\n')
+         result.append('    }\n')
+@@ -1003,6 +1005,7 @@ def sync_message_statement(receiver, message):
+         result.append('    if (decoder.messageName() == Messages::%s::%s::name()) {\n' % (receiver.name, message.name))
+ 
+     def append_call_with_target_name(result, target_name):
++        result.append('        (void)sizeof(Messages::%s::%s::Arguments);\n' % (receiver.name, message.name))
+         result.append('        IPC::%s<Messages::%s::%s>(connection, decoder%s, %s, &%s);\n' % (dispatch_function, receiver.name, message.name, maybe_reply_encoder, target_name, handler_function(receiver, message)))
+ 
+     if_swift_enabled(receiver, result, lambda x: append_call_with_target_name(x, 'target.get()'), lambda x: append_call_with_target_name(x, 'this'), )
+@@ -1771,11 +1774,7 @@ def generate_get_target_statements(receiver):
+ 
+ 
+ def generate_message_handler(receiver):
+-    header_conditions = {
+-        '"%s"' % messages_header_filename(receiver): [None],
+-        '"HandleMessage.h"': [None],
+-        '"Decoder.h"': [None],
+-    }
++    header_conditions = {}
+ 
+     collect_header_conditions_for_receiver(receiver, header_conditions)
+ 
+@@ -1788,9 +1787,12 @@ def generate_message_handler(receiver):
+     if receiver.condition:
+         result.append('#if %s\n' % receiver.condition)
+ 
+-    if_swift_enabled(receiver, result, lambda x: x.append('#include "%s.h" // NOLINT\n' % 'Shared/WebKit-Swift'), lambda x: x.append('#include "%s.h"\n\n' % receiver.name))
+     result += generate_header_includes_from_conditions(header_conditions)
+     result.append('\n')
++    if_swift_enabled(receiver, result, lambda x: x.append('#include "%s.h" // NOLINT\n' % 'Shared/WebKit-Swift'), lambda x: x.append('#include "%s.h"\n' % receiver.name))
++    result.append('#include "Decoder.h" // NOLINT\n')
++    result.append('#include "HandleMessage.h" // NOLINT\n')
++    result.append('#include "%s" // NOLINT\n\n' % messages_header_filename(receiver))
+ 
+     result.append('#if ENABLE(IPC_TESTING_API)\n')
+     result.append('#include "JSIPCBinding.h"\n')
+diff --git a/Source/WebKit/Shared/glib/ProcessExecutablePathGLib.cpp b/Source/WebKit/Shared/glib/ProcessExecutablePathGLib.cpp
+index b41816f4ba6..ac944719db2 100644
+--- a/Source/WebKit/Shared/glib/ProcessExecutablePathGLib.cpp
++++ b/Source/WebKit/Shared/glib/ProcessExecutablePathGLib.cpp
+@@ -32,7 +32,7 @@
+ 
+ namespace WebKit {
+ 
+-#if ENABLE(DEVELOPER_MODE)
++#if ENABLE(DEVELOPER_MODE) || defined(__wasm__)
+ static String getExecutablePath()
+ {
+     CString executablePath = FileSystem::currentExecutablePath();
+@@ -44,7 +44,7 @@ static String getExecutablePath()
+ 
+ static String findWebKitProcess(const char* processName)
+ {
+-#if ENABLE(DEVELOPER_MODE)
++#if ENABLE(DEVELOPER_MODE) || defined(__wasm__)
+     static const char* execDirectory = g_getenv("WEBKIT_EXEC_PATH");
+     if (execDirectory) {
+         String processPath = FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(execDirectory), StringView::fromLatin1(processName));
+diff --git a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
+index 2229f088a68..8a5c347f465 100644
+--- a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
++++ b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
+@@ -2545,6 +2545,11 @@ void webkitWebViewBaseCreateWebPage(WebKitWebViewBase* webkitWebViewBase, Ref<AP
+ {
+     WebKitWebViewBasePrivate* priv = webkitWebViewBase->priv;
+ 
++    // Ensure SystemSettingsManagerProxy is initialized before creating the web
++    // page and running refreshInternalScaling(), even when DMABUF and sandbox
++    // paths never touch Display::singleton().
++    Display::singleton();
++
+     WebProcessPool& processPool = configuration->processPool();
+     priv->pageProxy = processPool.createWebPage(*priv->pageClient, WTF::move(configuration));
+     priv->pageProxy->setIntrinsicDeviceScaleFactor(gtk_widget_get_scale_factor(GTK_WIDGET(webkitWebViewBase)));
+diff --git a/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp b/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp
+index 8f66506956a..a59b38cc158 100644
+--- a/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp
++++ b/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp
+@@ -44,6 +44,9 @@
+ #elif OS(ANDROID)
+ #include <drm/drm_fourcc.h>
+ #endif
++#ifndef DRM_FORMAT_XRGB8888
++#define DRM_FORMAT_XRGB8888 0x34325258
++#endif
+ 
+ #if USE(SKIA)
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
+index fc00aa6e93e..d9b05069323 100644
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
+@@ -108,9 +108,13 @@ Ref<AcceleratedSurface> AcceleratedSurface::create(WebPage& webPage, Function<vo
+ 
+ static bool useExplicitSync()
+ {
++#if defined(__wasm__)
++    return false;
++#else
+     auto& display = PlatformDisplay::sharedDisplay();
+     auto& extensions = display.eglExtensions();
+     return extensions.ANDROID_native_fence_sync && (display.eglCheckVersion(1, 5) || extensions.KHR_fence_sync);
++#endif
+ }
+ 
+ AcceleratedSurface::AcceleratedSurface(WebPage& webPage, Function<void()>&& frameCompleteHandler)
+@@ -654,6 +658,10 @@ void AcceleratedSurface::RenderTargetWPEBackend::didRenderFrame(Vector<IntRect,
+ AcceleratedSurface::SwapChain::SwapChain(uint64_t surfaceID)
+     : m_surfaceID(surfaceID)
+ {
++#if defined(__wasm__)
++    m_type = Type::SharedMemory;
++    return;
++#endif
+     auto& display = PlatformDisplay::sharedDisplay();
+     switch (display.type()) {
+ #if PLATFORM(GTK) || ENABLE(WPE_PLATFORM)
+diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
+index 1d26cae530f..1b58cdf26b8 100644
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
+@@ -234,6 +234,13 @@ void DrawingAreaCoordinatedGraphics::updatePreferences(const WebPreferencesStore
+     if (settings.acceleratedCompositingEnabled())
+         WebProcess::singleton().initializePlatformDisplayIfNeeded();
+ #endif
++#if defined(__wasm__)
++    settings.setAcceleratedCompositingEnabled(false);
++    settings.setForceCompositingMode(false);
++    settings.setAcceleratedCompositingForFixedPositionEnabled(false);
++    m_alwaysUseCompositing = false;
++    m_supportsAsyncScrolling = false;
++#else
+     settings.setForceCompositingMode(store.getBoolValueForKey(WebPreferencesKey::forceCompositingModeKey()));
+     // Fixed position elements need to be composited and create stacking contexts
+     // in order to be scrolled by the ScrollingCoordinator.
+@@ -242,6 +249,7 @@ void DrawingAreaCoordinatedGraphics::updatePreferences(const WebPreferencesStore
+     m_alwaysUseCompositing = settings.acceleratedCompositingEnabled() && settings.forceCompositingMode();
+ 
+     m_supportsAsyncScrolling = store.getBoolValueForKey(WebPreferencesKey::threadedScrollingEnabledKey());
++#endif
+ #if ENABLE(DEVELOPER_MODE)
+     if (m_supportsAsyncScrolling) {
+         auto* disableAsyncScrolling = getenv("WEBKIT_DISABLE_ASYNC_SCROLLING");
+@@ -563,6 +571,14 @@ void DrawingAreaCoordinatedGraphics::resumePainting()
+ 
+ void DrawingAreaCoordinatedGraphics::enterAcceleratedCompositingMode(GraphicsLayer* graphicsLayer)
+ {
++#if defined(__wasm__)
++    UNUSED_PARAM(graphicsLayer);
++#if PLATFORM(WPE)
++    if (!m_nonCompositedFrameRenderer)
++        m_nonCompositedFrameRenderer = NonCompositedFrameRenderer::create(m_webPage);
++#endif
++    return;
++#endif
+ #if PLATFORM(GTK)
+     if (!m_alwaysUseCompositing) {
+         m_webPage->corePage()->settings().setForceCompositingMode(true);
+diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
+index f70b7f0763a..c3df54bc0b2 100644
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
+@@ -36,6 +36,13 @@
+ #include <WebCore/Page.h>
+ #include <WebCore/PlatformDisplay.h>
+ #include <WebCore/Settings.h>
++#if defined(__wasm__)
++#include "AcceleratedBackingStoreMessages.h"
++#include "WebProcess.h"
++#include <WebCore/GraphicsContext.h>
++#include <WebCore/ShareableBitmap.h>
++#include <wtf/unix/UnixFileDescriptor.h>
++#endif
+ 
+ namespace WebKit {
+ using namespace WebCore;
+@@ -65,10 +72,12 @@ NonCompositedFrameRenderer::NonCompositedFrameRenderer(WebPage& webPage)
+ 
+ bool NonCompositedFrameRenderer::initialize()
+ {
++#if !defined(__wasm__)
+     static_assert(sizeof(GLNativeWindowType) <= sizeof(uint64_t), "GLNativeWindowType must not be longer than 64 bits.");
+     m_context = GLContext::create(PlatformDisplay::sharedDisplay(), m_surface->window());
+     if (!m_context || !m_context->makeContextCurrent())
+         return false;
++#endif
+ 
+     m_surface->didCreateCompositingRunLoop(RunLoop::mainSingleton());
+     LayerTreeContext layerTreeContext;
+@@ -79,7 +88,9 @@ bool NonCompositedFrameRenderer::initialize()
+ 
+ NonCompositedFrameRenderer::~NonCompositedFrameRenderer()
+ {
++#if !defined(__wasm__)
+     m_surface->willDestroyGLContext();
++#endif
+     m_surface->willDestroyCompositingRunLoop();
+ }
+ 
+@@ -114,6 +125,47 @@ void NonCompositedFrameRenderer::display()
+     webPage->finalizeRenderingUpdate({ });
+     webPage->flushPendingEditorStateUpdate();
+ 
++#if defined(__wasm__)
++    IntSize size = webPage->size();
++    if (size.isEmpty()) {
++        webPage->didUpdateRendering();
++        return;
++    }
++    float scale = webPage->corePage()->deviceScaleFactor();
++    IntSize bitmapSize = size;
++    bitmapSize.scale(scale);
++    if (bitmapSize.isEmpty())
++        bitmapSize = size;
++    RefPtr bitmap = ShareableBitmap::create({ bitmapSize });
++    if (!bitmap) {
++        webPage->didUpdateRendering();
++        return;
++    }
++    if (auto gc = bitmap->createGraphicsContext()) {
++        if (scale != 1.0f)
++            gc->applyDeviceScaleFactor(scale);
++        webPage->drawRect(*gc, webPage->bounds());
++    }
++    auto handle = bitmap->createReadOnlyHandle();
++    if (!handle) {
++        webPage->didUpdateRendering();
++        return;
++    }
++    uint64_t bufferID = ++m_nextSoftwareBufferID;
++    auto* conn = WebProcess::singleton().parentProcessConnection();
++    if (m_retiredSoftwareBufferID) {
++        conn->send(Messages::AcceleratedBackingStore::DidDestroyBuffer(m_retiredSoftwareBufferID), m_surface->surfaceID());
++        m_retiredSoftwareBufferID = 0;
++    }
++    m_retiredSoftwareBufferID = m_pendingSoftwareBufferID;
++    m_pendingSoftwareBufferID = bufferID;
++    conn->send(Messages::AcceleratedBackingStore::DidCreateSHMBuffer(bufferID, WTF::move(*handle)), m_surface->surfaceID());
++    m_canRenderNextFrame = false;
++    conn->send(Messages::AcceleratedBackingStore::Frame(bufferID, { }, { }), m_surface->surfaceID());
++    webPage->didUpdateRendering();
++    return;
++#endif
++
+     m_surface->willRenderFrame(webPage->size());
+     auto* graphicsContext = m_surface->graphicsContext();
+     if (!graphicsContext || !m_context->makeContextCurrent())
+diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.h b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.h
+index 949bc2d429a..dcf70c2d3e0 100644
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.h
+@@ -61,6 +61,11 @@ private:
+     std::unique_ptr<WebCore::GLContext> m_context;
+     bool m_canRenderNextFrame { true };
+     bool m_shouldRenderFollowupFrame { false };
++#if defined(__wasm__)
++    uint64_t m_nextSoftwareBufferID { 0 };
++    uint64_t m_pendingSoftwareBufferID { 0 };
++    uint64_t m_retiredSoftwareBufferID { 0 };
++#endif
+ #if ENABLE(DAMAGE_TRACKING)
+     std::optional<WebCore::Damage> m_frameDamage;
+     Lock m_frameDamageHistoryForTestingLock;
+diff --git a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
+index 5f1e569528e..a923f89169e 100644
+--- a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
++++ b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
+@@ -137,6 +137,10 @@ void WebProcess::platformSetCacheModel(CacheModel cacheModel)
+ 
+ void WebProcess::platformInitializeProcess(const AuxiliaryProcessInitializationParameters&)
+ {
++#if defined(__wasm__)
++    if (!g_getenv("FONTCONFIG_FILE") && g_file_test("/etc/fonts/fonts.conf", G_FILE_TEST_EXISTS))
++        g_setenv("FONTCONFIG_FILE", "/etc/fonts/fonts.conf", FALSE);
++#endif
+ #if OS(LINUX)
+     // Disable RealTimeThreads in WebProcess initially, since it depends on having a visible web page.
+     RealTimeThreads::singleton().setEnabled(false);
+@@ -147,6 +151,9 @@ void WebProcess::platformInitializeProcess(const AuxiliaryProcessInitializationP
+ 
+ void WebProcess::initializePlatformDisplayIfNeeded() const
+ {
++#if defined(__wasm__)
++    return;
++#endif
+     if (PlatformDisplay::sharedDisplayIfExists())
+         return;
+ 
+@@ -194,12 +201,16 @@ void WebProcess::initializePlatformDisplayIfNeeded() const
+ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters& parameters)
+ {
+ #if USE(SKIA)
++#if defined(__wasm__)
++    ProcessCapabilities::setCanUseAcceleratedBuffers(false);
++#else
+     const char* enableCPURendering = getenv("WEBKIT_SKIA_ENABLE_CPU_RENDERING");
+     IGNORE_CLANG_WARNINGS_BEGIN("unsafe-buffer-usage-in-libc-call")
+     if (enableCPURendering && strcmp(enableCPURendering, "0"))
+         ProcessCapabilities::setCanUseAcceleratedBuffers(false);
+     IGNORE_CLANG_WARNINGS_END
+ #endif
++#endif
+ 
+ #if ENABLE(MEDIA_STREAM)
+     addSupplementWithoutRefCountedCheck<UserMediaCaptureManager>();
+diff --git a/Source/cmake/OptionsGTK.cmake b/Source/cmake/OptionsGTK.cmake
+index 94fc7277418..fad00008e34 100644
+--- a/Source/cmake/OptionsGTK.cmake
++++ b/Source/cmake/OptionsGTK.cmake
+@@ -487,6 +487,16 @@ endif ()
+ set(JavaScriptCore_LIBRARY_TYPE SHARED)
+ set(SHOULD_INSTALL_JS_SHELL ON)
+ 
++if (CMAKE_SYSTEM_PROCESSOR MATCHES "wasm64")
++    set(bmalloc_LIBRARY_TYPE STATIC)
++    set(WTF_LIBRARY_TYPE STATIC)
++    set(JavaScriptCore_LIBRARY_TYPE STATIC)
++    set(WebCore_LIBRARY_TYPE STATIC)
++    set(WebKit_LIBRARY_TYPE STATIC)
++    set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
++    set(SHOULD_INSTALL_JS_SHELL OFF)
++endif ()
++
+ # Add a typelib file to the list of all typelib dependencies. This makes it easy to
+ # expose a 'gir' target with all gobject-introspection files.
+ macro(ADD_TYPELIB typelib)
+diff --git a/Source/cmake/OptionsWPE.cmake b/Source/cmake/OptionsWPE.cmake
+index f14a939a269..c21af3d055b 100644
+--- a/Source/cmake/OptionsWPE.cmake
++++ b/Source/cmake/OptionsWPE.cmake
+@@ -207,6 +207,15 @@ set(WTF_LIBRARY_TYPE OBJECT)
+ set(JavaScriptCore_LIBRARY_TYPE OBJECT)
+ set(WebCore_LIBRARY_TYPE OBJECT)
+ 
++if (CMAKE_SYSTEM_PROCESSOR MATCHES "wasm64")
++    set(bmalloc_LIBRARY_TYPE STATIC)
++    set(WTF_LIBRARY_TYPE STATIC)
++    set(JavaScriptCore_LIBRARY_TYPE STATIC)
++    set(WebCore_LIBRARY_TYPE STATIC)
++    set(WebKit_LIBRARY_TYPE STATIC)
++    set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
++endif ()
++
+ # These are shared variables, but we special case their definition so that we can use the
+ # CMAKE_INSTALL_* variables that are populated by the GNUInstallDirs macro.
+ set(LIB_INSTALL_DIR "${CMAKE_INSTALL_FULL_LIBDIR}" CACHE PATH "Absolute path to library installation directory")
+diff --git a/Source/cmake/WebKitMacros.cmake b/Source/cmake/WebKitMacros.cmake
+index a53369cc463..e4d037d7c70 100644
+--- a/Source/cmake/WebKitMacros.cmake
++++ b/Source/cmake/WebKitMacros.cmake
+@@ -308,7 +308,7 @@ macro(_WEBKIT_TARGET_LINK_FRAMEWORK _target)
+         get_property(_linked_into GLOBAL PROPERTY ${framework}_LINKED_INTO)
+ 
+         # See if the target is linking a framework that the specified framework is already linked into
+-        if ((NOT _linked_into) OR (${framework} STREQUAL ${_linked_into}) OR (NOT ${_linked_into} IN_LIST ${_target}_FRAMEWORKS))
++        if ((NOT _linked_into) OR ("${framework}" STREQUAL "${_linked_into}") OR (NOT "${_linked_into}" IN_LIST ${_target}_FRAMEWORKS))
+             list(APPEND ${_target}_PRIVATE_LIBRARIES WebKit::${framework})
+ 
+             # The WebKit:: alias targets do not propagate OBJECT libraries so the
+diff --git a/Tools/MiniBrowser/wpe/main.cpp b/Tools/MiniBrowser/wpe/main.cpp
+index e1b0bdb43d9..ead417ff531 100644
+--- a/Tools/MiniBrowser/wpe/main.cpp
++++ b/Tools/MiniBrowser/wpe/main.cpp
+@@ -26,7 +26,10 @@
+ #include "cmakeconfig.h"
+ 
+ #include "BuildRevision.h"
++#include <cstdio>
+ #include <memory>
++#include <png.h>
++#include <vector>
+ #include <wpe/webkit.h>
+ #include <wtf/Compiler.h>
+ 
+@@ -64,6 +67,7 @@ static char* timeZone;
+ static const char* featureList = nullptr;
+ static gboolean enableITP;
+ static gboolean printVersion;
++static const char* screenshotPath;
+ static guint windowWidth = 0;
+ static guint windowHeight = 0;
+ #if defined(USE_LIBWPE) && USE_LIBWPE
+@@ -138,6 +142,7 @@ static const GOptionEntry commandLineOptions[] =
+     { "config-file", 0, 0, G_OPTION_ARG_FILENAME, &configFile, "Config file to load for settings", "FILE" },
+ #endif
+     { "size", 's', 0, G_OPTION_ARG_CALLBACK, reinterpret_cast<gpointer>(parseWindowSize), "Specify the window size to use, e.g. --size=\"800x600\"", nullptr },
++    { "screenshot", 0, 0, G_OPTION_ARG_FILENAME, &screenshotPath, "Save a PNG screenshot after load and exit", "FILE" },
+     { "version", 'v', 0, G_OPTION_ARG_NONE, &printVersion, "Print the WPE version", nullptr },
+     { G_OPTION_REMAINING, 0, 0, G_OPTION_ARG_FILENAME_ARRAY, &uriArguments, nullptr, "[URL]" },
+     { nullptr, 0, 0, G_OPTION_ARG_NONE, nullptr, nullptr, nullptr }
+@@ -464,6 +469,117 @@ void loadConfigFile(WPESettings* settings)
+ }
+ #endif
+ 
++#if ENABLE_WPE_PLATFORM
++struct ScreenshotState {
++    GApplication* app { nullptr };
++    WebKitWebView* webView { nullptr };
++    WPEBuffer* latestBuffer { nullptr };
++    guint retries { 0 };
++    bool done { false };
++};
++
++static bool writePngFromBGRA(const char* path, const uint8_t* bgra, int width, int height)
++{
++    FILE* fp = std::fopen(path, "wb");
++    if (!fp)
++        return false;
++    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
++    png_infop info = png ? png_create_info_struct(png) : nullptr;
++    if (!png || !info || setjmp(png_jmpbuf(png))) {
++        if (png)
++            png_destroy_write_struct(&png, info ? &info : nullptr);
++        std::fclose(fp);
++        return false;
++    }
++    png_init_io(png, fp);
++    png_set_IHDR(png, info, width, height, 8, PNG_COLOR_TYPE_RGBA,
++        PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
++    png_write_info(png, info);
++    std::vector<uint8_t> row(static_cast<size_t>(width) * 4);
++    for (int y = 0; y < height; ++y) {
++        const uint8_t* src = bgra + static_cast<size_t>(y) * static_cast<size_t>(width) * 4;
++        for (int x = 0; x < width; ++x) {
++            row[x * 4 + 0] = src[x * 4 + 2];
++            row[x * 4 + 1] = src[x * 4 + 1];
++            row[x * 4 + 2] = src[x * 4 + 0];
++            row[x * 4 + 3] = src[x * 4 + 3];
++        }
++        png_write_row(png, row.data());
++    }
++    png_write_end(png, nullptr);
++    png_destroy_write_struct(&png, &info);
++    std::fclose(fp);
++    return true;
++}
++
++static gboolean finishScreenshotTimeout(gpointer userData)
++{
++    auto* st = static_cast<ScreenshotState*>(userData);
++    if (st->done)
++        return G_SOURCE_REMOVE;
++    if (!st->latestBuffer) {
++        if (++st->retries < 30)
++            return G_SOURCE_CONTINUE;
++        g_printerr("SCREENSHOT_ERROR: no rendered buffer received\n");
++        st->done = true;
++        g_application_quit(st->app);
++        return G_SOURCE_REMOVE;
++    }
++    GError* err = nullptr;
++    GBytes* bytes = wpe_buffer_import_to_pixels(st->latestBuffer, &err);
++    if (!bytes) {
++        g_printerr("SCREENSHOT_ERROR: %s\n", err ? err->message : "import failed");
++        g_clear_error(&err);
++        st->done = true;
++        g_application_quit(st->app);
++        return G_SOURCE_REMOVE;
++    }
++    int w = wpe_buffer_get_width(st->latestBuffer);
++    int h = wpe_buffer_get_height(st->latestBuffer);
++    gsize len = 0;
++    const auto* pixels = static_cast<const uint8_t*>(g_bytes_get_data(bytes, &len));
++    if (len >= static_cast<gsize>(w) * static_cast<gsize>(h) * 4 && writePngFromBGRA(screenshotPath, pixels, w, h)) {
++        const char* title = webkit_web_view_get_title(st->webView);
++        g_print("SCREENSHOT: %s (%dx%d) title=%s\n", screenshotPath, w, h, title ? title : "");
++    } else {
++        g_printerr("SCREENSHOT_ERROR: failed to write %s (w=%d h=%d len=%zu)\n", screenshotPath, w, h, static_cast<size_t>(len));
++    }
++    g_bytes_unref(bytes);
++    g_clear_object(&st->latestBuffer);
++    st->done = true;
++    g_application_quit(st->app);
++    return G_SOURCE_REMOVE;
++}
++
++static void onBufferRenderedForScreenshot(WPEView*, WPEBuffer* buffer, gpointer userData)
++{
++    auto* st = static_cast<ScreenshotState*>(userData);
++    if (st->done)
++        return;
++    g_clear_object(&st->latestBuffer);
++    if (buffer)
++        st->latestBuffer = WPE_BUFFER(g_object_ref(buffer));
++}
++
++static void onLoadChangedForScreenshot(WebKitWebView*, WebKitLoadEvent event, gpointer userData)
++{
++    auto* st = static_cast<ScreenshotState*>(userData);
++    if (event == WEBKIT_LOAD_FINISHED && !st->done)
++        g_timeout_add(300, finishScreenshotTimeout, st);
++}
++
++static gboolean onLoadFailedForScreenshot(WebKitWebView*, WebKitLoadEvent, const char* failingURI, GError* error, gpointer userData)
++{
++    auto* st = static_cast<ScreenshotState*>(userData);
++    g_printerr("LOAD_FAILED: %s: %s\n", failingURI ? failingURI : "", error ? error->message : "unknown");
++    if (!st->done) {
++        st->done = true;
++        g_application_quit(st->app);
++    }
++    return FALSE;
++}
++#endif
++
+ #if defined(USE_LIBWPE) && USE_LIBWPE
+ static void activate(GApplication* application, WPEToolingBackends::ViewBackend* backend)
+ #else
+@@ -672,6 +788,12 @@ static void activate(GApplication* application, gpointer)
+         g_signal_connect(webView, "notify::title", G_CALLBACK(webViewTitleChanged), wpeView);
+         if (configFile)
+             loadConfigFile(wpe_display_get_settings(wpe_view_get_display(wpeView)));
++        if (screenshotPath) {
++            auto* st = new ScreenshotState { application, webView, nullptr, 0, false };
++            g_signal_connect(wpeView, "buffer-rendered", G_CALLBACK(onBufferRenderedForScreenshot), st);
++            g_signal_connect(webView, "load-changed", G_CALLBACK(onLoadChangedForScreenshot), st);
++            g_signal_connect(webView, "load-failed", G_CALLBACK(onLoadFailedForScreenshot), st);
++        }
+     }
+ #endif
+ 
