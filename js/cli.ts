@@ -313,7 +313,30 @@ Exit codes: 0 power off, 1 halt (kwtest on failure) or boot failure, 2 restart,
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+if (rawArgs[0] === "build") {
+	const { runBuildCli } = await import("../unikernel/tools/build.ts");
+	try {
+		await runBuildCli(rawArgs.slice(1));
+		process.exit(0);
+	} catch (e) {
+		process.stderr.write(`unkernel build: ${(e as Error).message}\n`);
+		process.exit(1);
+	}
+}
+if (rawArgs[0] === "native") {
+	const { runNativeCli } = await import("../unikernel/tools/native.ts");
+	try {
+		await runNativeCli(rawArgs.slice(1));
+		process.exit(0);
+	} catch (e) {
+		process.stderr.write(`unkernel native: ${(e as Error).message}\n`);
+		process.exit(1);
+	}
+}
+const sepIdx = rawArgs.indexOf("--");
+const args = sepIdx >= 0 ? rawArgs.slice(0, sepIdx) : rawArgs;
+const passthroughArgs = sepIdx >= 0 ? rawArgs.slice(sepIdx + 1) : [];
 if (args.includes("--help") || args.includes("-h")) {
 	process.stdout.write(`${USAGE}\n`);
 	process.exit(0);
@@ -350,7 +373,7 @@ const diskBoot = diskSpecs.length > 0 && !distroOpt;
 const initrdOpt = initrdArg ?? (diskBoot ? "none" : "bundled");
 const kernelOpt = positional ?? opt("kernel");
 const kernelPath = kernelOpt ?? fileURLToPath(bundledKernelUrl);
-const memoryMiB = Number(opt("mem", "2048"));
+const memArg = opt("mem");
 const timeout = Number(opt("timeout", "0"));
 const scripted = opt("input");
 const rel = (p: string) => path.relative(process.cwd(), p) || p;
@@ -411,21 +434,30 @@ try {
 }
 const tCompile = performance.now() - t0;
 const bundled = bundledBoot(module);
+const isUnikernel = !!bundled.unikernel;
+const memoryMiB = Number(memArg ?? String(isUnikernel ? (bundled.unikernel?.memoryMiB ?? 64) : 2048));
+const effectiveDistroOpt = isUnikernel && distroArg === undefined ? undefined : distroOpt;
+const effectiveInitrdOpt = isUnikernel && initrdArg === undefined ? (bundled.initrd ? "bundled" : "none") : initrdOpt;
 // The bundle's initramfs; for a kernel without one, a source checkout's base.cpio.
-const useBundle = initrdOpt === "bundled" && !!bundled.initrd;
-if (initrdOpt === "bundled" && !useBundle && !existsSync(path.join(root, "vendor/build/initramfs/base.cpio"))) {
+const useBundle = effectiveInitrdOpt === "bundled" && !!bundled.initrd;
+if (effectiveInitrdOpt === "bundled" && !useBundle && !existsSync(path.join(root, "vendor/build/initramfs/base.cpio"))) {
 	process.stderr.write(`[host] the kernel ${rel(kernelPath)} has no bundled initramfs: pass --initrd FILE (or none)\n`);
 	process.exit(1);
 }
 // A bare name (no "/" or ".") is an image from vendor/build/initramfs/.
-const initrdName = initrdOpt === "bundled" ? "base" : initrdOpt;
+const initrdName = effectiveInitrdOpt === "bundled" ? "base" : effectiveInitrdOpt;
 const initrdPath = useBundle ? "bundled" : initrdName === "none" || /[/.]/.test(initrdName) ? initrdName
 	: path.join(root, "vendor/build/initramfs", `${initrdName}.cpio`);
 // --user NAME: the console's user (kw.user=, read by kwtty login on the distro images).
 const userArg = opt("user");
-const cmdline = (appendArg ?? (useBundle && bundled.cmdline ? bundled.cmdline
-	: (diskSpecs.length || distroOpt) && initrdPath === "none" ? `console=hvc0 root=/dev/wda ${distroOpt ? "ro" : "rw"}` : "console=hvc0 rdinit=/init"))
+let cmdline = (appendArg ?? (isUnikernel ? (bundled.cmdline ?? bundled.unikernel?.cmdline ?? "console=hvc0 quiet")
+	: useBundle && bundled.cmdline ? bundled.cmdline
+	: (diskSpecs.length || effectiveDistroOpt) && initrdPath === "none" ? `console=hvc0 root=/dev/wda ${effectiveDistroOpt ? "ro" : "rw"}` : "console=hvc0 rdinit=/init"))
 	+ (userArg ? ` kw.user=${userArg}` : "");
+if (passthroughArgs.length) {
+	const quoted = passthroughArgs.map((a) => (/[\s"'\\]/.test(a) ? JSON.stringify(a) : a)).join(" ");
+	cmdline += cmdline.includes(" -- ") || cmdline.endsWith(" --") ? ` ${quoted}` : ` -- ${quoted}`;
+}
 // --zram[=MiB], --zswap[=MiB]: swap (CreateKernelOptions.zram, zswap).
 const sizeFlag = (name: string): boolean | number | undefined => {
 	const a = args.find((x) => x === `--${name}` || x.startsWith(`--${name}=`));
@@ -455,11 +487,11 @@ let progressOpen = false;
 // vendor/build/distro/NAME.erofs (or NAME.ext4 when there is no .erofs or
 // the kernel cannot mount erofs), else fetchDistro() (a download once).
 let distro: string | undefined;
-if (distroOpt) {
-	const how = distroArg === undefined ? "the default distro, alpine" : `--distro ${distroOpt}`;
-	if (/^https?:\/\//.test(distroOpt)) distro = distroOpt;
-	else if (/^[a-z0-9]+$/.test(distroOpt) && !existsSync(distroOpt)) {
-		const at = (ext: string) => path.join(root, "vendor/build/distro", `${distroOpt}.${ext}`);
+if (effectiveDistroOpt) {
+	const how = distroArg === undefined ? "the default distro, alpine" : `--distro ${effectiveDistroOpt}`;
+	if (/^https?:\/\//.test(effectiveDistroOpt)) distro = effectiveDistroOpt;
+	else if (/^[a-z0-9]+$/.test(effectiveDistroOpt) && !existsSync(effectiveDistroOpt)) {
+		const at = (ext: string) => path.join(root, "vendor/build/distro", `${effectiveDistroOpt}.${ext}`);
 		const found = (kernelHasErofs ? ["erofs", "ext4"] : ["ext4", "erofs"]).map(at).filter((f) => existsSync(f));
 		const none = `; --distro FILE boots an image file${distroArg === undefined ? ", --distro none the base shell without a distro" : ""}`;
 		if (found.length) {
@@ -467,20 +499,20 @@ if (distroOpt) {
 			if (!kernelHasErofs && distro.endsWith(".erofs"))
 				process.stderr.write(`[host] ${how}: the kernel ${rel(kernelPath)} seems to have no erofs, and there is no ${rel(at("ext4"))}\n`);
 		} else if (isCheckout(root)) {
-			process.stderr.write(`[host] ${how}: no image ${rel(at("erofs"))}: build it with kernel/build.sh distro ${distroOpt}, or pass an image file or URL${none}\n`);
+			process.stderr.write(`[host] ${how}: no image ${rel(at("erofs"))}: build it with kernel/build.sh distro ${effectiveDistroOpt}, or pass an image file or URL${none}\n`);
 			process.exit(1);
 		} else {
 			try {
-				distro = await fetchDistro(distroOpt, { onProgress: downloadProgress() });
+				distro = await fetchDistro(effectiveDistroOpt, { onProgress: downloadProgress() });
 			} catch (e) {
 				process.stderr.write(`${progressOpen ? "\n" : ""}[host] ${how}: ${(e as Error).message}${none}\n`);
 				process.exit(1);
 			}
 		}
-	} else if (!existsSync(distroOpt)) {
-		process.stderr.write(`[host] --distro: no file ${distroOpt}\n`);
+	} else if (!existsSync(effectiveDistroOpt)) {
+		process.stderr.write(`[host] --distro: no file ${effectiveDistroOpt}\n`);
 		process.exit(1);
-	} else distro = distroOpt;
+	} else distro = effectiveDistroOpt;
 }
 
 /** fetchDistro()'s progress as one line on stderr (updated in place on a terminal; progressOpen while it has no newline). */

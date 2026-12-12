@@ -355,7 +355,7 @@ check_config() {
 # kernel (kw_defconfig + kw_smp.config, kwemu with atomics) into KOUT_SMP,
 # from the same tree, then lowered (vmlinux32.wasm).
 build_kernel() {
-	local variant="${1:-up}" out="$kout" frags=(kw_defconfig) f stale= kwemu
+	local variant="${1:-up}" out="$kout" frags=("${KW_DEFCONFIG:-kw_defconfig}") f stale= kwemu
 	if [ "$variant" = smp ]; then
 		out="$kout_smp"
 		frags+=(kw_smp.config)
@@ -564,6 +564,102 @@ refresh_index() {
 	"$root/guest/build.sh" index || echo "warning: distros.json in $distro_out not updated" >&2
 }
 
+# Native wasm64 unikernel base kit: lean Linux arch/wasm kernel built with
+# CONFIG_KW_UNIKERNEL=y and no kwemu, exported as a fast relink kit
+# ($KW_BUILD/unikernel/kernel/{vmlinux.a,vmlinux.lds,link-kit.json,...}), plus
+# the wasm64 musl libc sysroot ($KW_BUILD/unikernel/sysroot/).
+build_unikernel_base() {
+	local uk_out="${KW_UNIKERNEL_OUT:-$build/unikernel}"
+	local out="$uk_out/kernel-build"
+	local kit="$uk_out/kernel"
+	local stale=
+	[ -x "$toolchain/wasm-ld" ] && [ "$(cat "$toolchain/.llvm-patches" 2>/dev/null)" = "$(llvm_patches_sum)" ] ||
+		build_toolchain
+	prepare_kernel_tree
+	kernel_stamps
+	local make_cmd=(make -C "$ksrc" O="$out" ARCH=wasm
+		LLVM="$root/kernel/tools/fake-llvm/" REAL_LLVM="$toolchain/"
+		CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc KWEMU=)
+	mkdir -p "$out" "$kit"
+	[ -f "$out/.config" ] || stale=1
+	[ "$ksrc/arch/wasm/configs/kw_unikernel_defconfig" -nt "$out/.config" ] && stale=1
+	if [ -n "$stale" ]; then
+		"${make_cmd[@]}" kw_unikernel_defconfig
+		check_config "$out" kw_unikernel_defconfig || exit 1
+	fi
+	"${make_cmd[@]}" -j"$jobs" vmlinux
+	# Copy the self-contained relocatable kernel object (vmlinux.o, already
+	# pre-linked from vmlinux.a + lib/lib.a + arch/wasm/lib/lib.a) and linker
+	# script so `unkernel build` links any user app in ~1-2 seconds.
+	cp "$out/arch/wasm/kernel/vmlinux.lds" "$kit/vmlinux.lds"
+	# Ensure user application .tdata/.tbss and any extra .data.*/.bss.* sections
+	# land BEFORE _end so Linux's memblock never hands them out as free RAM pages.
+	python3 - "$kit/vmlinux.lds" << 'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+needle = " _end = .;"
+assert needle in s, "could not find _end in vmlinux.lds"
+extra = (
+    " . = ALIGN(16); .tdata : AT(ADDR(.tdata) - 0) { *(.tdata .tdata.*) }\n"
+    " . = ALIGN(16); .uk.data : AT(ADDR(.uk.data) - 0) { *(.data.*) *(.sdata .sdata.*) *(.PyRuntime) }\n"
+    " . = ALIGN(16); .tbss : AT(ADDR(.tbss) - 0) { *(.tbss .tbss.*) }\n"
+    " . = ALIGN(16); .uk.bss : AT(ADDR(.uk.bss) - 0) { *(.bss.*) }\n"
+    " . = ALIGN(4096);\n"
+    " _end = .;"
+)
+s = s.replace(needle, extra, 1)
+open(p, "w").write(s)
+PYEOF
+	cp "$out/vmlinux.o" "$kit/vmlinux.o"
+	cp "$out/init/version-timestamp.o" "$kit/version-timestamp.o"
+	local exp_entry=""
+	if [ -f "$out/.vmlinux.export.o" ]; then
+		cp "$out/.vmlinux.export.o" "$kit/vmlinux.export.o"
+		exp_entry='"vmlinux.export.o",'
+	fi
+	cat > "$kit/link-kit.json" << JSON
+{
+  "version": 1,
+  "lds": "vmlinux.lds",
+  "flags": [
+    "-no-gc-sections",
+    "--no-merge-data-segments",
+    "--no-entry",
+    "--import-memory",
+    "--max-memory=17179869184",
+    "--import-undefined",
+    "--export-table",
+    "--export=_start",
+    "--export=ret_from_fork",
+    "--export=kw_resume",
+    "--export=wasm_host_irqs",
+    "--export=linux_banner",
+    "--export=_end",
+    "--export=kw_prof",
+    "--export-if-defined=kw_secondary_entry",
+    "--export-if-defined=kw_secondary_resume",
+    "--export-if-defined=__wasm_init_memory_flag",
+    "--export-if-defined=kw_abi_version"
+  ],
+  "inputs": [
+    "vmlinux.o",
+    ${exp_entry}
+    "version-timestamp.o"
+  ]
+}
+JSON
+	echo "unikernel kernel kit ready: $kit (vmlinux $(du -h "$out/vmlinux" | cut -f1))"
+	# Install Linux UAPI headers (linux/*, asm/*, asm-generic/*) into the sysroot
+	# before musl headers so musl's POSIX headers remain authoritative.
+	mkdir -p "$uk_out/sysroot/include"
+	"${make_cmd[@]}" headers_install INSTALL_HDR_PATH="$uk_out/uapi-headers" >/dev/null
+	cp -a "$uk_out/uapi-headers/include/." "$uk_out/sysroot/include/"
+	echo "unikernel Linux UAPI headers installed: $uk_out/sysroot/include/linux"
+	CLANG="$toolchain/clang" LLVM_AR="$toolchain/llvm-ar" LLVM_RANLIB="$toolchain/llvm-ranlib" \
+		KW_UNIKERNEL_OUT="$uk_out" "$root/unikernel/musl/build-musl.sh"
+}
+
 case "$what" in
 patches) "$root/kernel/tools/export-patches.sh" "$ksrc" "$LINUX_BASE..HEAD" "$root/kernel/patches/linux" ;;
 toolchain) build_toolchain ;;
@@ -578,6 +674,13 @@ lower)
 datadisk) build_datadisk; refresh_bundle ;;
 base) "$root/guest/build.sh" base; bundle_base; refresh_index ;;
 distro) shift; "$root/guest/build.sh" distro "$@" ;;   # <name>.{erofs,ext4,id}, distros.json
+unikernel-base) build_unikernel_base ;;
+fs-hardened)
+	KW_DEFCONFIG="${KW_DEFCONFIG:-kw_fs_hardened_defconfig}"
+	KWEMU_JIT="${KWEMU_JIT:-0}"
+	kout="${KOUT:-$build/kernel-fs-hardened}"
+	build_kernel up
+	;;
 stats)
 	KWEMU_STATS=1
 	kout="${KOUT:-$build/kernel-stats}"
@@ -595,5 +698,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|kernel|smp|lower|datadisk|base|distro|unikernel-base|stats|patches|all]" >&2; exit 2 ;;
 esac

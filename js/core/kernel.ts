@@ -332,15 +332,25 @@ function moduleIsSharedMemory(module: WebAssembly.Module): boolean {
  * "unkernel.cmdline" and "unkernel.datadisk"), or undefined for each that
  * is absent. datadisk is a gzipped kwsparse image (kwsparse.ts).
  */
-export function bundledBoot(module: WebAssembly.Module): { initrd?: Uint8Array; cmdline?: string; datadisk?: Uint8Array } {
+export interface BundledUnikernelMeta {
+	version: number;
+	name: string;
+	memoryMiB?: number;
+	net?: boolean;
+	cmdline?: string;
+}
+
+export function bundledBoot(module: WebAssembly.Module): { initrd?: Uint8Array; cmdline?: string; datadisk?: Uint8Array; unikernel?: BundledUnikernelMeta } {
 	const sec = (name: string) => WebAssembly.Module.customSections(module, name)[0];
 	const initrd = sec("unkernel.initrd");
 	const cmdline = sec("unkernel.cmdline");
 	const datadisk = sec("unkernel.datadisk");
+	const unikernel = sec("unkernel.unikernel");
 	return {
 		initrd: initrd ? new Uint8Array(initrd) : undefined,
 		cmdline: cmdline ? textDecoder.decode(cmdline) : undefined,
 		datadisk: datadisk ? new Uint8Array(datadisk) : undefined,
+		unikernel: unikernel ? (JSON.parse(textDecoder.decode(unikernel)) as BundledUnikernelMeta) : undefined,
 	};
 }
 

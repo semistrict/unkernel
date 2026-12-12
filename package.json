@@ -80,6 +80,7 @@
     "test:bluetooth": "node --test test/bluetooth-host.test.ts test/bluetooth.test.ts",
     "test:usb-host": "node --test test/usb-host.test.ts",
     "test:usb": "node --test test/usb-host.test.ts test/usb.test.ts",
+    "test:unikernel": "node --test test/unikernel.test.ts",
     "unkernel": "node js/cli.ts",
     "dev": "pnpm -C web dev",
     "build:web": "pnpm -C web build",

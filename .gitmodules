@@ -1,0 +1,3 @@
+[submodule "unikernel/wabt"]
+	path = unikernel/wabt
+	url = https://github.com/semistrict/wabt.git

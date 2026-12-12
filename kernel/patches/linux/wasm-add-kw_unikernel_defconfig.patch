@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 11 Dec 2026 22:49:26 +0000
+Subject: [PATCH] wasm: add kw_unikernel_defconfig
+
+Lean defconfig for native wasm64 Linux unikernels (CONFIG_KW_UNIKERNEL=y,
+no kwemu, no GPU/audio/USB/BT/netfilter/cgroups/binfmt_elf), keeping VFS,
+initramfs, tmpfs, procfs, sysfs, ext4, TCP/IP + kwnet, kwblk, kwvsock,
+kwshm, hvc console, epoll, and high-res timers.
+---
+ arch/wasm/configs/kw_unikernel_defconfig | 59 ++++++++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+ create mode 100644 arch/wasm/configs/kw_unikernel_defconfig
+
+diff --git a/arch/wasm/configs/kw_unikernel_defconfig b/arch/wasm/configs/kw_unikernel_defconfig
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/configs/kw_unikernel_defconfig
+@@ -0,0 +1,59 @@
++# unkernel: native wasm64 Linux unikernel (CONFIG_KW_UNIKERNEL, no kwemu)
++# CONFIG_LOCALVERSION_AUTO is not set
++CONFIG_DEFAULT_HOSTNAME="unkernel"
++CONFIG_KW_UNIKERNEL=y
++CONFIG_PAGE_BLOCK_MAX_ORDER=10
++CONFIG_NO_HZ_IDLE=y
++CONFIG_HIGH_RES_TIMERS=y
++CONFIG_BLK_DEV_INITRD=y
++# CONFIG_RD_BZIP2 is not set
++# CONFIG_RD_LZMA is not set
++# CONFIG_RD_XZ is not set
++# CONFIG_RD_LZO is not set
++# CONFIG_RD_LZ4 is not set
++# CONFIG_RD_ZSTD is not set
++CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
++CONFIG_INIT_STACK_NONE=y
++CONFIG_EXPERT=y
++# CONFIG_KALLSYMS is not set
++# CONFIG_IO_URING is not set
++# CONFIG_BPF_SYSCALL is not set
++# CONFIG_SWAP is not set
++# CONFIG_COREDUMP is not set
++# CONFIG_MODULES is not set
++# CONFIG_BINFMT_ELF is not set
++# CONFIG_BINFMT_SCRIPT is not set
++# CONFIG_BINFMT_MISC is not set
++CONFIG_NET=y
++CONFIG_UNIX=y
++CONFIG_INET=y
++# CONFIG_IPV6 is not set
++CONFIG_NETDEVICES=y
++# CONFIG_ETHERNET is not set
++# CONFIG_WLAN is not set
++# CONFIG_WIRELESS is not set
++CONFIG_KWNET=y
++CONFIG_VSOCKETS=y
++CONFIG_KWVSOCK=y
++CONFIG_BLOCK=y
++CONFIG_BLK_DEV=y
++CONFIG_BLK_DEV_KWBLK=y
++CONFIG_EXT4_FS=y
++CONFIG_KWSHM=y
++CONFIG_TTY=y
++# CONFIG_VT is not set
++# CONFIG_INPUT is not set
++# CONFIG_HID_SUPPORT is not set
++# CONFIG_USB_SUPPORT is not set
++# CONFIG_SOUND is not set
++CONFIG_HVC_WASM=y
++# CONFIG_LEGACY_PTYS is not set
++# CONFIG_HW_RANDOM is not set
++CONFIG_PROC_FS=y
++CONFIG_SYSFS=y
++CONFIG_TMPFS=y
++CONFIG_TMPFS_POSIX_ACL=y
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++CONFIG_PRINTK=y
++CONFIG_FRAME_WARN=3072
