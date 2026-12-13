@@ -1,12 +1,3 @@
-From: rekernel contributors <rekernel@semistrict.com>
-Subject: [PATCH] wasm: SMP COW fork, HOTPLUG_CPU, hnet, FS-DAX mmap, wasi_clock & jiffies alias for CONFIG_KW_UNIKERNEL
-
-Enables full Process-Split Wasm64 SFI SMP (`CONFIG_SMP` + `CONFIG_HOTPLUG_CPU`)
-with per-process COW userland globals, direct capability-only host TCP (`hnet`),
-zero-copy FS-DAX file `mmap` (`uk_dax_mmap_file`), lockless `kwdax_flush`,
-race-free stack-local `wasi_clock()`, true C symbol alias for `jiffies`, and
-`arch/wasm/configs/kw_unikernel_smp_defconfig`.
----
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 index 6abe2db1b..bd96b3d4f 100644
 --- a/arch/wasm/Kconfig
@@ -42,6 +33,106 @@ index 6abe2db1b..bd96b3d4f 100644
  	default 1
  
  config GENERIC_CSUM
+diff --git a/arch/wasm/configs/kw_unikernel_smp_defconfig b/arch/wasm/configs/kw_unikernel_smp_defconfig
+new file mode 100644
+index 000000000..94a623d87
+--- /dev/null
++++ b/arch/wasm/configs/kw_unikernel_smp_defconfig
+@@ -0,0 +1,74 @@
++# rekernel: pure wasm64 SFI SMP + Process-Split COW fork() + XFS FS-DAX (zero ARM)
++# CONFIG_LOCALVERSION_AUTO is not set
++CONFIG_DEFAULT_HOSTNAME="rekernel"
++CONFIG_SMP=y
++CONFIG_NR_CPUS=32
++CONFIG_HOTPLUG_CPU=y
++CONFIG_KW_UNIKERNEL=y
++CONFIG_SYSVIPC=y
++CONFIG_POSIX_MQUEUE=y
++CONFIG_SPARSEMEM=y
++CONFIG_SPARSEMEM_MANUAL=y
++CONFIG_MEMORY_HOTPLUG=y
++CONFIG_MEMORY_HOTREMOVE=y
++CONFIG_ZONE_DEVICE=y
++CONFIG_FS_DAX=y
++CONFIG_PAGE_BLOCK_MAX_ORDER=10
++CONFIG_CONTIG_ALLOC=y
++CONFIG_NO_HZ_IDLE=y
++CONFIG_HIGH_RES_TIMERS=y
++CONFIG_BLK_DEV_INITRD=y
++# CONFIG_RD_BZIP2 is not set
++# CONFIG_RD_LZMA is not set
++# CONFIG_RD_XZ is not set
++# CONFIG_RD_LZO is not set
++# CONFIG_RD_LZ4 is not set
++# CONFIG_RD_ZSTD is not set
++CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
++CONFIG_INIT_STACK_NONE=y
++CONFIG_EXPERT=y
++# CONFIG_KALLSYMS is not set
++# CONFIG_IO_URING is not set
++# CONFIG_BPF_SYSCALL is not set
++# CONFIG_SWAP is not set
++# CONFIG_COREDUMP is not set
++# CONFIG_MODULES is not set
++# CONFIG_BINFMT_ELF is not set
++# CONFIG_BINFMT_SCRIPT is not set
++# CONFIG_BINFMT_MISC is not set
++CONFIG_NET=y
++CONFIG_UNIX=y
++CONFIG_INET=y
++# CONFIG_IPV6 is not set
++CONFIG_NETDEVICES=y
++# CONFIG_ETHERNET is not set
++# CONFIG_WLAN is not set
++# CONFIG_WIRELESS is not set
++CONFIG_KWNET=y
++CONFIG_VSOCKETS=y
++CONFIG_KWVSOCK=y
++CONFIG_BLOCK=y
++CONFIG_BLK_DEV=y
++CONFIG_BLK_DEV_KWBLK=y
++CONFIG_BLK_DEV_KWDAX=y
++CONFIG_EXT4_FS=y
++CONFIG_XFS_FS=y
++CONFIG_XFS_POSIX_ACL=y
++CONFIG_KWSHM=y
++CONFIG_TTY=y
++# CONFIG_VT is not set
++# CONFIG_INPUT is not set
++# CONFIG_HID_SUPPORT is not set
++# CONFIG_USB_SUPPORT is not set
++# CONFIG_SOUND is not set
++CONFIG_HVC_WASM=y
++# CONFIG_LEGACY_PTYS is not set
++# CONFIG_HW_RANDOM is not set
++CONFIG_PROC_FS=y
++CONFIG_SYSFS=y
++CONFIG_TMPFS=y
++CONFIG_TMPFS_POSIX_ACL=y
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++CONFIG_PRINTK=y
++CONFIG_FRAME_WARN=3072
+diff --git a/arch/wasm/include/asm/park.h b/arch/wasm/include/asm/park.h
+index a3fd424a8..5223fc955 100644
+--- a/arch/wasm/include/asm/park.h
++++ b/arch/wasm/include/asm/park.h
+@@ -29,6 +29,7 @@ extern int kw_park_final;
+ 
+ /* Request a park cycle (any context). */
+ void kw_park_request(void);
++void kw_park_request_snapshot(bool drop_caches);
+ /* user_mode_loop(), interrupts disabled: park this user task. */
+ void kw_park_user(void);
+ /* __ret_from_fork() of a task whose park_state is not KW_PARK_NONE. */
+@@ -53,6 +54,7 @@ void kw_park_idle(void);
+ #endif
+ #else
+ static const int kw_park_final;
++static inline void kw_park_request_snapshot(bool drop_caches) {}
+ static inline void kw_park_user(void)
+ {
+ }
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
 index ea1bdd1f6..42be3d780 100644
 --- a/arch/wasm/include/asm/processor.h
@@ -85,10 +176,18 @@ index 601264dff..b621215c1 100644
  #define THREAD_MASK		(~(THREAD_SIZE - 1))
  
 diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
-index 3ed118139..9d22a64ec 100644
+index 3ed118139..3b4306ef7 100644
 --- a/arch/wasm/include/asm/wasm.h
 +++ b/arch/wasm/include/asm/wasm.h
-@@ -128,6 +128,47 @@ void wasm_stack_drop(struct task_struct *task)
+@@ -47,6 +47,7 @@ ssize_t wasm_console_write(const u8 *buf, size_t count);
+ ssize_t wasm_console_read(u8 *buf, size_t count);
+ /* Fill boot_command_line from the WASI arguments (argv[1..], joined). */
+ void __init wasm_setup_cmdline(void);
++void wasm_read_runtime_cmdline(char *out, size_t out_size);
+ /* Read the file "initrd" of a preopened directory, if any (CONFIG_BLK_DEV_INITRD). */
+ void __init wasm_load_initrd(void);
+ 
+@@ -128,6 +129,47 @@ void wasm_stack_drop(struct task_struct *task)
  long kw_host_call(long (*fn)(void *), void *arg);
  #endif
  
@@ -238,6 +337,25 @@ index ea9f8e38f..61689c099 100644
  }
  #endif
  
+diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
+index 0d3f229c3..eb3612eaf 100644
+--- a/arch/wasm/kernel/park.c
++++ b/arch/wasm/kernel/park.c
+@@ -1210,6 +1210,14 @@ void kw_park_request(void)
+ 	wake_up(&kw_park_wait);
+ }
+ 
++void kw_park_request_snapshot(bool drop_caches)
++{
++	WRITE_ONCE(kw_park_snap_req, 1);
++	if (drop_caches)
++		WRITE_ONCE(kw_park_drop_req, 1);
++	kw_park_request();
++}
++
+ static int kw_park_show(struct seq_file *m, void *v)
+ {
+ 	seq_printf(m, "requests %u done %u result %d users %u kthreads %u us %llu blocker %s free %lu drop %llu wiped %u\n",
 diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 index 61e5982ca..953a5d52f 100644
 --- a/arch/wasm/kernel/process.c
@@ -491,7 +609,7 @@ index 27ec80cf3..09d0d0787 100644
  	ce->irq = WASM_IRQ_TIMER;
  	clockevents_config_and_register(ce, NSEC_PER_SEC, 1000, ULONG_MAX);
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
-index ac050f949..80b2032a9 100644
+index ac050f949..11bf2e1bc 100644
 --- a/arch/wasm/kernel/unikernel.c
 +++ b/arch/wasm/kernel/unikernel.c
 @@ -1,20 +1,24 @@
@@ -526,7 +644,7 @@ index ac050f949..80b2032a9 100644
  #include <linux/init.h>
  #include <linux/kthread.h>
  #include <linux/list.h>
-@@ -22,21 +26,27 @@
+@@ -22,32 +26,61 @@
  #include <linux/mman.h>
  #include <linux/mutex.h>
  #include <linux/net.h>
@@ -554,7 +672,12 @@ index ac050f949..80b2032a9 100644
  #include <asm/irq.h>
  #include <asm/processor.h>
  #include <asm/ptrace.h>
-@@ -46,8 +56,28 @@
+ #include <asm/syscall.h>
+ #include <asm/unikernel.h>
+ #include <asm/unistd.h>
++#include <linux/kw_park.h>
++#include <linux/delay.h>
++#include <asm/park.h>
  #include <asm/wasm.h>
  
  extern void * const sys_call_table[];
@@ -584,7 +707,7 @@ index ac050f949..80b2032a9 100644
  int __weak kw_unikernel_entry(int argc, char **argv, char **envp)
  {
  	pr_info("unkernel: no application linked (weak kw_unikernel_entry)\n");
-@@ -59,10 +89,100 @@ long kw_uk_trampoline(long (*fn)(void *), void *arg)
+@@ -59,10 +92,100 @@ long kw_uk_trampoline(long (*fn)(void *), void *arg)
  	return fn(arg);
  }
  
@@ -617,7 +740,7 @@ index ac050f949..80b2032a9 100644
 +static unsigned long uk_brk_base __section(".uk.user.bss");
 +static unsigned long uk_brk_cur __section(".uk.user.bss");
 +static unsigned long uk_brk_end __section(".uk.user.bss");
-+
+ 
 +static void uk_priv_init(void)
 +{
 +	if (kw_uk_cow_heap_start && kw_uk_cow_heap_end > kw_uk_cow_heap_start) {
@@ -649,7 +772,7 @@ index ac050f949..80b2032a9 100644
 +			return (void *)addr;
 +		}
 +	}
- 
++
 +	if (uk_priv_cur && size <= uk_priv_end - uk_priv_cur) {
 +		unsigned long addr = uk_priv_cur;
 +		uk_priv_cur += size;
@@ -686,7 +809,7 @@ index ac050f949..80b2032a9 100644
  struct uk_alloc {
  	struct list_head list;
  	void *addr;
-@@ -75,7 +195,6 @@ static LIST_HEAD(uk_alloc_list);
+@@ -75,7 +198,6 @@ static LIST_HEAD(uk_alloc_list);
  
  static void *uk_alloc_pages_raw(size_t size, bool *exact_out)
  {
@@ -694,7 +817,7 @@ index ac050f949..80b2032a9 100644
  	size_t max_exact = (size_t)PAGE_SIZE << MAX_PAGE_ORDER;
  
  	if (size <= max_exact) {
-@@ -97,6 +216,65 @@ static void uk_free_pages_raw(void *addr, size_t size, bool exact)
+@@ -97,6 +219,65 @@ static void uk_free_pages_raw(void *addr, size_t size, bool exact)
  		vfree(addr);
  }
  
@@ -760,7 +883,7 @@ index ac050f949..80b2032a9 100644
  static long uk_sys_mmap(unsigned long addr, unsigned long len,
  			unsigned long prot, unsigned long flags,
  			unsigned long fd, unsigned long off)
-@@ -105,20 +283,54 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+@@ -105,20 +286,54 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
  	bool exact = false;
  	void *ptr;
  
@@ -818,7 +941,7 @@ index ac050f949..80b2032a9 100644
  	ptr = uk_alloc_pages_raw(len, &exact);
  	if (!ptr)
  		return -ENOMEM;
-@@ -126,7 +338,6 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+@@ -126,7 +341,6 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
  	if (!(flags & MAP_ANONYMOUS) && (long)fd >= 0) {
  		struct file *f = fget(fd);
  		loff_t pos = off;
@@ -826,7 +949,7 @@ index ac050f949..80b2032a9 100644
  		if (!f) {
  			uk_free_pages_raw(ptr, len, exact);
  			return -EBADF;
-@@ -158,9 +369,16 @@ static long uk_sys_munmap(unsigned long addr, unsigned long len)
+@@ -158,9 +372,16 @@ static long uk_sys_munmap(unsigned long addr, unsigned long len)
  	size_t free_size = 0;
  	bool free_exact = false;
  
@@ -844,7 +967,7 @@ index ac050f949..80b2032a9 100644
  
  	mutex_lock(&uk_alloc_lock);
  	list_for_each_entry_safe(rec, tmp, &uk_alloc_list, list) {
-@@ -203,47 +421,31 @@ static long uk_sys_mremap(unsigned long old_addr, unsigned long old_len,
+@@ -203,47 +424,31 @@ static long uk_sys_mremap(unsigned long old_addr, unsigned long old_len,
  	return new_addr;
  }
  
@@ -907,7 +1030,7 @@ index ac050f949..80b2032a9 100644
  
  struct uk_futex_bucket {
  	spinlock_t lock;
-@@ -269,7 +471,6 @@ static void uk_futex_init_once(void)
+@@ -269,7 +474,6 @@ static void uk_futex_init_once(void)
  static struct uk_futex_bucket *uk_futex_bucket_for(const void *uaddr)
  {
  	unsigned long h = ((unsigned long)uaddr >> 2) ^ ((unsigned long)uaddr >> 10);
@@ -915,7 +1038,7 @@ index ac050f949..80b2032a9 100644
  	return &uk_futex_table[h & (UK_FUTEX_BUCKETS - 1)];
  }
  
-@@ -378,9 +579,8 @@ static long uk_sys_futex(u32 *uaddr, int op, u32 val,
+@@ -378,9 +582,8 @@ static long uk_sys_futex(u32 *uaddr, int op, u32 val,
  }
  
  /* -------------------------------------------------------------------------
@@ -926,7 +1049,7 @@ index ac050f949..80b2032a9 100644
  unsigned long kw_uk_current_tls;
  
  unsigned long kw_uk_tls_get(void)
-@@ -400,6 +600,193 @@ void kw_uk_poll(void)
+@@ -400,6 +603,193 @@ void kw_uk_poll(void)
  	cond_resched();
  }
  
@@ -1120,7 +1243,7 @@ index ac050f949..80b2032a9 100644
  void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size)
  {
  	if (current->thread.uk_clear_child_tid) {
-@@ -412,9 +799,10 @@ void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size)
+@@ -412,9 +802,10 @@ void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size)
  		uk_sys_munmap((unsigned long)unmap_base, unmap_size);
  	if (current->thread.uk_stack) {
  		void *s = current->thread.uk_stack;
@@ -1132,7 +1255,7 @@ index ac050f949..80b2032a9 100644
  	}
  	kthread_exit(0);
  }
-@@ -453,7 +841,6 @@ static int uk_thread_entry(void *p)
+@@ -453,7 +844,6 @@ static int uk_thread_entry(void *p)
  
  	set_thread_flag(TIF_UNIKERNEL);
  	current->thread.uk_tls = ctx->tls;
@@ -1140,7 +1263,7 @@ index ac050f949..80b2032a9 100644
  	current->thread.uk_stack = ctx->owned_stack;
  	current->thread.uk_stack_size = ctx->owned_stack_size;
  	if ((ctx->flags & CLONE_CHILD_SETTID) && ctx->ctid)
-@@ -496,8 +883,9 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+@@ -496,8 +886,9 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
  		ctx->stack_top = stack;
  	} else {
  		size_t sz = 256UL << 10;
@@ -1152,7 +1275,7 @@ index ac050f949..80b2032a9 100644
  			kfree(ctx);
  			return -ENOMEM;
  		}
-@@ -507,10 +895,10 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+@@ -507,10 +898,10 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
  	}
  
  	kargs.fn_arg = ctx;
@@ -1165,7 +1288,7 @@ index ac050f949..80b2032a9 100644
  		kfree(ctx);
  		return tid;
  	}
-@@ -520,79 +908,981 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+@@ -520,79 +911,981 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
  }
  
  /* -------------------------------------------------------------------------
@@ -1368,8 +1491,8 @@ index ac050f949..80b2032a9 100644
 -		   long a3, long a4, long a5)
 +static long uk_call_linux(long nr, long a0, long a1, long a2,
 +			  long a3, long a4, long a5)
-+{
-+	struct pt_regs regs;
+ {
+ 	struct pt_regs regs;
 +
 +	regs.orig_x0 = (u64)a0;
 +	regs.user.x[0] = (u64)a0;
@@ -1666,9 +1789,9 @@ index ac050f949..80b2032a9 100644
 +};
 +
 +static long uk_syscall_body(void *arg)
- {
++{
 +	struct uk_syscall_args *u = arg;
- 	struct pt_regs regs;
++	struct pt_regs regs;
 +	long nr = u->nr;
  	long ret;
  
@@ -2184,7 +2307,7 @@ index ac050f949..80b2032a9 100644
  static void uk_setup_fs(void)
  {
  	kw_uk_syscall(__NR_mkdirat, AT_FDCWD, (long)"/dev", 0755, 0, 0, 0);
-@@ -641,43 +1931,9 @@ static void uk_set_ipv4(int sfd, const char *ifname, u32 ip_be, u32 mask_be)
+@@ -641,43 +1934,9 @@ static void uk_set_ipv4(int sfd, const char *ifname, u32 ip_be, u32 mask_be)
  static void uk_setup_net(void)
  {
  	int sfd = (int)kw_uk_syscall(__NR_socket, AF_INET, SOCK_DGRAM, 0, 0, 0, 0);
@@ -2228,7 +2351,7 @@ index ac050f949..80b2032a9 100644
  	kw_uk_syscall(__NR_close, sfd, 0, 0, 0, 0, 0);
  }
  #else
-@@ -696,14 +1952,12 @@ struct uk_main_ctx {
+@@ -696,14 +1955,12 @@ struct uk_main_ctx {
  static long uk_run_main(void *p)
  {
  	struct uk_main_ctx *c = p;
@@ -2244,7 +2367,14 @@ index ac050f949..80b2032a9 100644
  
  	while (*s == ' ' || *s == '\t')
  		s++;
-@@ -739,7 +1993,7 @@ int kw_unikernel_exec(void)
+@@ -733,31 +1990,57 @@ static char *uk_next_tok(char **p)
+ 	return start;
+ }
+ 
+-int kw_unikernel_exec(void)
++static int kw_unikernel_after_snap(void *from_snap)
+ {
+ 	static char cmd_buf[COMMAND_LINE_SIZE];
  	static char *argv_buf[UK_MAX_ARGS + 1];
  	static char *envp_buf[UK_MAX_ENV + 4];
  	int argc = 0, envc = 0;
@@ -2253,18 +2383,25 @@ index ac050f949..80b2032a9 100644
  	char *p, *tok;
  	bool after_sep = false;
  	void *stack;
-@@ -747,13 +2001,34 @@ int kw_unikernel_exec(void)
+ 	struct uk_main_ctx ctx;
  	long rc;
  
- 	uk_futex_init_once();
-+#ifdef CONFIG_SMP
-+	{
-+		extern void rcu_expedite_gp(void);
-+		rcu_expedite_gp();
+-	uk_futex_init_once();
+-	set_thread_flag(TIF_UNIKERNEL);
++	if (from_snap) {
++#ifdef CONFIG_BLK_DEV_KWDAX
++		extern void kwdax_probe_after_restore(void);
++		kwdax_probe_after_restore();
++#endif
++#ifdef CONFIG_BLK_DEV_KWBLK
++		extern void kwblk_probe_after_restore(void);
++		kwblk_probe_after_restore();
++#endif
 +	}
-+	uk_reap_wq = alloc_workqueue("uk_reap", WQ_PERCPU, 1);
-+	set_cpus_allowed_ptr(current, cpumask_of(0));
-+
+ 
+-	uk_setup_fs();
+-	uk_setup_net();
++#ifdef CONFIG_SMP
 +	/* Activate hardware MAP_PRIVATE COW over [__uk_cow_start, kw_uk_cow_heap_end)
 +	 * BEFORE userland runs or forks! Everything outside stays MAP_SHARED. */
 +	if (kw_uk_cow_heap_end > kw_uk_cow_heap_start) {
@@ -2277,11 +2414,8 @@ index ac050f949..80b2032a9 100644
 +#endif
 +	uk_priv_init();
 +
- 	set_thread_flag(TIF_UNIKERNEL);
++	set_thread_flag(TIF_UNIKERNEL);
 +	current->flags &= ~PF_KTHREAD;
- 
- 	uk_setup_fs();
- 	uk_setup_net();
  
 -	argv_buf[argc++] = "unikernel";
 -	envp_buf[envc++] = "PATH=/bin:/usr/bin";
@@ -2290,7 +2424,17 @@ index ac050f949..80b2032a9 100644
  	envp_buf[envc++] = "HOME=/";
  	envp_buf[envc++] = "TERM=xterm-256color";
  
-@@ -779,7 +2054,9 @@ int kw_unikernel_exec(void)
+-	strscpy(cmd_buf, saved_command_line ? saved_command_line : "", sizeof(cmd_buf));
++	cmd_buf[0] = '\0';
++	if (from_snap)
++		wasm_read_runtime_cmdline(cmd_buf, sizeof(cmd_buf));
++	if (!cmd_buf[0])
++		strscpy(cmd_buf, saved_command_line ? saved_command_line : "", sizeof(cmd_buf));
++
+ 	p = cmd_buf;
+ 	while ((tok = uk_next_tok(&p)) != NULL) {
+ 		if (!after_sep) {
+@@ -779,7 +2062,9 @@ int kw_unikernel_exec(void)
  	argv_buf[argc] = NULL;
  	envp_buf[envc] = NULL;
  
@@ -2301,7 +2445,7 @@ index ac050f949..80b2032a9 100644
  	if (!stack)
  		panic("unkernel: failed to allocate %zu KiB user stack", stack_kb);
  
-@@ -789,9 +2066,18 @@ int kw_unikernel_exec(void)
+@@ -789,9 +2074,47 @@ int kw_unikernel_exec(void)
  
  	rc = kw_uk_call_on_stack(uk_run_main, &ctx,
  				 ((unsigned long)stack + (stack_kb << 10)) & ~15UL);
@@ -2321,6 +2465,35 @@ index ac050f949..80b2032a9 100644
  	wasm_halt((int)(rc & 0xff));
  	return 0;
  }
++
++int kw_unikernel_exec(void)
++{
++	uk_futex_init_once();
++#ifdef CONFIG_SMP
++	{
++		extern void rcu_expedite_gp(void);
++		rcu_expedite_gp();
++	}
++	uk_reap_wq = alloc_workqueue("uk_reap", WQ_PERCPU, 1);
++	set_cpus_allowed_ptr(current, cpumask_of(0));
++#endif
++	set_thread_flag(TIF_UNIKERNEL);
++
++	uk_setup_fs();
++	uk_setup_net();
++
++#ifdef CONFIG_KW_PARK
++	if (saved_command_line && strstr(saved_command_line, "kw.snap=1")) {
++		current->flags |= PF_KTHREAD;
++		kw_park_request_snapshot(true);
++		while (!kw_park_pending())
++			schedule_timeout_idle(1);
++		kw_park_kthread(kw_unikernel_after_snap, (void *)1UL);
++	}
++#endif
++
++	return kw_unikernel_after_snap(NULL);
++}
 diff --git a/arch/wasm/kernel/vmlinux.lds.S b/arch/wasm/kernel/vmlinux.lds.S
 index 39c5a6eab..4f8f57ec9 100644
 --- a/arch/wasm/kernel/vmlinux.lds.S
@@ -2332,7 +2505,7 @@ index 39c5a6eab..4f8f57ec9 100644
 -jiffies = jiffies_64;
 +/* jiffies alias in timer.c */
 diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
-index 62c43ddb4..00c98692a 100644
+index 62c43ddb4..620b33338 100644
 --- a/arch/wasm/kernel/wasi.c
 +++ b/arch/wasm/kernel/wasi.c
 @@ -76,6 +76,13 @@ static bool wasi_low(const void *p, size_t len)
@@ -2349,6 +2522,46 @@ index 62c43ddb4..00c98692a 100644
  	if (wasi_clock_time_get(id, 1, wasi_ptr(&wasi_time)))
  		return 0;
  	return READ_ONCE(wasi_time);
+@@ -300,6 +307,39 @@ void __init wasm_setup_cmdline(void)
+ 			COMMAND_LINE_SIZE - 1);
+ }
+ 
++static char wasi_rt_argv_buf[4 * COMMAND_LINE_SIZE];
++static u32 wasi_rt_argv[64];
++static u32 wasi_rt_argc;
++static u32 wasi_rt_argv_size;
++
++void wasm_read_runtime_cmdline(char *out, size_t out_size)
++{
++	unsigned long lo = (unsigned long)wasi_rt_argv_buf;
++	unsigned long hi = lo + sizeof(wasi_rt_argv_buf);
++	size_t len = 0;
++	u32 i;
++
++	if (!out || !out_size)
++		return;
++	out[0] = '\0';
++	if (wasi_args_sizes_get(wasi_ptr(&wasi_rt_argc), wasi_ptr(&wasi_rt_argv_size)))
++		return;
++	if (wasi_rt_argc > ARRAY_SIZE(wasi_rt_argv) ||
++	    wasi_rt_argv_size > sizeof(wasi_rt_argv_buf))
++		return;
++	if (wasi_args_get(wasi_ptr(wasi_rt_argv), wasi_ptr(wasi_rt_argv_buf)))
++		return;
++	for (i = 1; i < wasi_rt_argc; i++) {
++		unsigned long arg = wasi_rt_argv[i];
++
++		if (arg < lo || arg >= hi)
++			continue;
++		len += scnprintf(out + len, out_size - len,
++				 "%s%.*s", len ? " " : "", (int)(hi - arg),
++				 (const char *)arg);
++	}
++}
++
+ #ifdef CONFIG_BLK_DEV_INITRD
+ /*
+  * The initrd is the file "initrd" in the first preopened directory (fd 3
 diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 index a703b6946..cb307568d 100644
 --- a/arch/wasm/mm/fault.c
@@ -2389,8 +2602,37 @@ index bbe614b16..56397648b 100644
  	struct kw_cpu *cpu = wasm_kw_cpu;
  
  	kw_cpu_init(cpu);
+diff --git a/drivers/block/kwblk.c b/drivers/block/kwblk.c
+index 5bb645ce9..b465e1862 100644
+--- a/drivers/block/kwblk.c
++++ b/drivers/block/kwblk.c
+@@ -370,6 +370,24 @@ static struct notifier_block kwblk_restore_nb = {
+ };
+ #endif
+ 
++void kwblk_probe_after_restore(void)
++{
++	struct kwblk_info info;
++	u32 i;
++
++	for (i = 0; i < KWBLK_MAX_DEVS; i++) {
++		if (kwblk_devs[i])
++			continue;
++		memset(&info, 0, sizeof(info));
++		if (wasm_driver_block_info(i, &info) < 0)
++			break;
++		if (!info.size)
++			continue;
++		if (!kwblk_add(i, &info))
++			kwblk_ndevs++;
++	}
++}
++
+ static int __init kwblk_init(void)
+ {
+ 	struct kwblk_info info;
 diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
-index 95fb31fda..7abb44c84 100644
+index 95fb31fda..1afe317ee 100644
 --- a/drivers/block/kwdax.c
 +++ b/drivers/block/kwdax.c
 @@ -8,12 +8,6 @@
@@ -2406,7 +2648,16 @@ index 95fb31fda..7abb44c84 100644
   */
  
  #include <linux/bio.h>
-@@ -40,7 +34,6 @@
+@@ -25,6 +19,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/ioport.h>
+ #include <linux/ktime.h>
++#include <linux/kw_park.h>
++#include <linux/notifier.h>
+ #include <linux/log2.h>
+ #include <linux/memremap.h>
+ #include <linux/mm.h>
+@@ -40,7 +36,6 @@
  #define KWDAX_MAX_DEVS		16
  #define KWDAX_MINORS		16
  
@@ -2414,7 +2665,7 @@ index 95fb31fda..7abb44c84 100644
  #define KWDAX_F_RO		(1U << 0)
  
  struct kwdax_info {
-@@ -57,7 +50,6 @@ struct kwdax_done {
+@@ -57,7 +52,6 @@ struct kwdax_done {
  	u32 pad;		/* 12 */
  } __packed;
  
@@ -2422,7 +2673,7 @@ index 95fb31fda..7abb44c84 100644
  int wasm_driver_dax_info(u32 idx, struct kwdax_info *info)
  	__unkernel_import(wasm_driver_dax_info);
  int wasm_driver_dax_commit(u32 idx, u64 tag)
-@@ -84,12 +76,10 @@ struct kwdax_dev {
+@@ -84,12 +78,10 @@ struct kwdax_dev {
  	void *kaddr;
  	struct dax_device *dax;
  	struct gendisk *disk;
@@ -2435,7 +2686,7 @@ index 95fb31fda..7abb44c84 100644
  	struct rw_semaphore copying;
  	struct work_struct resize_work;
  };
-@@ -98,7 +88,7 @@ static int kwdax_major;
+@@ -98,7 +90,7 @@ static int kwdax_major;
  static struct kwdax_dev *kwdax_devs[KWDAX_MAX_DEVS];
  static unsigned int kwdax_ndevs;
  
@@ -2444,7 +2695,7 @@ index 95fb31fda..7abb44c84 100644
  struct kwdax_info_call {
  	u32 idx;
  	struct kwdax_info *info;
-@@ -107,14 +97,12 @@ struct kwdax_info_call {
+@@ -107,14 +99,12 @@ struct kwdax_info_call {
  static long kwdax_info_cpu0(void *arg)
  {
  	struct kwdax_info_call *c = arg;
@@ -2459,7 +2710,7 @@ index 95fb31fda..7abb44c84 100644
  	return (int)kw_host_call(kwdax_info_cpu0, &c);
  }
  
-@@ -126,14 +114,12 @@ struct kwdax_commit_call {
+@@ -126,14 +116,12 @@ struct kwdax_commit_call {
  static long kwdax_commit_cpu0(void *arg)
  {
  	struct kwdax_commit_call *c = arg;
@@ -2474,7 +2725,7 @@ index 95fb31fda..7abb44c84 100644
  	return (int)kw_host_call(kwdax_commit_cpu0, &c);
  }
  
-@@ -147,14 +133,12 @@ struct kwdax_unmap_call {
+@@ -147,14 +135,12 @@ struct kwdax_unmap_call {
  static long kwdax_unmap_cpu0(void *arg)
  {
  	struct kwdax_unmap_call *c = arg;
@@ -2489,7 +2740,7 @@ index 95fb31fda..7abb44c84 100644
  	return (int)kw_host_call(kwdax_unmap_cpu0, &c);
  }
  #else
-@@ -202,14 +186,12 @@ static int kwdax_unmap_sync(struct kwdax_dev *kd, u64 off, u64 len)
+@@ -202,14 +188,12 @@ static int kwdax_unmap_sync(struct kwdax_dev *kd, u64 off, u64 len)
  	return w.status;
  }
  
@@ -2504,7 +2755,7 @@ index 95fb31fda..7abb44c84 100644
  static int kwdax_make_part(struct kwdax_dev *kd, unsigned int part)
  {
  	struct dev_pagemap *pgmap = &kd->parts[part];
-@@ -222,13 +204,11 @@ static int kwdax_make_part(struct kwdax_dev *kd, unsigned int part)
+@@ -222,13 +206,11 @@ static int kwdax_make_part(struct kwdax_dev *kd, unsigned int part)
  	if (IS_ERR(kaddr))
  		return PTR_ERR(kaddr);
  	WARN_ON_ONCE(kaddr != kd->kaddr + (pgmap->range.start - kd->phys));
@@ -2518,7 +2769,7 @@ index 95fb31fda..7abb44c84 100644
  static int kwdax_make_parts(struct kwdax_dev *kd, u64 offset, u64 len)
  {
  	unsigned int part = kwdax_part(kd, offset);
-@@ -291,6 +271,8 @@ static int kwdax_flush(struct kwdax_dev *kd)
+@@ -291,6 +273,8 @@ static int kwdax_flush(struct kwdax_dev *kd)
  {
  	int err;
  
@@ -2527,6 +2778,92 @@ index 95fb31fda..7abb44c84 100644
  	down_write(&kd->copying);
  	err = kwdax_commit_sync(kd);
  	up_write(&kd->copying);
+@@ -577,6 +561,9 @@ static int __init kwdax_add(u32 index, const struct kwdax_info *info)
+ 	WRITE_ONCE(kwdax_devs[index], kd);
+ 	schedule_work(&kd->resize_work);
+ 
++	if (saved_command_line && strstr(saved_command_line, "kw.snap=1"))
++		(void)kwdax_make_parts(kd, 0, min_t(u64, kd->disk_size, 1ULL << PA_SECTION_SHIFT));
++
+ 	pr_info("kwdax: %s: %llu MiB (window %llu MiB @ %#llx)%s\n",
+ 		kd->disk->disk_name, info->disk_size >> 20,
+ 		info->window_len >> 20, info->phys_base,
+@@ -611,6 +598,65 @@ void kwdax_sync_all(void)
+ 	}
+ }
+ 
++#ifdef CONFIG_KW_PARK
++static int kwdax_restore_notify(struct notifier_block *nb,
++				unsigned long action, void *data)
++{
++	struct kwdax_info info;
++	unsigned long lin = __builtin_wasm_memory_size(0) << 16;
++	u32 i;
++
++	if (lin > wasm_linear_end)
++		wasm_linear_end = lin;
++
++	for (i = 0; i < KWDAX_MAX_DEVS; i++) {
++		struct kwdax_dev *kd = READ_ONCE(kwdax_devs[i]);
++
++		if (!kd)
++			continue;
++		memset(&info, 0, sizeof(info));
++		if (wasm_driver_dax_info(i, &info) < 0 || !info.disk_size) {
++			kd->disk_size = 0;
++			set_capacity(kd->disk, 0);
++			continue;
++		}
++		if (info.phys_base == kd->phys && info.disk_size <= kd->window_len) {
++			kd->disk_size = info.disk_size;
++			kd->flags = info.flags;
++			set_disk_ro(kd->disk, !!(info.flags & KWDAX_F_RO));
++			set_capacity(kd->disk, kd->disk_size >> SECTOR_SHIFT);
++		}
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block kwdax_restore_nb = {
++	.notifier_call = kwdax_restore_notify,
++};
++#endif
++
++void kwdax_probe_after_restore(void)
++{
++	struct kwdax_info info;
++	unsigned long lin = __builtin_wasm_memory_size(0) << 16;
++	u32 i;
++
++	if (lin > wasm_linear_end)
++		wasm_linear_end = lin;
++
++	for (i = 0; i < KWDAX_MAX_DEVS; i++) {
++		if (READ_ONCE(kwdax_devs[i]))
++			continue;
++		memset(&info, 0, sizeof(info));
++		if (wasm_driver_dax_info(i, &info) < 0)
++			break;
++		if (!info.disk_size)
++			continue;
++		if (!kwdax_add(i, &info))
++			kwdax_ndevs++;
++	}
++}
++
+ static int __init kwdax_init(void)
+ {
+ 	struct kwdax_info info;
+@@ -636,6 +682,9 @@ static int __init kwdax_init(void)
+ 		if (!kwdax_add(i, &info))
+ 			kwdax_ndevs++;
+ 	}
++#ifdef CONFIG_KW_PARK
++	kw_park_register_restore_notifier(&kwdax_restore_nb);
++#endif
+ 	return 0;
+ }
+ device_initcall(kwdax_init);
 diff --git a/fs/eventpoll.c b/fs/eventpoll.c
 index c6e1d683e..63230a588 100644
 --- a/fs/eventpoll.c
@@ -2732,83 +3069,3 @@ index 4c088366a..531b6c4c3 100644
  	return len;
  }
  
-diff --git a/arch/wasm/configs/kw_unikernel_smp_defconfig b/arch/wasm/configs/kw_unikernel_smp_defconfig
-new file mode 100644
-index 000000000..94a623d87
---- /dev/null
-+++ b/arch/wasm/configs/kw_unikernel_smp_defconfig
-@@ -0,0 +1,74 @@
-+# rekernel: pure wasm64 SFI SMP + Process-Split COW fork() + XFS FS-DAX (zero ARM)
-+# CONFIG_LOCALVERSION_AUTO is not set
-+CONFIG_DEFAULT_HOSTNAME="rekernel"
-+CONFIG_SMP=y
-+CONFIG_NR_CPUS=32
-+CONFIG_HOTPLUG_CPU=y
-+CONFIG_KW_UNIKERNEL=y
-+CONFIG_SYSVIPC=y
-+CONFIG_POSIX_MQUEUE=y
-+CONFIG_SPARSEMEM=y
-+CONFIG_SPARSEMEM_MANUAL=y
-+CONFIG_MEMORY_HOTPLUG=y
-+CONFIG_MEMORY_HOTREMOVE=y
-+CONFIG_ZONE_DEVICE=y
-+CONFIG_FS_DAX=y
-+CONFIG_PAGE_BLOCK_MAX_ORDER=10
-+CONFIG_CONTIG_ALLOC=y
-+CONFIG_NO_HZ_IDLE=y
-+CONFIG_HIGH_RES_TIMERS=y
-+CONFIG_BLK_DEV_INITRD=y
-+# CONFIG_RD_BZIP2 is not set
-+# CONFIG_RD_LZMA is not set
-+# CONFIG_RD_XZ is not set
-+# CONFIG_RD_LZO is not set
-+# CONFIG_RD_LZ4 is not set
-+# CONFIG_RD_ZSTD is not set
-+CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
-+CONFIG_INIT_STACK_NONE=y
-+CONFIG_EXPERT=y
-+# CONFIG_KALLSYMS is not set
-+# CONFIG_IO_URING is not set
-+# CONFIG_BPF_SYSCALL is not set
-+# CONFIG_SWAP is not set
-+# CONFIG_COREDUMP is not set
-+# CONFIG_MODULES is not set
-+# CONFIG_BINFMT_ELF is not set
-+# CONFIG_BINFMT_SCRIPT is not set
-+# CONFIG_BINFMT_MISC is not set
-+CONFIG_NET=y
-+CONFIG_UNIX=y
-+CONFIG_INET=y
-+# CONFIG_IPV6 is not set
-+CONFIG_NETDEVICES=y
-+# CONFIG_ETHERNET is not set
-+# CONFIG_WLAN is not set
-+# CONFIG_WIRELESS is not set
-+CONFIG_KWNET=y
-+CONFIG_VSOCKETS=y
-+CONFIG_KWVSOCK=y
-+CONFIG_BLOCK=y
-+CONFIG_BLK_DEV=y
-+CONFIG_BLK_DEV_KWBLK=y
-+CONFIG_BLK_DEV_KWDAX=y
-+CONFIG_EXT4_FS=y
-+CONFIG_XFS_FS=y
-+CONFIG_XFS_POSIX_ACL=y
-+CONFIG_KWSHM=y
-+CONFIG_TTY=y
-+# CONFIG_VT is not set
-+# CONFIG_INPUT is not set
-+# CONFIG_HID_SUPPORT is not set
-+# CONFIG_USB_SUPPORT is not set
-+# CONFIG_SOUND is not set
-+CONFIG_HVC_WASM=y
-+# CONFIG_LEGACY_PTYS is not set
-+# CONFIG_HW_RANDOM is not set
-+CONFIG_PROC_FS=y
-+CONFIG_SYSFS=y
-+CONFIG_TMPFS=y
-+CONFIG_TMPFS_POSIX_ACL=y
-+CONFIG_DEVTMPFS=y
-+CONFIG_DEVTMPFS_MOUNT=y
-+CONFIG_PRINTK=y
-+CONFIG_FRAME_WARN=3072
