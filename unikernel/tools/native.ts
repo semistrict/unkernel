@@ -45,6 +45,8 @@ export interface NativeBuildOptions {
 	lib?: boolean;
 	/** Enable host C hardening flags (-fstack-protector-strong, -ftrivial-auto-var-init=zero). */
 	harden?: boolean;
+	/** Enable zero-copy memory64 DAX instrumentation (-DWASM_RT_DAX=1) for kwdax. */
+	dax?: boolean;
 	/** Keep temporary C/object build directory for inspection. */
 	keepTemp?: boolean;
 }
@@ -342,6 +344,9 @@ export async function buildNativeUnikernel(opts: NativeBuildOptions): Promise<Na
 			// Library mode: never install process-global signal handlers (safe for FSKit/Rust/Swift).
 			baseFlags.push("-DKW_W2C_LIB=1", "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1");
 		}
+		if (opts.dax) {
+			baseFlags.push("-DWASM_RT_DAX=1");
+		}
 		if (useSegue) {
 			baseFlags.push("-mfsgsbase", "-DWASM_RT_USE_SEGUE=1", "-DWASM_RT_SEGUE_FREE_SEGMENT=1");
 		}
@@ -468,6 +473,7 @@ Options:
   --lib                 Build a static C library (.a + unkernel_w2c.h) instead of a binary
   --harden              Enable host C hardening flags (default: on with --lib)
   --no-harden           Disable host C hardening flags
+  --dax                 Enable zero-copy memory64 DAX instrumentation (-DWASM_RT_DAX=1)
   --opt O0|O1|O2|O3     Host C compiler optimization level (default: O3)
   --march-native        Enable -march=native for peak host performance
   --shards N            Number of wasm2c C shards for parallel compile (default: auto)
@@ -505,6 +511,7 @@ export async function runNativeCli(argv: string[]): Promise<void> {
 	let simdeDir: string | undefined;
 	let lib = false;
 	let harden: boolean | undefined;
+	let dax = false;
 	let keepTemp = false;
 
 	for (let i = 0; i < argv.length; i++) {
@@ -517,6 +524,7 @@ export async function runNativeCli(argv: string[]): Promise<void> {
 		else if (a === "--lib") lib = true;
 		else if (a === "--harden") harden = true;
 		else if (a === "--no-harden") harden = false;
+		else if (a === "--dax") dax = true;
 		else if (a === "--opt") opt = next() as NativeBuildOptions["opt"];
 		else if (a === "--march-native") marchNative = true;
 		else if (a === "--shards") shards = Number(next());
@@ -542,7 +550,7 @@ export async function runNativeCli(argv: string[]): Promise<void> {
 	}
 
 	const res = await buildNativeUnikernel({
-		input, output, opt, marchNative, shards, jobs, segue, lto, pgoGenerate, pgoUse, extraCflags, cc, wasm2c, simdeDir, lib, harden, keepTemp,
+		input, output, opt, marchNative, shards, jobs, segue, lto, pgoGenerate, pgoUse, extraCflags, cc, wasm2c, simdeDir, lib, harden, dax, keepTemp,
 	});
 	const mib = (n: number) => `${(n / 1048576).toFixed(2)} MiB`;
 	console.log(

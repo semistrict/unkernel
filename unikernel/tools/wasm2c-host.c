@@ -227,6 +227,14 @@ struct kw_w2c_vm {
 	kw_w2c_blk_ops_t disks[KW_W2C_MAX_DISKS];
 	size_t num_disks;
 
+	/* DAX block devices (/dev/kwdax0 .. /dev/kwdax15) */
+	kw_w2c_dax_ops_t dax_devs[KW_W2C_MAX_DAX_DEVS];
+	size_t num_dax_devs;
+	uint64_t dax_total_bytes;
+	int dax_custom_mmap;
+	uint32_t dax_changed_mask;
+	pthread_mutex_t dax_mu;
+
 	/* AF_VSOCK (kwvsock) transport */
 	int vsock_enabled;
 	kw_w2c_vsock_ops_t vsock_ops;
@@ -270,10 +278,66 @@ static void init_wasm_rt_once(void) {
 
 /* ---- Linear memory helpers ---- */
 
-static inline uint8_t *mem_ptr(struct kw_w2c_vm *vm, uint64_t addr, size_t len) {
-	if (len > vm->env.mem.size || addr > vm->env.mem.size - len)
+static inline uint8_t *mem_ptr_rw(struct kw_w2c_vm *vm, uint64_t addr, size_t len, bool is_write) {
+	if (len <= vm->env.mem.size && addr <= vm->env.mem.size - len)
+		return vm->env.mem.data + addr;
+#ifdef WASM_RT_DAX
+	wasm_rt_memory_t *m = &vm->env.mem;
+	if (!m->dax_state_table || len > m->dax_total_size || addr > m->dax_total_size - len ||
+	    addr < m->dax_ram_limit || (is_write && m->dax_read_only))
 		wasm_rt_trap(WASM_RT_TRAP_OOB);
-	return vm->env.mem.data + addr;
+	if (len > 0) {
+		uint64_t dax_off = addr - m->dax_ram_limit;
+		uint64_t first_pfn = dax_off >> 12;
+		uint64_t last_pfn = (dax_off + len - 1) >> 12;
+		if (last_pfn >= (uint64_t)m->dax_state_table_len)
+			wasm_rt_trap(WASM_RT_TRAP_OOB);
+		for (uint64_t pfn = first_pfn; pfn <= last_pfn; pfn++) {
+			uint8_t st = __atomic_load_n(&m->dax_state_table[pfn], __ATOMIC_ACQUIRE);
+			if (st == 0) {
+				if (!m->dax_fault_cb)
+					wasm_rt_trap(WASM_RT_TRAP_OOB);
+				uint64_t foff = pfn << 12;
+				uint64_t rem = (dax_off + len) - foff;
+				uint32_t sz = rem > 65536u ? 65536u : (uint32_t)rem;
+				m->dax_fault_cb(m->dax_fault_ctx, foff, sz, is_write);
+				st = __atomic_load_n(&m->dax_state_table[pfn], __ATOMIC_ACQUIRE);
+				if (st == 0)
+					wasm_rt_trap(WASM_RT_TRAP_OOB);
+			}
+			if (is_write && st == 1) {
+				if (m->dax_fast_wp_dirty_list) {
+					uint8_t expected = 1;
+					if (__atomic_compare_exchange_n(&m->dax_state_table[pfn], &expected, 2,
+					                                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+						uint32_t idx = __atomic_fetch_add(m->dax_dirty_count, 1u, __ATOMIC_ACQ_REL);
+						if (idx < m->dax_dirty_cap)
+							m->dax_dirty_list[idx] = (uint32_t)pfn;
+					}
+				} else {
+					if (!m->dax_fault_cb)
+						wasm_rt_trap(WASM_RT_TRAP_OOB);
+					m->dax_fault_cb(m->dax_fault_ctx, pfn << 12, 4096u, true);
+					st = __atomic_load_n(&m->dax_state_table[pfn], __ATOMIC_ACQUIRE);
+					if (st != 2)
+						wasm_rt_trap(WASM_RT_TRAP_OOB);
+				}
+			}
+		}
+	}
+	return m->data + addr;
+#else
+	(void)is_write;
+	wasm_rt_trap(WASM_RT_TRAP_OOB);
+#endif
+}
+
+static inline uint8_t *mem_ptr(struct kw_w2c_vm *vm, uint64_t addr, size_t len) {
+	return mem_ptr_rw(vm, addr, len, true);
+}
+
+static inline const uint8_t *mem_ptr_ro(struct kw_w2c_vm *vm, uint64_t addr, size_t len) {
+	return mem_ptr_rw(vm, addr, len, false);
 }
 
 static inline void mem_write_u16(struct kw_w2c_vm *vm, uint64_t addr, uint16_t v) {
@@ -791,6 +855,11 @@ u32 w2c_wasi__snapshot__preview1_poll_oneoff(
 
 	int stdin_ready = 0;
 	if (!pending_irq && (has_stdin || (has_clock && wait_ns > 0) || !has_clock)) {
+		/* Opportunistically reclaim clean private DAX pages between idle guest turns. */
+		for (size_t i = 0; i < vm->num_dax_devs; i++) {
+			if (vm->dax_devs[i].maybe_reclaim)
+				vm->dax_devs[i].maybe_reclaim(vm->dax_devs[i].ctx, (uint32_t)i);
+		}
 		struct pollfd pfds[2];
 		nfds_t npfds = 0;
 		pfds[npfds].fd = vm->wake_pipe[0];
@@ -1014,8 +1083,8 @@ u32 w2c_unkernel_wasm_driver_vsock_send(struct w2c_unkernel *uk, u64 hdr_ptr, u6
 	struct kw_w2c_vm *vm = uk->vm;
 	if (!vm->vsock_enabled || !vm->vsock_ops.on_send)
 		return (u32)-KW_ENODEV;
-	const uint8_t *hdr = mem_ptr(vm, hdr_ptr, 44);
-	const uint8_t *data = len ? mem_ptr(vm, data_ptr, len) : NULL;
+	const uint8_t *hdr = mem_ptr_ro(vm, hdr_ptr, 44);
+	const uint8_t *data = len ? mem_ptr_ro(vm, data_ptr, len) : NULL;
 	int rc = vm->vsock_ops.on_send(vm->vsock_ops.ctx, hdr, data, len);
 	return (u32)rc;
 }
@@ -1060,6 +1129,66 @@ u32 w2c_unkernel_wasm_driver_vsock_recv(struct w2c_unkernel *uk, u64 buf_ptr, u3
 	}
 	free(pkt);
 	return n;
+}
+
+/* ---- kwdax: zero-copy memory64 DAX block devices (drivers/block/kwdax.c) ---- */
+
+u32 w2c_unkernel_wasm_driver_dax_info(struct w2c_unkernel *uk, u32 idx, u64 info_ptr) {
+	struct kw_w2c_vm *vm = uk->vm;
+	pthread_mutex_lock(&vm->dax_mu);
+	if (idx >= vm->num_dax_devs) {
+		pthread_mutex_unlock(&vm->dax_mu);
+		return (u32)-KW_ENODEV;
+	}
+	kw_w2c_dax_info_t info = vm->dax_devs[idx].info;
+	pthread_mutex_unlock(&vm->dax_mu);
+	if (info.page_size == 0)
+		info.page_size = (uint32_t)vm->page_size;
+	uint8_t *dst = mem_ptr(vm, info_ptr, 32);
+	memcpy(dst + 0, &info.phys_base, 8);
+	memcpy(dst + 8, &info.window_len, 8);
+	memcpy(dst + 16, &info.disk_size, 8);
+	memcpy(dst + 24, &info.page_size, 4);
+	memcpy(dst + 28, &info.flags, 4);
+	return 0;
+}
+
+u32 w2c_unkernel_wasm_driver_dax_commit(struct w2c_unkernel *uk, u32 idx, u64 tag) {
+	struct kw_w2c_vm *vm = uk->vm;
+	(void)tag;
+	if (idx >= vm->num_dax_devs)
+		return (u32)-KW_ENODEV;
+	if (vm->dax_devs[idx].info.flags & KW_W2C_DAX_F_RO)
+		return (u32)-KW_EROFS;
+	if (!vm->dax_devs[idx].commit)
+		return 0;
+	int rc = vm->dax_devs[idx].commit(vm->dax_devs[idx].ctx, idx);
+	return (u32)rc;
+}
+
+u32 w2c_unkernel_wasm_driver_dax_unmap(struct w2c_unkernel *uk, u32 idx, u64 off, u64 len, u64 tag) {
+	struct kw_w2c_vm *vm = uk->vm;
+	(void)tag;
+	if (idx >= vm->num_dax_devs)
+		return (u32)-KW_ENODEV;
+	if (vm->dax_devs[idx].info.flags & KW_W2C_DAX_F_RO)
+		return (u32)-KW_EROFS;
+	if (!vm->dax_devs[idx].unmap)
+		return 0;
+	int rc = vm->dax_devs[idx].unmap(vm->dax_devs[idx].ctx, idx, off, len);
+	return (u32)rc;
+}
+
+u32 w2c_unkernel_wasm_driver_dax_reap(struct w2c_unkernel *uk, u64 done_ptr) {
+	(void)uk;
+	(void)done_ptr;
+	/* All commit/unmap callbacks complete synchronously (return <= 0). */
+	return 0;
+}
+
+u32 w2c_unkernel_wasm_driver_dax_changed(struct w2c_unkernel *uk) {
+	struct kw_w2c_vm *vm = uk->vm;
+	return __atomic_exchange_n(&vm->dax_changed_mask, 0u, __ATOMIC_ACQ_REL);
 }
 
 /* ---- Optional SMP, JIT, and other host device stubs ---- */
@@ -1220,8 +1349,10 @@ kw_w2c_vm_t *kw_w2c_create(const kw_w2c_config_t *cfg) {
 	vm->wake_pipe[0] = -1;
 	vm->wake_pipe[1] = -1;
 	pthread_mutex_init(&vm->vsock_mu, NULL);
+	pthread_mutex_init(&vm->dax_mu, NULL);
 
 	if (pipe(vm->wake_pipe) != 0) {
+		pthread_mutex_destroy(&vm->dax_mu);
 		pthread_mutex_destroy(&vm->vsock_mu);
 		free(vm);
 		return NULL;
@@ -1253,6 +1384,15 @@ kw_w2c_vm_t *kw_w2c_create(const kw_w2c_config_t *cfg) {
 		vm->num_disks = n;
 	}
 
+	if (cfg && cfg->dax_devs && cfg->num_dax_devs > 0) {
+		size_t n = cfg->num_dax_devs > KW_W2C_MAX_DAX_DEVS ? KW_W2C_MAX_DAX_DEVS : cfg->num_dax_devs;
+		memcpy(vm->dax_devs, cfg->dax_devs, n * sizeof(kw_w2c_dax_ops_t));
+		vm->num_dax_devs = n;
+	}
+	if (cfg && cfg->dax_total_bytes > 0) {
+		vm->dax_total_bytes = cfg->dax_total_bytes;
+	}
+
 	if (cfg && cfg->vsock) {
 		vm->vsock_enabled = 1;
 		vm->vsock_ops = *cfg->vsock;
@@ -1268,7 +1408,49 @@ kw_w2c_vm_t *kw_w2c_create(const kw_w2c_config_t *cfg) {
 	vm->wasi_env.vm = vm;
 
 	u64 pages = (u64)vm->mem_mib * 16ULL;
-	wasm_rt_allocate_memory(&vm->env.mem, pages, pages, true, 65536);
+	u64 ram_bytes = pages * 65536ULL;
+	if (vm->dax_total_bytes > 0) {
+		if (vm->dax_total_bytes < ram_bytes || (vm->dax_total_bytes % vm->page_size) != 0) {
+			close(vm->wake_pipe[0]);
+			close(vm->wake_pipe[1]);
+			pthread_mutex_destroy(&vm->dax_mu);
+			pthread_mutex_destroy(&vm->vsock_mu);
+			free(vm);
+			return NULL;
+		}
+		int map_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+		map_flags |= MAP_NORESERVE;
+#endif
+		void *base = mmap(NULL, (size_t)vm->dax_total_bytes, PROT_NONE, map_flags, -1, 0);
+		if (base == MAP_FAILED) {
+			close(vm->wake_pipe[0]);
+			close(vm->wake_pipe[1]);
+			pthread_mutex_destroy(&vm->dax_mu);
+			pthread_mutex_destroy(&vm->vsock_mu);
+			free(vm);
+			return NULL;
+		}
+		if (mprotect(base, (size_t)ram_bytes, PROT_READ | PROT_WRITE) != 0) {
+			munmap(base, (size_t)vm->dax_total_bytes);
+			close(vm->wake_pipe[0]);
+			close(vm->wake_pipe[1]);
+			pthread_mutex_destroy(&vm->dax_mu);
+			pthread_mutex_destroy(&vm->vsock_mu);
+			free(vm);
+			return NULL;
+		}
+		memset(&vm->env.mem, 0, sizeof(vm->env.mem));
+		vm->env.mem.data = (uint8_t *)base;
+		vm->env.mem.page_size = 65536;
+		vm->env.mem.pages = pages;
+		vm->env.mem.max_pages = pages;
+		vm->env.mem.size = ram_bytes;
+		vm->env.mem.is64 = true;
+		vm->dax_custom_mmap = 1;
+	} else {
+		wasm_rt_allocate_memory(&vm->env.mem, pages, pages, true, 65536);
+	}
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
 	madvise(vm->env.mem.data, vm->env.mem.size, MADV_HUGEPAGE);
 #endif
@@ -1277,6 +1459,76 @@ kw_w2c_vm_t *kw_w2c_create(const kw_w2c_config_t *cfg) {
 	vm->instantiated = 1;
 	vm->irq_word_addr = (uint64_t)*w2c_uk_wasm_host_irqs(&vm->inst);
 	return vm;
+}
+
+uint8_t *kw_w2c_memory_data(kw_w2c_vm_t *vm, uint64_t *ram_bytes_out, uint64_t *total_bytes_out) {
+	if (!vm || !vm->env.mem.data)
+		return NULL;
+	if (ram_bytes_out)
+		*ram_bytes_out = vm->env.mem.size;
+	if (total_bytes_out)
+		*total_bytes_out = vm->dax_total_bytes ? vm->dax_total_bytes : vm->env.mem.size;
+	return vm->env.mem.data;
+}
+
+int kw_w2c_dax_attach(kw_w2c_vm_t *vm, const kw_w2c_dax_mem_cfg_t *cfg) {
+#ifdef WASM_RT_DAX
+	if (!vm || !cfg || !cfg->state_table || cfg->state_table_len == 0)
+		return -1;
+	uint64_t total = vm->dax_total_bytes ? vm->dax_total_bytes : vm->env.mem.size;
+	if (cfg->ram_limit != vm->env.mem.size || cfg->dax_total_size > total ||
+	    cfg->dax_total_size < cfg->ram_limit)
+		return -1;
+	vm->env.mem.dax_ram_limit = cfg->ram_limit;
+	vm->env.mem.dax_total_size = cfg->dax_total_size;
+	vm->env.mem.dax_state_table = cfg->state_table;
+	vm->env.mem.dax_state_table_len = cfg->state_table_len;
+	vm->env.mem.dax_dirty_list = cfg->dirty_list;
+	vm->env.mem.dax_dirty_count = cfg->dirty_count;
+	vm->env.mem.dax_dirty_cap = cfg->dirty_cap;
+	vm->env.mem.dax_fault_cb = cfg->fault_cb;
+	vm->env.mem.dax_fault_ctx = cfg->fault_ctx;
+	vm->env.mem.dax_fast_wp_dirty_list = cfg->fast_wp_dirty_list;
+	vm->env.mem.dax_read_only = cfg->read_only;
+	return 0;
+#else
+	(void)vm;
+	(void)cfg;
+	return -1;
+#endif
+}
+
+void kw_w2c_dax_detach(kw_w2c_vm_t *vm) {
+#ifdef WASM_RT_DAX
+	if (!vm)
+		return;
+	vm->env.mem.dax_state_table = NULL;
+	vm->env.mem.dax_state_table_len = 0;
+	vm->env.mem.dax_dirty_list = NULL;
+	vm->env.mem.dax_dirty_count = NULL;
+	vm->env.mem.dax_dirty_cap = 0;
+	vm->env.mem.dax_fault_cb = NULL;
+	vm->env.mem.dax_fault_ctx = NULL;
+	vm->env.mem.dax_ram_limit = 0;
+	vm->env.mem.dax_total_size = 0;
+#else
+	(void)vm;
+#endif
+}
+
+int kw_w2c_dax_set_disk_size(kw_w2c_vm_t *vm, uint32_t idx, uint64_t disk_size) {
+	if (!vm)
+		return -1;
+	pthread_mutex_lock(&vm->dax_mu);
+	if (idx >= vm->num_dax_devs || disk_size > vm->dax_devs[idx].info.window_len) {
+		pthread_mutex_unlock(&vm->dax_mu);
+		return -1;
+	}
+	vm->dax_devs[idx].info.disk_size = disk_size;
+	pthread_mutex_unlock(&vm->dax_mu);
+	__atomic_fetch_or(&vm->dax_changed_mask, 1u << idx, __ATOMIC_RELEASE);
+	kw_w2c_raise_irq(vm, KW_W2C_IRQ_DAX);
+	return 0;
 }
 
 int kw_w2c_run(kw_w2c_vm_t *vm) {
@@ -1322,7 +1574,14 @@ void kw_w2c_destroy(kw_w2c_vm_t *vm) {
 		wasm2c_uk_free(&vm->inst);
 		vm->instantiated = 0;
 	}
-	wasm_rt_free_memory(&vm->env.mem);
+	if (vm->dax_custom_mmap) {
+		if (vm->env.mem.data && vm->dax_total_bytes > 0)
+			munmap(vm->env.mem.data, (size_t)vm->dax_total_bytes);
+		vm->env.mem.data = NULL;
+		vm->env.mem.size = 0;
+	} else {
+		wasm_rt_free_memory(&vm->env.mem);
+	}
 	pthread_mutex_lock(&vm->vsock_mu);
 	struct vsock_pkt *p = vm->vsock_rx_head;
 	while (p) {
@@ -1332,6 +1591,7 @@ void kw_w2c_destroy(kw_w2c_vm_t *vm) {
 	}
 	vm->vsock_rx_head = vm->vsock_rx_tail = NULL;
 	pthread_mutex_unlock(&vm->vsock_mu);
+	pthread_mutex_destroy(&vm->dax_mu);
 	pthread_mutex_destroy(&vm->vsock_mu);
 	if (vm->wake_pipe[0] >= 0) close(vm->wake_pipe[0]);
 	if (vm->wake_pipe[1] >= 0) close(vm->wake_pipe[1]);
@@ -1560,9 +1820,15 @@ static void *vsock_fd_rx_loop(void *arg) {
 		}
 		if (read_all_fd(b->fd, pkt, total) != 0)
 			break;
-		if (kw_w2c_vsock_deliver(b->vm, pkt, total) != 0)
-			break;
+		/* Retry on transient RX queue backpressure until the guest drains or stops. */
+		while (kw_w2c_vsock_deliver(b->vm, pkt, total) != 0) {
+			if (__atomic_load_n(&b->vm->stop_requested, __ATOMIC_ACQUIRE))
+				goto rx_done;
+			struct timespec ts = { 0, 1000000L }; /* 1 ms */
+			nanosleep(&ts, NULL);
+		}
 	}
+rx_done:
 	free(pkt);
 	return NULL;
 }
