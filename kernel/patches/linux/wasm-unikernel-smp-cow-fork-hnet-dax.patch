@@ -615,7 +615,7 @@ index 27ec80cf3..09d0d0787 100644
  	ce->irq = WASM_IRQ_TIMER;
  	clockevents_config_and_register(ce, NSEC_PER_SEC, 1000, ULONG_MAX);
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
-index ac050f949..71c0a4058 100644
+index ac050f949..e8fef1b74 100644
 --- a/arch/wasm/kernel/unikernel.c
 +++ b/arch/wasm/kernel/unikernel.c
 @@ -1,20 +1,25 @@
@@ -1295,7 +1295,7 @@ index ac050f949..71c0a4058 100644
  		kfree(ctx);
  		return tid;
  	}
-@@ -520,79 +912,1245 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+@@ -520,79 +912,1249 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
  }
  
  /* -------------------------------------------------------------------------
@@ -1427,8 +1427,8 @@ index ac050f949..71c0a4058 100644
 + * Per-process tables live in .uk.user.bss (MAP_PRIVATE COW) so fork()
 + * inherits both guest FD mappings and host client FDs in 1:1 lockstep!
 + * ------------------------------------------------------------------------- */
-+#define UK_HNET_MAX_FDS 256
-+#define UK_HNET_MAX_EP  128
++#define UK_HNET_MAX_FDS 1024
++#define UK_HNET_MAX_EP  1024
 +
 +struct kw_hnet_cpu_state {
 +	u32 polling;
@@ -1616,6 +1616,10 @@ index ac050f949..71c0a4058 100644
 +	return (rc & 0x40000000) ? -EINPROGRESS : 0;
 +}
 +static struct uk_hnet_ep_entry uk_hnet_ep[UK_HNET_MAX_EP] __section(".uk.user.bss");
++static int uk_hnet_poll_hfds[UK_HNET_MAX_EP] __section(".uk.user.bss");
++static u32 uk_hnet_poll_evs[UK_HNET_MAX_EP] __section(".uk.user.bss");
++static u32 uk_hnet_poll_revs[UK_HNET_MAX_EP] __section(".uk.user.bss");
++static u64 uk_hnet_poll_datas[UK_HNET_MAX_EP] __section(".uk.user.bss");
 +static u32 uk_hnet_ep_hi __section(".uk.user.bss");
 +static u32 uk_hnet_guest_dirty __section(".uk.user.bss");
 +static s64 uk_hnet_seen_gen __section(".uk.user.bss");
@@ -1712,10 +1716,10 @@ index ac050f949..71c0a4058 100644
 +				int maxevents, int timeout_ms,
 +				long sigmask, long sigsetsize)
 +{
-+	int hfds[64];
-+	u32 evs[64];
-+	u32 revs[64];
-+	u64 datas[64];
++	int *hfds = uk_hnet_poll_hfds;
++	u32 *evs = uk_hnet_poll_evs;
++	u32 *revs = uk_hnet_poll_revs;
++	u64 *datas = uk_hnet_poll_datas;
 +	u32 n_hnet = 0;
 +	int i;
 +	u64 deadline_ns = 0;
@@ -1723,7 +1727,7 @@ index ac050f949..71c0a4058 100644
 +	if (maxevents <= 0 || !events)
 +		return uk_call_linux(__NR_epoll_pwait, epfd, (long)events, maxevents, timeout_ms, sigmask, sigsetsize);
 +
-+	for (i = 0; i < UK_HNET_MAX_EP && n_hnet < 64; i++) {
++	for (i = 0; i < (int)uk_hnet_ep_hi && n_hnet < UK_HNET_MAX_EP; i++) {
 +		if (uk_hnet_ep[i].used && uk_hnet_ep[i].epfd == epfd) {
 +			struct uk_hnet_fd *he = uk_hnet_get(uk_hnet_ep[i].fd);
 +			if (!he) {
@@ -2484,13 +2488,13 @@ index ac050f949..71c0a4058 100644
 +		    atomic64_read(&kw_hnet_guest_gen) == uk_hnet_seen_gen &&
 +		    !READ_ONCE(kw_hnet_cpu[cpu].guest_dirty) &&
 +		    !kw_irq_pending() && !need_resched() && !signal_pending(current)) {
-+			int hfds[16];
-+			u32 evs[16];
-+			u32 revs[16];
-+			u64 datas[16];
++			int *hfds = uk_hnet_poll_hfds;
++			u32 *evs = uk_hnet_poll_evs;
++			u32 *revs = uk_hnet_poll_revs;
++			u64 *datas = uk_hnet_poll_datas;
 +			u32 n_hnet = 0, i;
 +			int epfd = (int)a0;
-+			for (i = 0; i < uk_hnet_ep_hi && n_hnet < 16; i++) {
++			for (i = 0; i < uk_hnet_ep_hi && n_hnet < UK_HNET_MAX_EP; i++) {
 +				if (uk_hnet_ep[i].used && uk_hnet_ep[i].epfd == epfd) {
 +					struct uk_hnet_fd *he = uk_hnet_get(uk_hnet_ep[i].fd);
 +					if (he) {
@@ -2578,7 +2582,7 @@ index ac050f949..71c0a4058 100644
  static void uk_setup_fs(void)
  {
  	kw_uk_syscall(__NR_mkdirat, AT_FDCWD, (long)"/dev", 0755, 0, 0, 0);
-@@ -607,6 +2165,22 @@ static void uk_setup_fs(void)
+@@ -607,6 +2169,22 @@ static void uk_setup_fs(void)
  	kw_uk_syscall(__NR_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0, 0);
  	kw_uk_syscall(__NR_mount, (long)"tmpfs", (long)"/tmp", (long)"tmpfs", 0, 0, 0);
  	kw_uk_syscall(__NR_mount, (long)"tmpfs", (long)"/dev/shm", (long)"tmpfs", 0, 0, 0);
@@ -2601,7 +2605,7 @@ index ac050f949..71c0a4058 100644
  }
  
  #ifdef CONFIG_INET
-@@ -641,43 +2215,9 @@ static void uk_set_ipv4(int sfd, const char *ifname, u32 ip_be, u32 mask_be)
+@@ -641,43 +2219,9 @@ static void uk_set_ipv4(int sfd, const char *ifname, u32 ip_be, u32 mask_be)
  static void uk_setup_net(void)
  {
  	int sfd = (int)kw_uk_syscall(__NR_socket, AF_INET, SOCK_DGRAM, 0, 0, 0, 0);
@@ -2645,7 +2649,7 @@ index ac050f949..71c0a4058 100644
  	kw_uk_syscall(__NR_close, sfd, 0, 0, 0, 0, 0);
  }
  #else
-@@ -696,14 +2236,12 @@ struct uk_main_ctx {
+@@ -696,14 +2240,12 @@ struct uk_main_ctx {
  static long uk_run_main(void *p)
  {
  	struct uk_main_ctx *c = p;
@@ -2661,7 +2665,7 @@ index ac050f949..71c0a4058 100644
  
  	while (*s == ' ' || *s == '\t')
  		s++;
-@@ -733,31 +2271,57 @@ static char *uk_next_tok(char **p)
+@@ -733,31 +2275,57 @@ static char *uk_next_tok(char **p)
  	return start;
  }
  
@@ -2728,7 +2732,7 @@ index ac050f949..71c0a4058 100644
  	p = cmd_buf;
  	while ((tok = uk_next_tok(&p)) != NULL) {
  		if (!after_sep) {
-@@ -767,6 +2331,25 @@ int kw_unikernel_exec(void)
+@@ -767,6 +2335,25 @@ int kw_unikernel_exec(void)
  				envp_buf[envc++] = tok + 7;
  			} else if (strncmp(tok, "kw.argv0=", 9) == 0) {
  				argv_buf[0] = tok + 9;
@@ -2754,7 +2758,7 @@ index ac050f949..71c0a4058 100644
  			} else if (strncmp(tok, "kw.stack=", 9) == 0) {
  				unsigned long v = 0;
  				if (!kstrtoul(tok + 9, 10, &v) && v >= 64 && v <= 16384)
-@@ -779,7 +2362,9 @@ int kw_unikernel_exec(void)
+@@ -779,7 +2366,9 @@ int kw_unikernel_exec(void)
  	argv_buf[argc] = NULL;
  	envp_buf[envc] = NULL;
  
@@ -2765,7 +2769,7 @@ index ac050f949..71c0a4058 100644
  	if (!stack)
  		panic("unkernel: failed to allocate %zu KiB user stack", stack_kb);
  
-@@ -789,9 +2374,50 @@ int kw_unikernel_exec(void)
+@@ -789,9 +2378,50 @@ int kw_unikernel_exec(void)
  
  	rc = kw_uk_call_on_stack(uk_run_main, &ctx,
  				 ((unsigned long)stack + (stack_kb << 10)) & ~15UL);
