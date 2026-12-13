@@ -8,6 +8,8 @@ bpf-leave-arena-maps-out-with-a-flat-vmalloc.patch
 erofs-decompress-lz4-through-a-bounce-buffer-with-fl.patch
 mm-skip-folio_ref_add-of-zero-when-mapping-an-order-.patch
 mm-add-drop_caches-for-callers-in-the-kernel.patch
+mm-allow-MEMORY_HOTPLUG-with-SPARSEMEM-and-VMALLOC_F.patch
+xfs-support-VMALLOC_FLAT-buffers-and-Wasm-__this_add.patch
 bpf-add-BPF_CGDEV_ONLY-a-bpf-2-for-cgroup-device-fil.patch
 9p-add-metatimeout-a-time-limit-for-cached-dentries-.patch
 kthread-add-park-points-for-architectures-that-canno.patch
@@ -43,9 +45,9 @@ wasm-kwcam-a-V4L2-camera-fed-by-the-JavaScript-host.patch
 wasm-kwserial-serial-ports-of-the-JavaScript-host.patch
 wasm-kwbt-a-Bluetooth-HCI-transport-to-the-JavaScrip.patch
 wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
+wasm-kwdax-DAX-backed-block-devices-in-linear-memory.patch
 wasm-add-kw_defconfig.patch
 wasm-add-CONFIG_KW_UNIKERNEL-for-native-wasm64-unike.patch
 wasm-add-kw_unikernel_defconfig.patch
-xfs-avoid-computed-goto-in-__this_address-on-wasm.patch
 mm-vmalloc-flat-provide-find_vmap_area-stub.patch
 wasm-add-kw_fs_hardened_defconfig.patch

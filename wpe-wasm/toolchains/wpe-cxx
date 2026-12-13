@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Ramon Nogueira <ramon@echophase.com>
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SYSROOT="$ROOT/vendor/build/sysroot-wpe-wali64"
+WASI_SDK="$ROOT/vendor/toolchain/wasi-sdk"
+export PATH="/usr/bin:/bin"
+
+is_compile_only=0
+ARGS=()
+for a in "$@"; do
+	case "$a" in
+		-c|-S|-E|-M|-MM|--version|-v|-dM) is_compile_only=1; ARGS+=("$a") ;;
+		-pthread|-rdynamic|-fPIE|-fpie|-pie|-fvisibility=hidden|-fvisibility-inlines-hidden|-Wl,--as-needed|-Wl,--no-as-needed|-Wl,--start-group|-Wl,--end-group|-Wl,-Bsymbolic*|-Wl,--exclude-libs*|-Wl,-z,*|-Wl,--version-script*|-Wl,-soname,*|-Wl,--enable-new-dtags|-Wl,--disable-new-dtags|-Wl,--gc-sections|-Wl,--export-dynamic|-Wl,-rpath*|-Wl,--build-id*|-Wl,--no-undefined|-Wl,--undefined-version|-Wl,-O*) ;;
+		*) ARGS+=("$a") ;;
+	esac
+done
+
+BASE=(
+	--no-default-config
+	--target=wasm64-unknown-unknown
+	-fPIC
+	-D__linux=1 -D__linux__=1 -D__unix=1 -D__unix__=1
+	-matomics -mbulk-memory -msign-ext -mmutable-globals -mnontrapping-fptoint -msimd128
+	-nostdinc -nostdinc++
+	-isystem "$SYSROOT/include/c++/v1"
+	-isystem "$WASI_SDK/lib/clang/23/include"
+	-isystem "$SYSROOT/include"
+)
+
+if [ "$is_compile_only" -eq 1 ]; then
+	exec "$WASI_SDK/bin/clang++" "${BASE[@]}" "${ARGS[@]}"
+else
+	exec "$WASI_SDK/bin/clang++" "${BASE[@]}" \
+		-nostdlib \
+		-L"$SYSROOT/lib" \
+		-Wl,-mwasm64 \
+		-Wl,--shared-memory,--import-memory,--max-memory=4294967296 \
+		-Wl,-z,stack-size=8388608 \
+		-Wl,--wrap=__wali_startup \
+		"$SYSROOT/lib/crt1.o" \
+		"${ARGS[@]}" \
+		-lc++ -lc++abi -lc -lwasm64_rt_fix -lclang_rt.builtins
+fi

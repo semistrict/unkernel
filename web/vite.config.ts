@@ -48,7 +48,9 @@
 // Runtime settings (environment variables of the built Node server):
 //   PORT, HOST (NITRO_PORT, NITRO_HOST)  where it listens (default: port 3000, all interfaces)
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { copyFile, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -191,6 +193,10 @@ export default defineConfig({
 			async config(_, { command }) {
 				const wisp = (process.env.KW_WISP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp) } };
+			},
+			configureServer(server) {
+				// /_wali/epiphany/*: local wali64 GNOME Web (Epiphany) bundle and kwwasi helper for the launcher.
+				server.middlewares.use(serveWali);
 			},
 		},
 		// src/sdk.ts's kernelUrl and kernelSmpUrl, glUrl and vkShaderUrl, and
@@ -346,4 +352,79 @@ async function vercelImmutable(file: string): Promise<void> {
 	});
 	await writeFile(file, `${JSON.stringify(config, null, 2)}\n`);
 	console.log(`[kernel] ${path.relative(process.cwd(), file)}: /distros/ files immutable (hit phase)`);
+}
+
+const WALI_EPIPHANY_DIR = path.resolve(import.meta.dirname, "../vendor/build/epiphany-wali64-bundle");
+const WALI_EPIPHANY_FILES = ["kwwasi", "epiphany-shared.tar.zst"] as const;
+const waliHashCache = new Map<string, { sig: string; sha256: string; size: number }>();
+
+/**
+ * The dev server's /_wali/epiphany/<file>: serves the local wali64 GNOME Web
+ * bundle (vendor/build/epiphany-wali64-bundle/) and a lazily hashed
+ * manifest.json with isolation headers so the browser launcher can fetch and
+ * cache them directly.
+ */
+function serveWali(req: IncomingMessage, res: ServerResponse, next: () => void): void {
+	const url = (req.url ?? "").split("?")[0]!;
+	if (!url.startsWith("/_wali/epiphany/")) return next();
+	const name = url.slice("/_wali/epiphany/".length);
+	const isolation = {
+		"cross-origin-opener-policy": "same-origin",
+		"cross-origin-embedder-policy": "require-corp",
+		"cross-origin-resource-policy": "same-origin",
+	};
+	void (async () => {
+		if (name === "manifest.json") {
+			const entries: { name: string; sha256: string; size: number }[] = [];
+			for (const f of WALI_EPIPHANY_FILES) {
+				const full = path.join(WALI_EPIPHANY_DIR, f);
+				if (!existsSync(full)) {
+					res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...isolation });
+					return void res.end(`missing ${f} in ${WALI_EPIPHANY_DIR}\n`);
+				}
+				const st = await stat(full);
+				const sig = `${st.size}:${st.mtimeMs}`;
+				let hit = waliHashCache.get(f);
+				if (!hit || hit.sig !== sig) {
+					const h = createHash("sha256");
+					await new Promise<void>((resolve, reject) => {
+						const rs = createReadStream(full);
+						rs.on("data", (c) => h.update(c));
+						rs.on("end", () => resolve());
+						rs.on("error", reject);
+					});
+					hit = { sig, sha256: h.digest("hex"), size: st.size };
+					waliHashCache.set(f, hit);
+				}
+				entries.push({ name: f, sha256: hit.sha256, size: hit.size });
+			}
+			const body = JSON.stringify({ files: entries });
+			res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-cache", "content-length": String(Buffer.byteLength(body)), ...isolation });
+			return void res.end(body);
+		}
+		if (!(WALI_EPIPHANY_FILES as readonly string[]).includes(name)) {
+			res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...isolation });
+			return void res.end(`unknown wali asset: ${name}\n`);
+		}
+		const full = path.join(WALI_EPIPHANY_DIR, name);
+		if (!existsSync(full)) {
+			res.writeHead(404, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...isolation });
+			return void res.end(`missing ${name} in ${WALI_EPIPHANY_DIR}\n`);
+		}
+		const st = await stat(full);
+		const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+		const headers = { "content-type": "application/octet-stream", "cache-control": "no-cache", etag, ...isolation };
+		if (req.headers["if-none-match"] === etag) {
+			res.writeHead(304, headers);
+			return void res.end();
+		}
+		res.writeHead(200, { ...headers, "content-length": String(st.size) });
+		if (req.method === "HEAD") return void res.end();
+		const stream = createReadStream(full);
+		stream.on("error", () => res.destroy());
+		stream.pipe(res);
+	})().catch((e: unknown) => {
+		res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+		res.end(`${(e as Error).message}\n`);
+	});
 }
