@@ -3307,10 +3307,43 @@ index 2fc38bea6..662472939 100644
  EXPORT_SYMBOL_GPL(kthread_parkme);
  
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index 44d552eb7..a738a653b 100644
+index 44d552eb7..17f5ba89a 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -8808,8 +8808,12 @@ static void balance_push(struct rq *rq)
+@@ -2538,6 +2538,14 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
+ 	if (kthread_is_per_cpu(p))
+ 		return cpu_online(cpu);
+ 
++	/* Ephemeral COW-fork CPUs (> 0) are hot-unplugged when their forked
++	 * user process exits. Keep non-per-CPU kernel threads on CPU 0 so they
++	 * never acquire a Wasm stack on a secondary CPU about to go offline. */
++#if defined(CONFIG_KW_UNIKERNEL) && defined(CONFIG_HOTPLUG_CPU)
++	if (cpu > 0 && p->nr_cpus_allowed > 1)
++		return false;
++#endif
++
+ 	/* Regular kernel threads don't get to stay during offline. */
+ 	if (cpu_dying(cpu))
+ 		return false;
+@@ -3749,6 +3757,17 @@ static int select_fallback_rq(int cpu, struct task_struct *p)
+ 			}
+ 			fallthrough;
+ 		case possible:
++#if defined(CONFIG_ARCH_TASKS_STAY_ON_CPU) && defined(CONFIG_HOTPLUG_CPU)
++			if (is_migration_disabled(p) && !cpu_online(cpu)) {
++				scoped_guard (__task_rq_lock, p) {
++					struct rq *old_rq = task_rq(p);
++					if (old_rq->nr_pinned > 0)
++						old_rq->nr_pinned--;
++					p->migration_disabled = 0;
++					p->cpus_ptr = &p->cpus_mask;
++				}
++			}
++#endif
+ 			set_cpus_allowed_force(p, task_cpu_fallback_mask(p));
+ 			state = fail;
+ 			break;
+@@ -8808,8 +8827,12 @@ static void balance_push(struct rq *rq)
  		 * pinned and scheduled out tasks on the runqueue. They
  		 * need to leave the migrate disabled section first.
  		 */
@@ -3323,7 +3356,7 @@ index 44d552eb7..a738a653b 100644
  			raw_spin_rq_unlock(rq);
  			rcuwait_wake_up(&rq->hotplug_wait);
  			raw_spin_rq_lock(rq);
-@@ -8860,9 +8864,15 @@ static void balance_hotplug_wait(void)
+@@ -8860,9 +8883,15 @@ static void balance_hotplug_wait(void)
  {
  	struct rq *rq = this_rq();
  
@@ -3339,7 +3372,7 @@ index 44d552eb7..a738a653b 100644
  }
  
  #else /* !CONFIG_HOTPLUG_CPU: */
-@@ -9174,7 +9184,11 @@ int sched_cpu_dying(unsigned int cpu)
+@@ -9174,7 +9203,11 @@ int sched_cpu_dying(unsigned int cpu)
  
  	rq_lock_irqsave(rq, &rf);
  	update_rq_clock(rq);
