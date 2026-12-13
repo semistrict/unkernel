@@ -1,0 +1,2814 @@
+From: rekernel contributors <rekernel@semistrict.com>
+Subject: [PATCH] wasm: SMP COW fork, HOTPLUG_CPU, hnet, FS-DAX mmap, wasi_clock & jiffies alias for CONFIG_KW_UNIKERNEL
+
+Enables full Process-Split Wasm64 SFI SMP (`CONFIG_SMP` + `CONFIG_HOTPLUG_CPU`)
+with per-process COW userland globals, direct capability-only host TCP (`hnet`),
+zero-copy FS-DAX file `mmap` (`uk_dax_mmap_file`), lockless `kwdax_flush`,
+race-free stack-local `wasi_clock()`, true C symbol alias for `jiffies`, and
+`arch/wasm/configs/kw_unikernel_smp_defconfig`.
+---
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+index 6abe2db1b..bd96b3d4f 100644
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -44,9 +44,12 @@ config WASM
+ 	select VMALLOC_FLAT
+ 	select HAVE_ARCH_MMAP_RND_BITS
+ 	select LOCK_MM_AND_FIND_VMA
++	select ARCH_ENABLE_MEMORY_HOTPLUG
+ 	select GENERIC_SMP_IDLE_THREAD if SMP
+ 	select ARCH_USE_QUEUED_RWLOCKS if SMP
+ 	select ARCH_TASKS_STAY_ON_CPU if SMP
++	select HOTPLUG_CPU if SMP
++	select HOTPLUG_CPU if SMP
+ 
+ # arm64 ELF userspace runs on the kwemu software CPU with real page tables
+ # (fork, mmap, copy-on-write). The original linux-wasm NOMMU mode (programs
+@@ -96,9 +99,14 @@ config HZ
+ 	default 100
+ 
+ config NR_CPUS
+-	int "Maximum number of CPUs (2-32)" if SMP
+-	range 2 32 if SMP
+-	default 16 if SMP
++	int "Maximum number of CPUs (2-64)" if SMP
++	range 2 64 if SMP
++	default 32 if SMP
++
++config HOTPLUG_CPU
++	bool "Support for hot-pluggable CPUs"
++	depends on SMP
++	default y
+ 	default 1
+ 
+ config GENERIC_CSUM
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+index ea1bdd1f6..42be3d780 100644
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -59,6 +59,8 @@ struct thread_struct {
+ 	void *uk_stack;
+ 	size_t uk_stack_size;
+ 	int __user *uk_clear_child_tid;
++	int uk_fork_cpu;
++	unsigned int stack_gen;
+ #endif
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+diff --git a/arch/wasm/include/asm/smp.h b/arch/wasm/include/asm/smp.h
+index f7b216e4d..e4868c0b8 100644
+--- a/arch/wasm/include/asm/smp.h
++++ b/arch/wasm/include/asm/smp.h
+@@ -52,6 +52,11 @@ asmlinkage void __noreturn kw_secondary_restart(void);
+ void kw_stack_drops_reset(void);
+ /* ... and every other CPU's pending interrupts (irq.c). */
+ void kw_irq_words_reset(void);
++extern unsigned int kw_cpu_gen[NR_CPUS];
++#ifdef CONFIG_HOTPLUG_CPU
++int __cpu_disable(void);
++void __cpu_die(unsigned int cpu);
++#endif
+ #else
+ static inline void kw_smp_init_cpus(void)
+ {
+diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
+index 601264dff..b621215c1 100644
+--- a/arch/wasm/include/asm/thread_info.h
++++ b/arch/wasm/include/asm/thread_info.h
+@@ -12,7 +12,7 @@
+  * engine's own stack (one per task, switched with JSPI), so usage is modest,
+  * but the emulator and deep VFS paths share it: use 16 KiB.
+  */
+-#define THREAD_SIZE_ORDER	(2)
++#define THREAD_SIZE_ORDER	(3)
+ #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
+ #define THREAD_MASK		(~(THREAD_SIZE - 1))
+ 
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+index 3ed118139..9d22a64ec 100644
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -128,6 +128,47 @@ void wasm_stack_drop(struct task_struct *task)
+ long kw_host_call(long (*fn)(void *), void *arg);
+ #endif
+ 
++#ifdef CONFIG_KW_UNIKERNEL
++int wasm_uk_cow_init(unsigned long cow_start, unsigned long cow_size)
++	__unkernel_import(wasm_uk_cow_init);
++void *wasm_uk_fork(int child_cpu, struct task_struct *idle,
++		   struct task_struct *child, int *is_child_out)
++	__unkernel_import(wasm_uk_fork);
++void wasm_uk_cpu_dead(int cpu)
++	__unkernel_import(wasm_uk_cpu_dead);
++int wasm_uk_cpu_is_dead(int cpu)
++	__unkernel_import(wasm_uk_cpu_is_dead);
++#endif
++
++#ifdef CONFIG_KW_UNIKERNEL
++int wasm_uk_cow_init(unsigned long cow_start, unsigned long cow_size)
++	__unkernel_import(wasm_uk_cow_init);
++void *wasm_uk_fork(int child_cpu, struct task_struct *idle,
++		   struct task_struct *child, int *is_child_out)
++	__unkernel_import(wasm_uk_fork);
++void wasm_uk_cpu_dead(int cpu)
++	__unkernel_import(wasm_uk_cpu_dead);
++int wasm_uk_cpu_is_dead(int cpu)
++	__unkernel_import(wasm_uk_cpu_is_dead);
++int wasm_hnet_claim_port(unsigned int guest_port)
++	__unkernel_import(wasm_hnet_claim_port);
++int wasm_hnet_accept(int listen_hfd, void *peer_out, unsigned int nonblock)
++	__unkernel_import(wasm_hnet_accept);
++long wasm_hnet_recv(int hfd, void *buf, unsigned long len, unsigned int flags)
++	__unkernel_import(wasm_hnet_recv);
++long wasm_hnet_send(int hfd, const void *buf, unsigned long len, unsigned int flags)
++	__unkernel_import(wasm_hnet_send);
++int wasm_hnet_poll(const int *hfds, const unsigned int *events,
++		   unsigned int *revents, unsigned int nfds, int timeout_ms)
++	__unkernel_import(wasm_hnet_poll);
++void wasm_hnet_wake(unsigned int cpu)
++	__unkernel_import(wasm_hnet_wake);
++int wasm_hnet_shutdown(int hfd, int how)
++	__unkernel_import(wasm_hnet_shutdown);
++int wasm_hnet_close(int hfd)
++	__unkernel_import(wasm_hnet_close);
++#endif
++
+ /* Bits set by the host in wasm_host_irqs (see irq.h). */
+ extern u32 wasm_host_irqs;
+ 
+diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
+index 615a8e1f3..d235827d0 100644
+--- a/arch/wasm/kernel/entry.S
++++ b/arch/wasm/kernel/entry.S
+@@ -64,6 +64,32 @@ wasm_arch_switch:
+ 	local.get 5
+ 	end_function
+ 
++#ifdef CONFIG_KW_UNIKERNEL
++.functype wasm_uk_fork(i32, iLONG, iLONG, iLONG) -> (iLONG)
++.import_module wasm_uk_fork, unkernel
++.import_name wasm_uk_fork, wasm_uk_fork
++.globl wasm_arch_uk_fork
++wasm_arch_uk_fork:
++	.functype wasm_arch_uk_fork(i32, iLONG, iLONG, iLONG) -> (iLONG)
++	.local iLONG, iLONG /* 4: saved __stack_pointer, 5: prev */
++
++	global.get __stack_pointer
++	local.set 4
++
++	local.get 0
++	local.get 1
++	local.get 2
++	local.get 3
++	call wasm_uk_fork
++	local.set 5
++
++	local.get 4
++	global.set __stack_pointer
++
++	local.get 5
++	end_function
++#endif
++
+ #ifdef CONFIG_KW_PARK
+ /*
+  * kw_resume(): entry point of a restored snapshot, called by the host on a
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+index ea9f8e38f..61689c099 100644
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -50,6 +50,11 @@ u32 *kw_irq_word_of(int cpu)
+ 	return cpu ? &kw_irq_words[cpu].pending : &wasm_host_irqs;
+ }
+ 
++#ifdef CONFIG_KW_UNIKERNEL
++struct kw_hnet_cpu_state { u32 polling; u32 guest_dirty; u32 pad[30]; } __aligned(128);
++extern struct kw_hnet_cpu_state kw_hnet_cpu[NR_CPUS];
++#endif
++
+ void kw_irq_raise(int cpu, u32 bits)
+ {
+ 	u32 *word = kw_irq_word_of(cpu);
+@@ -57,6 +62,13 @@ void kw_irq_raise(int cpu, u32 bits)
+ 	atomic_or(bits, (atomic_t *)word);
+ 	/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */
+ 	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
++#ifdef CONFIG_KW_UNIKERNEL
++	if ((unsigned int)cpu < NR_CPUS) {
++		WRITE_ONCE(kw_hnet_cpu[cpu].guest_dirty, 1);
++		if (unlikely(READ_ONCE(kw_hnet_cpu[cpu].polling)))
++			wasm_hnet_wake((unsigned int)cpu);
++	}
++#endif
+ }
+ 
+ /*
+@@ -258,17 +270,34 @@ static noinline void kw_resched_take_irqs(void)
+  */
+ #ifdef CONFIG_KW_UNIKERNEL
+ #include <asm/unikernel.h>
++static DEFINE_PER_CPU(unsigned int, kw_uk_poll_cnt);
++
+ void kw_poll_now(void)
+ {
+ 	u64 now;
+ 
+ 	if (irqs_disabled() || in_interrupt())
+ 		return;
++#ifdef CONFIG_SMP
++	if (unlikely(kw_irq_pending())) {
++		kw_resched_take_irqs();
++		now = wasm_cpu_clock_get_monotonic();
++		if (kw_irq_due_at(now))
++			kw_resched_take_irqs();
++		return;
++	}
++	if ((++(*this_cpu_ptr(&kw_uk_poll_cnt)) & 63U) != 0)
++		return;
++	now = wasm_cpu_clock_get_monotonic();
++	if (kw_irq_due_at(now))
++		kw_resched_take_irqs();
++#else
+ 	now = wasm_cpu_clock_get_monotonic();
+ 	if (kw_yield_due(now))
+ 		now = kw_yield_now();
+ 	if (kw_irq_due_at(now))
+ 		kw_resched_take_irqs();
++#endif
+ }
+ #endif
+ 
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+index 61e5982ca..953a5d52f 100644
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -173,7 +173,7 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ {
+ 	int is_new = 0;
+ 
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	int cpu = smp_processor_id();
+ 
+ 	kw_stack_drain();
+@@ -191,10 +191,12 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 			     next->thread.stack_cpu != cpu))
+ 			kw_stack_drop(next->thread.stack_cpu, next);
+ 		is_new = 1;
+-	} else if (unlikely(next->thread.stack_cpu != cpu)) {
+-		/* Moved while released: start it here, drop the old stack there. */
++	} else if (unlikely(next->thread.stack_cpu != cpu ||
++			    next->thread.stack_gen != kw_cpu_gen[cpu])) {
++		/* Moved while released, or CPU recycled into a fresh host process. */
+ 		WARN_ON_ONCE(!next->thread.movable && !next->thread.restart_fn);
+-		kw_stack_drop(next->thread.stack_cpu, next);
++		if (next->thread.stack_cpu != cpu)
++			kw_stack_drop(next->thread.stack_cpu, next);
+ 		if (next->thread.movable)
+ 			this_cpu_inc(kw_move_stats.moved);
+ 		else
+@@ -203,11 +205,13 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 	} else if (next->thread.movable) {
+ 		this_cpu_inc(kw_move_stats.resumed);
+ 	}
+-	if (is_new)
++	if (is_new) {
+ 		next->thread.stack_cpu = cpu;
++		next->thread.stack_gen = kw_cpu_gen[cpu];
++	}
+ #else
+-	if (task_thread_info(next)->flags & _TIF_NEVER_RUN) {
+-		task_thread_info(next)->flags &= ~_TIF_NEVER_RUN;
++	if (test_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN)) {
++		clear_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN);
+ 		is_new = 1;
+ 	}
+ #endif
+@@ -226,7 +230,7 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ #endif
+ }
+ 
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ /*
+  * A kthread is about to sleep with nothing on its stack that it needs
+  * again (a new one waiting for its first wakeup, a park before its
+@@ -375,6 +379,9 @@ void arch_kthread_move(int cpu, int (*fn)(void *), void *arg)
+ 	}
+ 	p->thread.restart_fn = NULL;
+ }
++#elif defined(CONFIG_SMP)
++void kw_exit_to_user_schedule(void) { schedule(); }
++void kw_exit_to_user_move(void) {}
+ #endif
+ 
+ /*
+@@ -386,7 +393,7 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ {
+ 	struct pt_regs *regs = current_pt_regs();
+ 
+-#ifdef CONFIG_SMP
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	/* A parked task is still held here from before it parked (park.c). */
+ 	if (unlikely(READ_ONCE(current->thread.park_state) != KW_PARK_NONE))
+ 		kw_park_resume(prev);
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+index bc40a1b0d..8a957cd53 100644
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -73,6 +73,19 @@ void __init setup_arch(char **cmdline_p)
+ 
+ 	memblock_add(memory_start, memory_end - memory_start);
+ 	memblock_reserve(memory_start, kernel_end - memory_start);
++#ifdef CONFIG_KW_UNIKERNEL
++	{
++		extern unsigned long kw_uk_cow_heap_start, kw_uk_cow_heap_end;
++		unsigned long arena_base = ALIGN(kernel_end, 65536UL);
++		unsigned long avail = (memory_end > arena_base) ? (memory_end - arena_base) : 0;
++		unsigned long arena_sz = min_t(unsigned long, 192UL << 20, ALIGN_DOWN(avail / 2, 65536UL));
++		if (arena_sz >= (16UL << 20)) {
++			memblock_reserve(arena_base, arena_sz);
++			kw_uk_cow_heap_start = arena_base;
++			kw_uk_cow_heap_end = arena_base + arena_sz;
++		}
++	}
++#endif
+ #ifdef CONFIG_SMP
+ 	/*
+ 	 * With a shared memory the data segments are passive, and the start
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+index 1f8ba7268..bc8626602 100644
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -32,7 +32,16 @@
+ #include <asm/time.h>
+ #include <asm/wasm.h>
+ 
+-static DECLARE_COMPLETION(cpu_running);
++static struct completion kw_cpu_running[NR_CPUS];
++static atomic_t kw_fork_go[NR_CPUS];
++unsigned int kw_cpu_gen[NR_CPUS];
++
++void kw_fork_init_completion(unsigned int cpu)
++{
++	init_completion(&kw_cpu_running[cpu]);
++	atomic_set(&kw_fork_go[cpu], 0);
++	kw_cpu_gen[cpu]++;
++}
+ 
+ /*
+  * The other CPUs come up after boot, by default: a CPU's host thread takes
+@@ -71,6 +80,9 @@ early_param("kw.smp", kw_smp_param);
+ 
+ static void kw_smp_bringup_fn(struct work_struct *work)
+ {
++#ifdef CONFIG_KW_UNIKERNEL
++	return;
++#endif
+ 	unsigned int cpu;
+ 	int ret;
+ 
+@@ -143,12 +155,13 @@ void __init kw_smp_init_cpus(void)
+ 	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
+ 
+ 	for (cpu = 1; cpu < n; cpu++) {
+-		/* kwemu's state (KW_CPU_SIZE, 9 MiB) for each further CPU. */
++#ifndef CONFIG_KW_UNIKERNEL
+ 		kw_cpus[cpu] = memblock_alloc_raw(KW_CPU_SIZE, SMP_CACHE_BYTES);
+ 		if (!kw_cpus[cpu]) {
+ 			pr_warn("smp: no memory for CPU%d's kwemu state\n", cpu);
+ 			break;
+ 		}
++#endif
+ 		set_cpu_possible(cpu, true);
+ 		set_cpu_present(cpu, true);
+ 	}
+@@ -167,18 +180,27 @@ void __init smp_cpus_done(unsigned int max_cpus)
+ {
+ }
+ 
++int kw_fork_started_cpu = -1;
++
+ int __cpu_up(unsigned int cpu, struct task_struct *tidle)
+ {
+-	int ret;
++	int ret = 0;
+ 
+ 	tidle->thread_info.cpu = cpu;
+-	ret = wasm_cpu_start(cpu, tidle);
++	if (READ_ONCE(kw_fork_started_cpu) == (int)cpu) {
++		WRITE_ONCE(kw_fork_started_cpu, -1);
++		atomic_set_release(&kw_fork_go[cpu], 1);
++	} else {
++		init_completion(&kw_cpu_running[cpu]);
++		atomic_set_release(&kw_fork_go[cpu], 1);
++		ret = wasm_cpu_start(cpu, tidle);
++	}
+ 	if (ret) {
+ 		pr_crit("CPU%u: the host cannot start it (%d)\n", cpu, ret);
+ 		return ret;
+ 	}
+ 	/* The host starts a thread and instantiates the module: give it time. */
+-	wait_for_completion_timeout(&cpu_running, secs_to_jiffies(30));
++	wait_for_completion_timeout(&kw_cpu_running[cpu], secs_to_jiffies(30));
+ 	if (!cpu_online(cpu)) {
+ 		pr_crit("CPU%u: failed to come online\n", cpu);
+ 		return -EIO;
+@@ -198,9 +220,12 @@ asmlinkage void __noreturn kw_secondary_start(void)
+ 	struct mm_struct *mm = &init_mm;
+ 
+ 	kw_irq_word_set(kw_irq_word_of(cpu));
++	while (!atomic_read_acquire(&kw_fork_go[cpu]))
++		cpu_relax();
+ 	/* The idle task runs on this, the thread's first stack. */
+ 	current_thread_info()->flags &= ~_TIF_NEVER_RUN;
+ 	current->thread.stack_cpu = cpu;
++	current->thread.stack_gen = kw_cpu_gen[cpu];
+ 	kw_cpu_start();
+ 
+ 	mmgrab(mm);
+@@ -209,7 +234,7 @@ asmlinkage void __noreturn kw_secondary_start(void)
+ 	notify_cpu_starting(cpu);
+ 	kw_timer_start_cpu();
+ 	set_cpu_online(cpu, true);
+-	complete(&cpu_running);
++	complete(&kw_cpu_running[cpu]);
+ 
+ 	local_irq_enable();
+ 	cpu_startup_entry(CPUHP_AP_ONLINE_IDLE);
+@@ -312,3 +337,38 @@ void smp_send_stop(void)
+ 		pr_warn("smp: failed to stop secondary CPUs %*pbl\n",
+ 			cpumask_pr_args(cpu_online_mask));
+ }
++
++#ifdef CONFIG_HOTPLUG_CPU
++#include <linux/cpuhotplug.h>
++#include <linux/sched/hotplug.h>
++
++int __cpu_disable(void)
++{
++	unsigned int cpu = smp_processor_id();
++
++	set_cpu_online(cpu, false);
++	return 0;
++}
++
++void __cpu_die(unsigned int cpu)
++{
++	int tries = 200000;
++#ifdef CONFIG_KW_UNIKERNEL
++	while (tries-- > 0 && !wasm_uk_cpu_is_dead(cpu))
++		udelay(10);
++#endif
++}
++
++void __noreturn arch_cpu_idle_dead(void)
++{
++	unsigned int cpu = smp_processor_id();
++
++	idle_task_exit();
++	cpuhp_ap_report_dead();
++#ifdef CONFIG_KW_UNIKERNEL
++	wasm_uk_cpu_dead(cpu);
++#endif
++	for (;;)
++		;
++}
++#endif
+diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
+index 27ec80cf3..09d0d0787 100644
+--- a/arch/wasm/kernel/time.c
++++ b/arch/wasm/kernel/time.c
+@@ -88,6 +88,10 @@ void kw_timer_start_cpu(void)
+ {
+ 	struct clock_event_device *ce = this_cpu_ptr(&wasm_clockevent);
+ 
++	if (ce->cpumask) {
++		clockevents_unbind_device(ce, smp_processor_id());
++		*ce = (struct clock_event_device)WASM_CLOCKEVENT_INIT;
++	}
+ 	ce->cpumask = cpumask_of(smp_processor_id());
+ 	ce->irq = WASM_IRQ_TIMER;
+ 	clockevents_config_and_register(ce, NSEC_PER_SEC, 1000, ULONG_MAX);
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+index ac050f949..80b2032a9 100644
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -1,20 +1,24 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Native wasm64 unikernel support (CONFIG_KW_UNIKERNEL).
+- *
+- * Runs a wasm64 application linked directly into vmlinux inside PID 1 in the
+- * kernel linear address space (no kwemu, no page-table walks). Syscalls enter
+- * sys_call_table directly as native Wasm function calls; threads run as real
+- * Linux tasks on JSPI stacks with per-task TLS and linear-memory futexes.
++ * Native wasm64 unikernel support (CONFIG_KW_UNIKERNEL) with Process-Split
++ * Wasm64 SFI SMP + hardware MAP_PRIVATE COW fork().
+  */
+ 
++#include <linux/cpuhotplug.h>
++#include <linux/context_tracking.h>
++#include <linux/blkdev.h>
++#include <linux/dax.h>
++#include <linux/delay.h>
+ #include <linux/errno.h>
++#include <linux/fiemap.h>
+ #include <linux/file.h>
+ #include <linux/fs.h>
++#include <uapi/linux/eventpoll.h>
++#include <linux/fcntl.h>
+ #include <linux/futex.h>
+ #include <linux/hrtimer.h>
+-#include <linux/in.h>
+ #include <linux/if.h>
++#include <linux/in.h>
+ #include <linux/init.h>
+ #include <linux/kthread.h>
+ #include <linux/list.h>
+@@ -22,21 +26,27 @@
+ #include <linux/mman.h>
+ #include <linux/mutex.h>
+ #include <linux/net.h>
++#include <linux/poll.h>
+ #include <linux/printk.h>
++#include <linux/rcupdate.h>
+ #include <linux/route.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/task_stack.h>
++#include <linux/signal.h>
+ #include <linux/slab.h>
++#include <linux/smp.h>
+ #include <linux/sockios.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+ #include <linux/syscalls.h>
+ #include <linux/time64.h>
+ #include <linux/uaccess.h>
++#include <linux/uio.h>
+ #include <linux/vmalloc.h>
+ #include <linux/wait.h>
++#include <linux/workqueue.h>
+ #include <asm/irq.h>
+ #include <asm/processor.h>
+ #include <asm/ptrace.h>
+@@ -46,8 +56,28 @@
+ #include <asm/wasm.h>
+ 
+ extern void * const sys_call_table[];
++extern char __uk_cow_start[] __weak;
++extern struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu);
++extern void kw_uk_fork_wake(struct task_struct *p);
++extern pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu);
++extern void schedule_tail(struct task_struct *prev);
++extern void *wasm_arch_uk_fork(int child_cpu, struct task_struct *idle,
++			       struct task_struct *child, int *is_child_out);
++
++#ifdef CONFIG_SMP
++extern int kw_fork_started_cpu;
++extern int kw_uk_cpu_up_target(unsigned int cpu, enum cpuhp_state target);
++#ifdef CONFIG_HOTPLUG_CPU
++extern int kw_uk_cpu_down(unsigned int cpu);
++#endif
++extern void kw_fork_init_completion(unsigned int cpu);
++static DEFINE_MUTEX(uk_fork_bringup_lock);
++#endif
++
++/* Set by setup.c right after kernel_end (MAP_SHARED metadata read before COW init). */
++unsigned long kw_uk_cow_heap_start;
++unsigned long kw_uk_cow_heap_end;
+ 
+-/* Default weak entry if no application is linked into vmlinux. */
+ int __weak kw_unikernel_entry(int argc, char **argv, char **envp)
+ {
+ 	pr_info("unkernel: no application linked (weak kw_unikernel_entry)\n");
+@@ -59,10 +89,100 @@ long kw_uk_trampoline(long (*fn)(void *), void *arg)
+ 	return fn(arg);
+ }
+ 
++static inline unsigned long uk_kstack_top(void)
++{
++	return ((unsigned long)task_stack_page(current) + THREAD_SIZE - 64) & ~15UL;
++}
++
+ /* -------------------------------------------------------------------------
+- * Direct linear memory allocator for mmap / munmap / mremap / brk
++ * Per-process MAP_PRIVATE state (lives in .uk.user.bss -> COW on fork()!)
+  * ------------------------------------------------------------------------- */
++struct uk_sig_slot {
++	void (*handler)(int);
++	unsigned long flags;
++};
++
++struct uk_priv_node {
++	unsigned long addr;
++	unsigned long size;
++};
++
++#define UK_PRIV_MAX_FREES 512
++
++static struct uk_sig_slot uk_sigactions[65] __section(".uk.user.bss");
++static unsigned long uk_priv_cur __section(".uk.user.bss");
++static unsigned long uk_priv_end __section(".uk.user.bss");
++static struct uk_priv_node uk_priv_frees[UK_PRIV_MAX_FREES] __section(".uk.user.bss");
++static unsigned int uk_priv_free_cnt __section(".uk.user.bss");
++static unsigned long uk_brk_base __section(".uk.user.bss");
++static unsigned long uk_brk_cur __section(".uk.user.bss");
++static unsigned long uk_brk_end __section(".uk.user.bss");
++
++static void uk_priv_init(void)
++{
++	if (kw_uk_cow_heap_start && kw_uk_cow_heap_end > kw_uk_cow_heap_start) {
++		uk_priv_cur = kw_uk_cow_heap_start;
++		uk_priv_end = kw_uk_cow_heap_end;
++	}
++}
++
++static void *uk_priv_alloc(size_t size)
++{
++	unsigned int i;
++
++	size = PAGE_ALIGN(size);
++	if (!size)
++		return NULL;
++
++	/* First-fit from process-private free list (zero locks needed per-process,
++	 * though threads in one process share this space so keep it simple). */
++	for (i = 0; i < uk_priv_free_cnt; i++) {
++		if (uk_priv_frees[i].size >= size) {
++			unsigned long addr = uk_priv_frees[i].addr;
++			if (uk_priv_frees[i].size == size) {
++				uk_priv_frees[i] = uk_priv_frees[--uk_priv_free_cnt];
++			} else {
++				uk_priv_frees[i].addr += size;
++				uk_priv_frees[i].size -= size;
++			}
++			memset((void *)addr, 0, size);
++			return (void *)addr;
++		}
++	}
+ 
++	if (uk_priv_cur && size <= uk_priv_end - uk_priv_cur) {
++		unsigned long addr = uk_priv_cur;
++		uk_priv_cur += size;
++		memset((void *)addr, 0, size);
++		return (void *)addr;
++	}
++	return NULL;
++}
++
++static bool uk_priv_owns(unsigned long addr)
++{
++	return kw_uk_cow_heap_start && addr >= kw_uk_cow_heap_start && addr < kw_uk_cow_heap_end;
++}
++
++static void uk_priv_free(unsigned long addr, size_t size)
++{
++	size = PAGE_ALIGN(size);
++	if (!size || !uk_priv_owns(addr))
++		return;
++	if (addr + size == uk_priv_cur) {
++		uk_priv_cur = addr;
++		return;
++	}
++	if (uk_priv_free_cnt < UK_PRIV_MAX_FREES) {
++		uk_priv_frees[uk_priv_free_cnt].addr = addr;
++		uk_priv_frees[uk_priv_free_cnt].size = size;
++		uk_priv_free_cnt++;
++	}
++}
++
++/* -------------------------------------------------------------------------
++ * Shared linear memory allocator for MAP_SHARED mmap (Postgres shared_buffers!)
++ * ------------------------------------------------------------------------- */
+ struct uk_alloc {
+ 	struct list_head list;
+ 	void *addr;
+@@ -75,7 +195,6 @@ static LIST_HEAD(uk_alloc_list);
+ 
+ static void *uk_alloc_pages_raw(size_t size, bool *exact_out)
+ {
+-	/* With ARCH_FORCE_MAX_ORDER=14, MAX_PAGE_ORDER supports up to 64 MiB contiguous RAM. */
+ 	size_t max_exact = (size_t)PAGE_SIZE << MAX_PAGE_ORDER;
+ 
+ 	if (size <= max_exact) {
+@@ -97,6 +216,65 @@ static void uk_free_pages_raw(void *addr, size_t size, bool exact)
+ 		vfree(addr);
+ }
+ 
++#ifdef CONFIG_FS_DAX
++static void *uk_dax_mmap_file(struct file *f, unsigned long off, unsigned long len)
++{
++	struct inode *inode = file_inode(f);
++	struct block_device *bdev;
++	struct dax_device *dax_dev;
++	struct fiemap_extent_info fieinfo;
++	struct fiemap_extent ext;
++	u64 start_off = 0;
++	u64 phys_off;
++	pgoff_t pgoff;
++	long nr_pages, got;
++	void *kaddr = NULL;
++	int id, ret;
++
++	if (!inode || !IS_DAX(inode) || !inode->i_op || !inode->i_op->fiemap)
++		return NULL;
++	if (!inode->i_sb || !inode->i_sb->s_bdev)
++		return NULL;
++	bdev = inode->i_sb->s_bdev;
++
++	memset(&ext, 0, sizeof(ext));
++	memset(&fieinfo, 0, sizeof(fieinfo));
++	fieinfo.fi_flags = FIEMAP_FLAG_SYNC;
++	fieinfo.fi_extents_max = 1;
++	fieinfo.fi_extents_start = (struct fiemap_extent __user *)&ext;
++
++	ret = inode->i_op->fiemap(inode, &fieinfo, off, len);
++	if (ret || fieinfo.fi_extents_mapped < 1)
++		return NULL;
++	if (ext.fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC |
++			    FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_NOT_ALIGNED |
++			    FIEMAP_EXTENT_UNWRITTEN))
++		return NULL;
++	if (off < ext.fe_logical ||
++	    (off - ext.fe_logical) + len > ext.fe_length)
++		return NULL;
++
++	phys_off = ext.fe_physical + (off - ext.fe_logical);
++	if (offset_in_page(phys_off))
++		return NULL;
++
++	dax_dev = fs_dax_get_by_bdev(bdev, &start_off, NULL, NULL);
++	if (!dax_dev)
++		return NULL;
++
++	pgoff = (start_off + phys_off) >> PAGE_SHIFT;
++	nr_pages = len >> PAGE_SHIFT;
++	id = dax_read_lock();
++	got = dax_direct_access(dax_dev, pgoff, nr_pages, DAX_ACCESS, &kaddr, NULL);
++	dax_read_unlock(id);
++	fs_put_dax(dax_dev, NULL);
++
++	if (got < nr_pages || !kaddr)
++		return NULL;
++	return kaddr;
++}
++#endif
++
+ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 			unsigned long prot, unsigned long flags,
+ 			unsigned long fd, unsigned long off)
+@@ -105,20 +283,54 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 	bool exact = false;
+ 	void *ptr;
+ 
+-	(void)prot;
+ 	if (!len)
+ 		return -EINVAL;
+ 	len = PAGE_ALIGN(len);
+ 
+ 	if ((flags & MAP_FIXED) && addr) {
+-		if (addr < memory_start || addr > memory_end ||
+-		    len > memory_end - addr)
++		if (addr < memory_start || addr > memory_end || len > memory_end - addr)
+ 			return -ENOMEM;
+ 		if (flags & MAP_ANONYMOUS)
+ 			memset((void *)addr, 0, len);
+ 		return (long)addr;
+ 	}
+ 
++#ifdef CONFIG_FS_DAX
++	/* Zero-copy FS-DAX file mmap directly into the host MAP_SHARED window at >= 4 GiB.
++	 * Safe for MAP_SHARED (RO or RW) and read-only MAP_PRIVATE; writable MAP_PRIVATE
++	 * falls through to private copy so guest writes never mutate the backing file. */
++	if (!(flags & MAP_ANONYMOUS) && (long)fd >= 0 &&
++	    ((flags & MAP_SHARED) || !(prot & PROT_WRITE))) {
++		struct file *f = fget(fd);
++		void *kaddr;
++		if (!f)
++			return -EBADF;
++		kaddr = uk_dax_mmap_file(f, off, len);
++		fput(f);
++		if (kaddr)
++			return (long)kaddr;
++	}
++#else
++	(void)prot;
++#endif
++
++	if (!(flags & MAP_SHARED) && uk_priv_cur) {
++		ptr = uk_priv_alloc(len);
++		if (ptr) {
++			if (!(flags & MAP_ANONYMOUS) && (long)fd >= 0) {
++				struct file *f = fget(fd);
++				loff_t pos = off;
++				if (!f) {
++					uk_priv_free((unsigned long)ptr, len);
++					return -EBADF;
++				}
++				kernel_read(f, ptr, len, &pos);
++				fput(f);
++			}
++			return (long)ptr;
++		}
++	}
++
+ 	ptr = uk_alloc_pages_raw(len, &exact);
+ 	if (!ptr)
+ 		return -ENOMEM;
+@@ -126,7 +338,6 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 	if (!(flags & MAP_ANONYMOUS) && (long)fd >= 0) {
+ 		struct file *f = fget(fd);
+ 		loff_t pos = off;
+-
+ 		if (!f) {
+ 			uk_free_pages_raw(ptr, len, exact);
+ 			return -EBADF;
+@@ -158,9 +369,16 @@ static long uk_sys_munmap(unsigned long addr, unsigned long len)
+ 	size_t free_size = 0;
+ 	bool free_exact = false;
+ 
+-	(void)len;
+ 	if (!addr)
+ 		return 0;
++#ifdef CONFIG_BLK_DEV_KWDAX
++	if (addr >= memory_end)
++		return 0;
++#endif
++	if (uk_priv_owns(addr)) {
++		uk_priv_free(addr, len);
++		return 0;
++	}
+ 
+ 	mutex_lock(&uk_alloc_lock);
+ 	list_for_each_entry_safe(rec, tmp, &uk_alloc_list, list) {
+@@ -203,47 +421,31 @@ static long uk_sys_mremap(unsigned long old_addr, unsigned long old_len,
+ 	return new_addr;
+ }
+ 
+-static DEFINE_MUTEX(uk_brk_lock);
+-static unsigned long uk_brk_base;
+-static unsigned long uk_brk_cur;
+-static unsigned long uk_brk_end;
+-
+ static long uk_sys_brk(unsigned long new_brk)
+ {
+-	long ret;
+-
+-	mutex_lock(&uk_brk_lock);
+ 	if (!uk_brk_base) {
+-		size_t total = totalram_pages() << PAGE_SHIFT;
+-		size_t sz = min_t(size_t, 2UL << 20, PAGE_ALIGN(total / 8));
+-		void *p;
+-
+-		if (sz < (256UL << 10))
+-			sz = 256UL << 10;
+-		p = alloc_pages_exact(sz, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
+-		if (p) {
+-			uk_brk_base = (unsigned long)p;
+-			uk_brk_cur = uk_brk_base;
+-			uk_brk_end = uk_brk_base + sz;
++		size_t sz = 32UL << 20;
++		void *p = uk_priv_alloc(sz);
++		if (!p) {
++			bool exact = false;
++			sz = 2UL << 20;
++			p = uk_alloc_pages_raw(sz, &exact);
+ 		}
++		if (!p)
++			return -ENOMEM;
++		uk_brk_base = (unsigned long)p;
++		uk_brk_cur = uk_brk_base;
++		uk_brk_end = uk_brk_base + sz;
+ 	}
+-	if (!uk_brk_base) {
+-		ret = -ENOMEM;
+-	} else if (new_brk >= uk_brk_base && new_brk <= uk_brk_end) {
++	if (new_brk >= uk_brk_base && new_brk <= uk_brk_end)
+ 		uk_brk_cur = new_brk;
+-		ret = (long)uk_brk_cur;
+-	} else {
+-		ret = (long)uk_brk_cur;
+-	}
+-	mutex_unlock(&uk_brk_lock);
+-	return ret;
++	return (long)uk_brk_cur;
+ }
+ 
+ /* -------------------------------------------------------------------------
+- * Linear-address futex (no mm_struct required)
++ * Shared linear-address futex (works across threads AND forked processes!)
+  * ------------------------------------------------------------------------- */
+-
+-#define UK_FUTEX_BUCKETS 64
++#define UK_FUTEX_BUCKETS 128
+ 
+ struct uk_futex_bucket {
+ 	spinlock_t lock;
+@@ -269,7 +471,6 @@ static void uk_futex_init_once(void)
+ static struct uk_futex_bucket *uk_futex_bucket_for(const void *uaddr)
+ {
+ 	unsigned long h = ((unsigned long)uaddr >> 2) ^ ((unsigned long)uaddr >> 10);
+-
+ 	return &uk_futex_table[h & (UK_FUTEX_BUCKETS - 1)];
+ }
+ 
+@@ -378,9 +579,8 @@ static long uk_sys_futex(u32 *uaddr, int op, u32 val,
+ }
+ 
+ /* -------------------------------------------------------------------------
+- * Per-task TLS, thread spawning (kw_uk_clone), and safe thread exit
++ * Per-task SMP-safe TLS, CPU slot allocator, and hot-unplug reaper
+  * ------------------------------------------------------------------------- */
+-
+ unsigned long kw_uk_current_tls;
+ 
+ unsigned long kw_uk_tls_get(void)
+@@ -400,6 +600,193 @@ void kw_uk_poll(void)
+ 	cond_resched();
+ }
+ 
++#ifdef CONFIG_SMP
++static DEFINE_SPINLOCK(uk_cpu_slot_lock);
++static unsigned long uk_cpu_slot_used;
++
++static int uk_alloc_cpu_slot(void)
++{
++	unsigned long flags;
++	int cpu, chosen = -1;
++
++	spin_lock_irqsave(&uk_cpu_slot_lock, flags);
++	for (cpu = 1; cpu < nr_cpu_ids && cpu < 64; cpu++) {
++		if (!cpu_possible(cpu))
++			continue;
++		if (!cpu_online(cpu) && !(uk_cpu_slot_used & (1UL << cpu))) {
++			uk_cpu_slot_used |= (1UL << cpu);
++			chosen = cpu;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&uk_cpu_slot_lock, flags);
++	return chosen;
++}
++
++static void uk_free_cpu_slot(int cpu)
++{
++	unsigned long flags;
++
++	if (cpu <= 0 || cpu >= 64)
++		return;
++	spin_lock_irqsave(&uk_cpu_slot_lock, flags);
++	uk_cpu_slot_used &= ~(1UL << cpu);
++	spin_unlock_irqrestore(&uk_cpu_slot_lock, flags);
++}
++
++struct uk_reap_work {
++	struct work_struct work;
++	struct task_struct *task;
++	int cpu;
++};
++
++static struct workqueue_struct *uk_reap_wq;
++
++static void uk_reap_cpu_fn(struct work_struct *w)
++{
++	struct uk_reap_work *rw = container_of(w, struct uk_reap_work, work);
++	struct task_struct *t = rw->task;
++	int cpu = rw->cpu;
++
++	kfree(rw);
++	if (t) {
++		while (READ_ONCE(t->__state) != TASK_DEAD || READ_ONCE(t->on_cpu))
++			usleep_range(20, 100);
++		put_task_struct(t);
++	}
++	mutex_lock(&uk_fork_bringup_lock);
++#ifdef CONFIG_HOTPLUG_CPU
++	if (cpu_online(cpu))
++		kw_uk_cpu_down(cpu);
++#endif
++	uk_free_cpu_slot(cpu);
++	mutex_unlock(&uk_fork_bringup_lock);
++}
++
++static void uk_schedule_cpu_reap(int cpu)
++{
++	struct uk_reap_work *rw;
++
++	if (cpu <= 0)
++		return;
++	rw = kmalloc(sizeof(*rw), GFP_KERNEL);
++	if (!rw)
++		return;
++	INIT_WORK(&rw->work, uk_reap_cpu_fn);
++	get_task_struct(current);
++	rw->task = current;
++	rw->cpu = cpu;
++	queue_work_on(0, uk_reap_wq ? uk_reap_wq : system_percpu_wq, &rw->work);
++}
++
++static void uk_flush_cpu_reap(void)
++{
++	if (uk_reap_wq)
++		flush_workqueue(uk_reap_wq);
++}
++#endif
++
++/* -------------------------------------------------------------------------
++ * Unix signals (rt_sigaction + delivery on syscall return for Postgres!)
++ * ------------------------------------------------------------------------- */
++struct uk_kernel_sigaction {
++	void (*sa_handler)(int);
++	unsigned long sa_flags;
++	void (*sa_restorer)(void);
++	sigset_t sa_mask;
++};
++
++static long uk_sys_rt_sigaction(int sig, const struct uk_kernel_sigaction *act,
++				struct uk_kernel_sigaction *oact, size_t sigsetsize)
++{
++	struct pt_regs regs;
++	struct uk_kernel_sigaction kact;
++	typedef long (*uk_sys_fn_t)(const struct pt_regs *);
++
++	if (sig < 1 || sig > 64 || sig == SIGKILL || sig == SIGSTOP)
++		return -EINVAL;
++	if (oact) {
++		memset(oact, 0, sizeof(*oact));
++		oact->sa_handler = uk_sigactions[sig].handler;
++		oact->sa_flags = uk_sigactions[sig].flags;
++	}
++	if (act) {
++		uk_sigactions[sig].handler = act->sa_handler;
++		uk_sigactions[sig].flags = act->sa_flags;
++		kact = *act;
++		memset(&regs, 0, sizeof(regs));
++		regs.orig_x0 = (u64)sig;
++		regs.user.x[0] = (u64)sig;
++		regs.user.x[1] = (u64)(unsigned long)&kact;
++		regs.user.x[2] = 0;
++		regs.user.x[3] = (u64)sigsetsize;
++		regs.user.x[8] = __NR_rt_sigaction;
++		return ((uk_sys_fn_t)sys_call_table[__NR_rt_sigaction])(&regs);
++	}
++	return 0;
++}
++
++static int uk_deliver_pending_signals(long *retp)
++{
++	struct ksignal ksig;
++	long ret = *retp;
++	int need_restart = (ret == -ERESTARTSYS || ret == -ERESTARTNOINTR ||
++			    ret == -ERESTARTNOHAND || ret == -ERESTART_RESTARTBLOCK);
++	int delivered = 0;
++	int allow_restart = 1;
++
++	if (likely(!signal_pending(current))) {
++		if (unlikely(need_restart)) {
++			if (ret == -ERESTART_RESTARTBLOCK) {
++				*retp = -EINTR;
++				return 0;
++			}
++			return 1;
++		}
++		return 0;
++	}
++	while (get_signal(&ksig)) {
++		int sig = ksig.sig;
++		void (*handler)(int) = (sig >= 1 && sig <= 64) ? uk_sigactions[sig].handler : SIG_DFL;
++
++		if (handler && handler != SIG_DFL && handler != SIG_IGN) {
++			sigset_t oldmask = current->blocked;
++			sigset_t newmask = oldmask;
++
++			delivered = 1;
++			if (ret == -ERESTARTNOHAND || ret == -ERESTART_RESTARTBLOCK)
++				allow_restart = 0;
++			else if (ret == -ERESTARTSYS && !(ksig.ka.sa.sa_flags & SA_RESTART))
++				allow_restart = 0;
++
++			sigorsets(&newmask, &newmask, &ksig.ka.sa.sa_mask);
++			if (!(ksig.ka.sa.sa_flags & SA_NODEFER))
++				sigaddset(&newmask, sig);
++			set_current_blocked(&newmask);
++
++			handler(sig);
++
++			set_current_blocked(&oldmask);
++		}
++	}
++	if (unlikely(need_restart)) {
++		if (!delivered) {
++			if (ret == -ERESTART_RESTARTBLOCK) {
++				*retp = -EINTR;
++				return 0;
++			}
++			return 1;
++		}
++		if (allow_restart)
++			return 1;
++		*retp = -EINTR;
++	}
++	return 0;
++}
++
++/* -------------------------------------------------------------------------
++ * Threads (kw_uk_clone — pinned to caller's CPU so MAP_PRIVATE memory matches!)
++ * ------------------------------------------------------------------------- */
+ void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size)
+ {
+ 	if (current->thread.uk_clear_child_tid) {
+@@ -412,9 +799,10 @@ void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size)
+ 		uk_sys_munmap((unsigned long)unmap_base, unmap_size);
+ 	if (current->thread.uk_stack) {
+ 		void *s = current->thread.uk_stack;
++		size_t sz = current->thread.uk_stack_size;
+ 		current->thread.uk_stack = NULL;
+ 		current->thread.uk_stack_size = 0;
+-		vfree(s);
++		uk_sys_munmap((unsigned long)s, sz);
+ 	}
+ 	kthread_exit(0);
+ }
+@@ -453,7 +841,6 @@ static int uk_thread_entry(void *p)
+ 
+ 	set_thread_flag(TIF_UNIKERNEL);
+ 	current->thread.uk_tls = ctx->tls;
+-	kw_uk_current_tls = ctx->tls;
+ 	current->thread.uk_stack = ctx->owned_stack;
+ 	current->thread.uk_stack_size = ctx->owned_stack_size;
+ 	if ((ctx->flags & CLONE_CHILD_SETTID) && ctx->ctid)
+@@ -496,8 +883,9 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 		ctx->stack_top = stack;
+ 	} else {
+ 		size_t sz = 256UL << 10;
+-		void *s = vzalloc(sz);
+-		if (!s) {
++		void *s = (void *)uk_sys_mmap(0, sz, PROT_READ | PROT_WRITE,
++					      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++		if (IS_ERR_VALUE((unsigned long)s)) {
+ 			kfree(ctx);
+ 			return -ENOMEM;
+ 		}
+@@ -507,10 +895,10 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 	}
+ 
+ 	kargs.fn_arg = ctx;
+-	tid = kernel_clone(&kargs);
++	tid = kw_uk_clone_pinned(&kargs, smp_processor_id());
+ 	if (tid < 0) {
+ 		if (ctx->owned_stack)
+-			vfree(ctx->owned_stack);
++			uk_sys_munmap((unsigned long)ctx->owned_stack, ctx->owned_stack_size);
+ 		kfree(ctx);
+ 		return tid;
+ 	}
+@@ -520,79 +908,981 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ }
+ 
+ /* -------------------------------------------------------------------------
+- * Direct Linux syscall entry (arm64 ABI numbers)
++ * Process-Split Wasm64 SFI COW fork() (one host OS process per guest process!)
++ * ------------------------------------------------------------------------- */
++#ifdef CONFIG_SMP
++struct uk_fork_step {
++	unsigned long clone_flags;
++	int child_cpu;
++	struct task_struct *child;
++	struct task_struct *prev;
++	long rc;
++};
++
++static long uk_fork_phase1_kstack(void *arg)
++{
++	struct uk_fork_step *st = arg;
++	int err;
++
++	st->child_cpu = uk_alloc_cpu_slot();
++	for (int retry = 0; st->child_cpu < 0 && retry < 16; retry++) {
++		uk_flush_cpu_reap();
++		st->child_cpu = uk_alloc_cpu_slot();
++		if (st->child_cpu < 0)
++			msleep(1);
++	}
++	if (st->child_cpu < 0) {
++		pr_warn("unkernel: fork: no free SMP CPU slots (NR_CPUS=%d)\n", nr_cpu_ids);
++		return -EAGAIN;
++	}
++
++	mutex_lock(&uk_fork_bringup_lock);
++	err = kw_uk_cpu_up_target(st->child_cpu, CPUHP_BRINGUP_CPU - 1);
++	if (err) {
++		mutex_unlock(&uk_fork_bringup_lock);
++		uk_free_cpu_slot(st->child_cpu);
++		return err;
++	}
++
++	kw_fork_init_completion(st->child_cpu);
++	idle_task(st->child_cpu)->thread_info.cpu = st->child_cpu;
++
++	st->child = kw_uk_fork_prepare(st->clone_flags & ~CSIGNAL, st->child_cpu);
++	if (IS_ERR(st->child)) {
++		long e = PTR_ERR(st->child);
++		mutex_unlock(&uk_fork_bringup_lock);
++		uk_free_cpu_slot(st->child_cpu);
++		return e;
++	}
++
++	WRITE_ONCE(kw_fork_started_cpu, st->child_cpu);
++	return 0;
++}
++
++static long uk_fork_parent_finish_kstack(void *arg)
++{
++	struct uk_fork_step *st = arg;
++	int err;
++
++	if (st->rc < 0) {
++		WRITE_ONCE(kw_fork_started_cpu, -1);
++		mutex_unlock(&uk_fork_bringup_lock);
++		uk_free_cpu_slot(st->child_cpu);
++		return st->rc;
++	}
++	err = kw_uk_cpu_up_target(st->child_cpu, CPUHP_ONLINE);
++	mutex_unlock(&uk_fork_bringup_lock);
++	if (err)
++		return err;
++	kw_uk_fork_wake(st->child);
++	return task_pid_vnr(st->child);
++}
++
++static long uk_fork_child_finish_kstack(void *arg)
++{
++	struct uk_fork_step *st = arg;
++
++	schedule_tail(st->prev);
++	return 0;
++}
++#endif
++
++static long uk_sys_fork(unsigned long clone_flags)
++{
++#ifdef CONFIG_SMP
++	struct uk_fork_step st;
++	void *prev;
++	int is_child = 0;
++	long err;
++
++	memset(&st, 0, sizeof(st));
++	st.clone_flags = clone_flags;
++
++	err = kw_uk_call_on_stack(uk_fork_phase1_kstack, &st, uk_kstack_top());
++	if (err < 0)
++		return err;
++
++	/* Run host fork() directly on the MAP_PRIVATE COW user stack so child inherits
++	 * both native C call stack and Wasm shadow stack with zero-copy hardware COW! */
++	prev = wasm_arch_uk_fork(st.child_cpu, idle_task(st.child_cpu), st.child, &is_child);
++	if (!is_child) {
++		st.rc = (long)prev;
++		return kw_uk_call_on_stack(uk_fork_parent_finish_kstack, &st, uk_kstack_top());
++	}
++
++	st.prev = (struct task_struct *)prev;
++	return kw_uk_call_on_stack(uk_fork_child_finish_kstack, &st, uk_kstack_top());
++#else
++	return -ENOSYS;
++#endif
++}
++
++static void __noreturn uk_do_process_exit(long code)
++{
++	if (task_pid_nr(current) == 1) {
++		ksys_sync();
++		wasm_halt((int)(code & 0xff));
++	}
++#ifdef CONFIG_SMP
++	if (current->thread.uk_fork_cpu > 0)
++		uk_schedule_cpu_reap(current->thread.uk_fork_cpu);
++#endif
++	do_exit((code & 0xff) << 8);
++}
++
++/* -------------------------------------------------------------------------
++ * Capability-only direct host sockets (wasm_hnet_*) for declared PORTs
++ * Per-process tables live in .uk.user.bss (MAP_PRIVATE COW) so fork()
++ * inherits both guest FD mappings and host client FDs in 1:1 lockstep!
+  * ------------------------------------------------------------------------- */
++#define UK_HNET_MAX_FDS 256
++#define UK_HNET_MAX_EP  128
++
++struct kw_hnet_cpu_state {
++	u32 polling;
++	u32 guest_dirty;
++	u32 pad[30];
++} __aligned(128);
++
++struct kw_hnet_cpu_state kw_hnet_cpu[NR_CPUS] __aligned(128);
++atomic64_t kw_hnet_guest_gen __aligned(128) = ATOMIC64_INIT(1);
++
++void kw_hnet_notify_guest_event(void);
++void kw_hnet_notify_guest_event(void)
++{
++	unsigned int c;
++
++	atomic64_inc(&kw_hnet_guest_gen);
++	smp_mb();
++	for (c = 0; c < nr_cpu_ids && c < NR_CPUS; c++) {
++		if (unlikely(READ_ONCE(kw_hnet_cpu[c].polling)))
++			wasm_hnet_wake(c);
++	}
++}
++
++struct uk_hnet_fd {
++	int hfd_plus1;     /* 0 = unused, >0 => host capability handle (hfd_plus1 - 1) */
++	u32 local_ip;      /* network byte order */
++	u32 peer_ip;       /* network byte order */
++	u16 guest_port;    /* host byte order */
++	u16 peer_port;     /* network byte order */
++	u8 is_listener;
++	u8 nonblock;
++};
++
++struct uk_hnet_ep_entry {
++	int used;
++	int epfd;
++	int fd;
++	u32 events;
++	u64 data;
++};
++
++static struct uk_hnet_fd uk_hnet_fds[UK_HNET_MAX_FDS] __section(".uk.user.bss");
++static struct uk_hnet_ep_entry uk_hnet_ep[UK_HNET_MAX_EP] __section(".uk.user.bss");
++static u32 uk_hnet_ep_hi __section(".uk.user.bss");
++static u32 uk_hnet_guest_dirty __section(".uk.user.bss");
++static s64 uk_hnet_seen_gen __section(".uk.user.bss");
++static u32 uk_fast_ticks __section(".uk.user.bss");
++
++static inline int uk_hnet_poll_blocking(const int *hfds, const u32 *evs,
++					u32 *revs, u32 nfds, int timeout_ms)
++{
++	return wasm_hnet_poll(hfds, evs, revs, nfds, timeout_ms);
++}
++
++static inline struct uk_hnet_fd *uk_hnet_get(long fd)
++{
++	if ((unsigned long)fd >= UK_HNET_MAX_FDS)
++		return NULL;
++	if (uk_hnet_fds[fd].hfd_plus1 <= 0)
++		return NULL;
++	return &uk_hnet_fds[fd];
++}
+ 
+ typedef long (*uk_sys_fn_t)(const struct pt_regs *);
+ 
+-long kw_uk_syscall(long nr, long a0, long a1, long a2,
+-		   long a3, long a4, long a5)
++static long uk_call_linux(long nr, long a0, long a1, long a2,
++			  long a3, long a4, long a5)
++{
++	struct pt_regs regs;
++
++	regs.orig_x0 = (u64)a0;
++	regs.user.x[0] = (u64)a0;
++	regs.user.x[1] = (u64)a1;
++	regs.user.x[2] = (u64)a2;
++	regs.user.x[3] = (u64)a3;
++	regs.user.x[4] = (u64)a4;
++	regs.user.x[5] = (u64)a5;
++	regs.user.x[8] = (u64)nr;
++	return ((uk_sys_fn_t)sys_call_table[nr])(&regs);
++}
++
++static int uk_hnet_poll_interruptible(const int *hfds, const u32 *evs,
++				      u32 *revs, u32 nfds, int timeout_ms)
++{
++	unsigned int cpu = smp_processor_id();
++	int r;
++
++	if (timeout_ms == 0)
++		return wasm_hnet_poll(hfds, evs, revs, nfds, 0);
++
++	WRITE_ONCE(kw_hnet_cpu[cpu].polling, 1);
++	smp_mb();
++	if (kw_irq_pending() || need_resched() || signal_pending(current)) {
++		WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
++		return 0;
++	}
++	r = uk_hnet_poll_blocking(hfds, evs, revs, nfds, timeout_ms);
++	WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
++	return r;
++}
++
++static int uk_hnet_wait_one(int hfd, u32 ev)
++{
++	int hfds[1] = { hfd };
++	u32 evs[1] = { ev };
++	u32 revs[1] = { 0 };
++	int r;
++
++	for (;;) {
++		if (signal_pending(current))
++			return -ERESTARTSYS;
++		r = uk_hnet_poll_interruptible(hfds, evs, revs, 1, 250);
++		if (r < 0)
++			return r;
++		if (r > 0 && revs[0] != 0)
++			return 0;
++		kw_poll_now();
++		cond_resched();
++		if (signal_pending(current))
++			return -ERESTARTSYS;
++	}
++}
++
++static void uk_hnet_ep_del_fd(int fd)
++{
++	int i;
++
++	for (i = 0; i < UK_HNET_MAX_EP; i++) {
++		if (uk_hnet_ep[i].used && (uk_hnet_ep[i].fd == fd || uk_hnet_ep[i].epfd == fd))
++			uk_hnet_ep[i].used = 0;
++	}
++}
++
++static long uk_hnet_epoll_pwait(int epfd, struct epoll_event *events,
++				int maxevents, int timeout_ms,
++				long sigmask, long sigsetsize)
++{
++	int hfds[64];
++	u32 evs[64];
++	u32 revs[64];
++	u64 datas[64];
++	u32 n_hnet = 0;
++	int i;
++	u64 deadline_ns = 0;
++
++	if (maxevents <= 0 || !events)
++		return uk_call_linux(__NR_epoll_pwait, epfd, (long)events, maxevents, timeout_ms, sigmask, sigsetsize);
++
++	for (i = 0; i < UK_HNET_MAX_EP && n_hnet < 64; i++) {
++		if (uk_hnet_ep[i].used && uk_hnet_ep[i].epfd == epfd) {
++			struct uk_hnet_fd *he = uk_hnet_get(uk_hnet_ep[i].fd);
++			if (!he) {
++				uk_hnet_ep[i].used = 0;
++				continue;
++			}
++			hfds[n_hnet] = he->hfd_plus1 - 1;
++			evs[n_hnet] = uk_hnet_ep[i].events;
++			datas[n_hnet] = uk_hnet_ep[i].data;
++			revs[n_hnet] = 0;
++			n_hnet++;
++		}
++	}
++
++	if (n_hnet == 0)
++		return uk_call_linux(__NR_epoll_pwait, epfd, (long)events, maxevents, timeout_ms, sigmask, sigsetsize);
++
++	if (timeout_ms > 0)
++		deadline_ns = wasm_cpu_clock_get_monotonic() + (u64)timeout_ms * 1000000ULL;
++
++	for (;;) {
++		int r;
++		long gr;
++		int wait_ms;
++
++		/* 1. Nonblocking check of host sockets (zero kernel overhead!). */
++		r = wasm_hnet_poll(hfds, evs, revs, n_hnet, 0);
++		if (r > 0) {
++			int out = 0;
++			for (i = 0; i < (int)n_hnet && out < maxevents; i++) {
++				if (revs[i]) {
++					events[out].events = revs[i];
++					events[out].data = datas[i];
++					out++;
++				}
++			}
++			if (out > 0)
++				return out;
++		}
++
++		/* 2. Nonblocking check of guest FDs (latch pipe, postmaster pipe, Unix sock). */
++		{
++			unsigned int cpu = smp_processor_id();
++			s64 snap_gen = atomic64_read(&kw_hnet_guest_gen);
++			WRITE_ONCE(kw_hnet_cpu[cpu].guest_dirty, 0);
++			uk_hnet_guest_dirty = 0;
++			gr = uk_call_linux(__NR_epoll_pwait, epfd, (long)events, maxevents, 0, sigmask, sigsetsize);
++			if (gr != 0) {
++				uk_hnet_guest_dirty = 1;
++				return gr;
++			}
++			uk_hnet_seen_gen = snap_gen;
++		}
++
++		if (timeout_ms == 0)
++			return 0;
++
++		if (signal_pending(current))
++			return -EINTR;
++
++		if (timeout_ms < 0) {
++			wait_ms = -1;
++		} else {
++			u64 now = wasm_cpu_clock_get_monotonic();
++			if (now >= deadline_ns)
++				return 0;
++			wait_ms = (int)((deadline_ns - now + 999999ULL) / 1000000ULL);
++			if (wait_ms <= 0)
++				wait_ms = 1;
++		}
++
++		/* 3. Sleep in host poll() on host sockets + this CPU's wake pipe!
++		 * Re-check guest epoll AFTER arming kw_hnet_cpu[cpu].polling so no latch
++		 * or Unix socket wakeup can ever be missed. */
++		{
++			unsigned int cpu = smp_processor_id();
++			WRITE_ONCE(kw_hnet_cpu[cpu].polling, 1);
++			smp_mb();
++			if (kw_irq_pending() || need_resched() || signal_pending(current)) {
++				WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
++				kw_poll_now();
++				cond_resched();
++				if (signal_pending(current))
++					return -EINTR;
++				continue;
++			}
++			gr = uk_call_linux(__NR_epoll_pwait, epfd, (long)events, maxevents, 0, sigmask, sigsetsize);
++			if (gr != 0) {
++				WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
++				return gr;
++			}
++			r = uk_hnet_poll_blocking(hfds, evs, revs, n_hnet, wait_ms);
++			WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
++		}
++
++		if (r < 0)
++			return r;
++		if (r > 0) {
++			int out = 0;
++			for (i = 0; i < (int)n_hnet && out < maxevents; i++) {
++				if (revs[i]) {
++					events[out].events = revs[i];
++					events[out].data = datas[i];
++					out++;
++				}
++			}
++			if (out > 0)
++				return out;
++		}
++		kw_poll_now();
++		cond_resched();
++	}
++}
++
++static long uk_hnet_ppoll(struct pollfd *fds, unsigned long nfds,
++			  const struct __kernel_timespec *tmo,
++			  long sigmask, long sigsetsize)
++{
++	int hfds[64];
++	u32 evs[64];
++	u32 revs[64];
++	int h_idx[64];
++	u32 n_hnet = 0;
++	unsigned long i;
++	int timeout_ms = -1;
++	u64 deadline_ns = 0;
++
++	if (!fds || nfds == 0 || nfds > 64)
++		return uk_call_linux(__NR_ppoll, (long)fds, (long)nfds, (long)tmo, sigmask, sigsetsize, 0);
++
++	for (i = 0; i < nfds; i++) {
++		struct uk_hnet_fd *he = uk_hnet_get(fds[i].fd);
++		if (he) {
++			hfds[n_hnet] = he->hfd_plus1 - 1;
++			evs[n_hnet] = (u32)(u16)fds[i].events;
++			revs[n_hnet] = 0;
++			h_idx[n_hnet] = (int)i;
++			n_hnet++;
++		}
++	}
++	if (n_hnet == 0)
++		return uk_call_linux(__NR_ppoll, (long)fds, (long)nfds, (long)tmo, sigmask, sigsetsize, 0);
++
++	if (tmo) {
++		s64 ms = tmo->tv_sec * 1000LL + (tmo->tv_nsec + 999999LL) / 1000000LL;
++		timeout_ms = (ms > INT_MAX) ? INT_MAX : (ms < 0 ? 0 : (int)ms);
++	}
++	if (timeout_ms > 0)
++		deadline_ns = wasm_cpu_clock_get_monotonic() + (u64)timeout_ms * 1000000ULL;
++
++	for (;;) {
++		int r;
++		int wait_ms;
++		struct __kernel_timespec zero_ts = { 0, 0 };
++
++		r = wasm_hnet_poll(hfds, evs, revs, n_hnet, 0);
++		if (r > 0) {
++			int out = 0;
++			for (i = 0; i < nfds; i++)
++				fds[i].revents = 0;
++			for (i = 0; i < n_hnet; i++) {
++				if (revs[i]) {
++					fds[h_idx[i]].revents = (short)revs[i];
++					out++;
++				}
++			}
++			if (out > 0)
++				return out;
++		}
++		if (n_hnet < nfds) {
++			long gr = uk_call_linux(__NR_ppoll, (long)fds, (long)nfds, (long)&zero_ts, sigmask, sigsetsize, 0);
++			if (gr != 0)
++				return gr;
++		}
++		if (timeout_ms == 0)
++			return 0;
++		if (signal_pending(current))
++			return -EINTR;
++		if (timeout_ms < 0) {
++			wait_ms = -1;
++		} else {
++			u64 now = wasm_cpu_clock_get_monotonic();
++			if (now >= deadline_ns)
++				return 0;
++			wait_ms = (int)((deadline_ns - now + 999999ULL) / 1000000ULL);
++			if (wait_ms <= 0)
++				wait_ms = 1;
++		}
++		r = uk_hnet_poll_interruptible(hfds, evs, revs, n_hnet, wait_ms);
++		if (r < 0)
++			return r;
++		if (r > 0) {
++			int out = 0;
++			for (i = 0; i < nfds; i++)
++				fds[i].revents = 0;
++			for (i = 0; i < n_hnet; i++) {
++				if (revs[i]) {
++					fds[h_idx[i]].revents = (short)revs[i];
++					out++;
++				}
++			}
++			if (out > 0)
++				return out;
++		}
++		kw_poll_now();
++	}
++}
++
++/* -------------------------------------------------------------------------
++ * Direct Linux syscall entry (arm64 ABI numbers)
++ * ------------------------------------------------------------------------- */
++struct uk_syscall_args {
++	long nr, a0, a1, a2, a3, a4, a5;
++};
++
++static long uk_syscall_body(void *arg)
+ {
++	struct uk_syscall_args *u = arg;
+ 	struct pt_regs regs;
++	long nr = u->nr;
+ 	long ret;
+ 
++restart:
+ 	switch (nr) {
++	case __NR_bind: {
++		const struct sockaddr_in *sin = (const struct sockaddr_in *)u->a1;
++		if ((unsigned long)u->a0 < UK_HNET_MAX_FDS && sin &&
++		    (unsigned long)u->a2 >= sizeof(*sin) && sin->sin_family == AF_INET) {
++			u16 gport = ntohs(sin->sin_port);
++			int hfd = wasm_hnet_claim_port(gport);
++			if (hfd >= 0) {
++				struct uk_hnet_fd *he = &uk_hnet_fds[u->a0];
++				long fl = uk_call_linux(__NR_fcntl, u->a0, F_GETFL, 0, 0, 0, 0);
++				he->hfd_plus1 = hfd + 1;
++				he->local_ip = sin->sin_addr.s_addr;
++				he->peer_ip = 0;
++				he->guest_port = gport;
++				he->peer_port = 0;
++				he->is_listener = 1;
++				he->nonblock = (fl >= 0 && (fl & O_NONBLOCK)) ? 1 : 0;
++				ret = 0;
++				goto out;
++			}
++		}
++		break;
++	}
++	case __NR_listen:
++		if (uk_hnet_get(u->a0)) {
++			ret = 0;
++			goto out;
++		}
++		break;
++	case __NR_accept:
++	case __NR_accept4: {
++		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
++		if (he) {
++			u32 flags = (nr == __NR_accept4) ? (u32)u->a3 : 0;
++			u8 peer[8] = { 0 };
++			int new_hfd;
++			long gfd;
++
++			for (;;) {
++				new_hfd = wasm_hnet_accept(he->hfd_plus1 - 1, peer, !!(flags & SOCK_NONBLOCK));
++				if (new_hfd != -EAGAIN || he->nonblock)
++					break;
++				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLIN);
++				if (ret < 0)
++					goto out;
++			}
++			if (new_hfd < 0) {
++				ret = new_hfd;
++				goto out;
++			}
++			gfd = uk_call_linux(__NR_socket, AF_INET,
++					    SOCK_STREAM | (flags & (SOCK_NONBLOCK | SOCK_CLOEXEC)),
++					    0, 0, 0, 0);
++			if (gfd < 0 || gfd >= UK_HNET_MAX_FDS) {
++				if (gfd >= 0)
++					uk_call_linux(__NR_close, gfd, 0, 0, 0, 0, 0);
++				wasm_hnet_close(new_hfd);
++				ret = (gfd < 0) ? gfd : -EMFILE;
++				goto out;
++			}
++			uk_hnet_fds[gfd].hfd_plus1 = new_hfd + 1;
++			uk_hnet_fds[gfd].local_ip = he->local_ip;
++			uk_hnet_fds[gfd].guest_port = he->guest_port;
++			memcpy(&uk_hnet_fds[gfd].peer_ip, &peer[0], 4);
++			memcpy(&uk_hnet_fds[gfd].peer_port, &peer[4], 2);
++			uk_hnet_fds[gfd].is_listener = 0;
++			uk_hnet_fds[gfd].nonblock = (flags & SOCK_NONBLOCK) ? 1 : 0;
++			if (u->a1 && u->a2) {
++				struct sockaddr_in sin;
++				int *alen = (int *)u->a2;
++				int take = *alen;
++				memset(&sin, 0, sizeof(sin));
++				sin.sin_family = AF_INET;
++				sin.sin_port = uk_hnet_fds[gfd].peer_port;
++				sin.sin_addr.s_addr = uk_hnet_fds[gfd].peer_ip;
++				if (take > (int)sizeof(sin))
++					take = (int)sizeof(sin);
++				if (take > 0)
++					memcpy((void *)u->a1, &sin, (size_t)take);
++				*alen = (int)sizeof(sin);
++			}
++			ret = gfd;
++			goto out;
++		}
++		break;
++	}
++	case __NR_recvfrom:
++	case __NR_read: {
++		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
++		if (he) {
++			u32 fl = (nr == __NR_recvfrom) ? (u32)u->a3 : 0;
++			for (;;) {
++				ret = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)u->a1, (unsigned long)u->a2, fl);
++				if (ret != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
++					goto out;
++				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLIN);
++				if (ret < 0)
++					goto out;
++			}
++		}
++		break;
++	}
++	case __NR_sendto:
++	case __NR_write: {
++		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
++		if (he) {
++			u32 fl = (nr == __NR_sendto) ? (u32)u->a3 : 0;
++			for (;;) {
++				ret = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)u->a1, (unsigned long)u->a2, fl);
++				if (ret != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
++					goto out;
++				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLOUT);
++				if (ret < 0)
++					goto out;
++			}
++		}
++		break;
++	}
++	case __NR_writev: {
++		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
++		if (he) {
++			const struct iovec *iov = (const struct iovec *)u->a1;
++			long cnt = u->a2, i, total = 0;
++			for (i = 0; i < cnt; i++) {
++				if (!iov[i].iov_len)
++					continue;
++				ret = wasm_hnet_send(he->hfd_plus1 - 1, iov[i].iov_base, iov[i].iov_len, 0);
++				if (ret < 0) {
++					ret = total > 0 ? total : ret;
++					goto out;
++				}
++				total += ret;
++				if ((size_t)ret < iov[i].iov_len)
++					break;
++			}
++			ret = total;
++			goto out;
++		}
++		break;
++	}
++	case __NR_readv: {
++		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
++		if (he) {
++			const struct iovec *iov = (const struct iovec *)u->a1;
++			long cnt = u->a2, i, total = 0;
++			for (i = 0; i < cnt; i++) {
++				if (!iov[i].iov_len)
++					continue;
++				ret = wasm_hnet_recv(he->hfd_plus1 - 1, iov[i].iov_base, iov[i].iov_len, 0);
++				if (ret <= 0) {
++					ret = total > 0 ? total : ret;
++					goto out;
++				}
++				total += ret;
++				if ((size_t)ret < iov[i].iov_len)
++					break;
++			}
++			ret = total;
++			goto out;
++		}
++		break;
++	}
++	case __NR_getsockname:
++	case __NR_getpeername: {
++		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
++		if (he && u->a1 && u->a2) {
++			struct sockaddr_in sin;
++			int *alen = (int *)u->a2;
++			int take = *alen;
++			memset(&sin, 0, sizeof(sin));
++			sin.sin_family = AF_INET;
++			if (nr == __NR_getsockname) {
++				sin.sin_port = htons(he->guest_port);
++				sin.sin_addr.s_addr = he->local_ip ? he->local_ip : htonl(INADDR_LOOPBACK);
++			} else {
++				sin.sin_port = he->peer_port;
++				sin.sin_addr.s_addr = he->peer_ip ? he->peer_ip : htonl(INADDR_LOOPBACK);
++			}
++			if (take > (int)sizeof(sin))
++				take = (int)sizeof(sin);
++			if (take > 0)
++				memcpy((void *)u->a1, &sin, (size_t)take);
++			*alen = (int)sizeof(sin);
++			ret = 0;
++			goto out;
++		}
++		break;
++	}
++	case __NR_setsockopt:
++		if (uk_hnet_get(u->a0)) {
++			ret = 0;
++			goto out;
++		}
++		break;
++	case __NR_getsockopt:
++		if (uk_hnet_get(u->a0)) {
++			if (u->a3 && u->a4) {
++				int zero = 0;
++				int *olen = (int *)u->a4;
++				int take = (*olen < (int)sizeof(int)) ? *olen : (int)sizeof(int);
++				if (take > 0)
++					memcpy((void *)u->a3, &zero, (size_t)take);
++				*olen = (int)sizeof(int);
++			}
++			ret = 0;
++			goto out;
++		}
++		break;
++	case __NR_shutdown: {
++		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
++		if (he) {
++			ret = wasm_hnet_shutdown(he->hfd_plus1 - 1, (int)u->a1);
++			goto out;
++		}
++		break;
++	}
++	case __NR_fcntl: {
++		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
++		if (he && u->a1 == F_SETFL)
++			he->nonblock = (u->a2 & O_NONBLOCK) ? 1 : 0;
++		break;
++	}
++	case __NR_close: {
++		struct uk_hnet_fd *he = uk_hnet_get(u->a0);
++		if (he) {
++			int hfd = he->hfd_plus1 - 1;
++			he->hfd_plus1 = 0;
++			wasm_hnet_close(hfd);
++		}
++		if ((unsigned long)u->a0 < UK_HNET_MAX_FDS)
++			uk_hnet_ep_del_fd((int)u->a0);
++		break;
++	}
++	case __NR_epoll_ctl: {
++		int epfd = (int)u->a0, op = (int)u->a1, fd = (int)u->a2;
++		const struct epoll_event *ev = (const struct epoll_event *)u->a3;
++		if (uk_hnet_get(fd)) {
++			int i, free_i = -1, found_i = -1;
++			for (i = 0; i < UK_HNET_MAX_EP; i++) {
++				if (uk_hnet_ep[i].used) {
++					if (uk_hnet_ep[i].epfd == epfd && uk_hnet_ep[i].fd == fd)
++						found_i = i;
++				} else if (free_i < 0) {
++					free_i = i;
++				}
++			}
++			if (op == EPOLL_CTL_DEL) {
++				if (found_i >= 0)
++					uk_hnet_ep[found_i].used = 0;
++			} else if (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) {
++				int slot = (found_i >= 0) ? found_i : free_i;
++				if (slot >= 0 && ev) {
++					uk_hnet_ep[slot].used = 1;
++					uk_hnet_ep[slot].epfd = epfd;
++					uk_hnet_ep[slot].fd = fd;
++					uk_hnet_ep[slot].events = ev->events;
++					uk_hnet_ep[slot].data = ev->data;
++					if ((u32)(slot + 1) > uk_hnet_ep_hi)
++						uk_hnet_ep_hi = (u32)(slot + 1);
++				}
++			}
++			/* Do NOT register the dummy socket in Linux epoll (avoids sock_poll/tcp_poll!). */
++			ret = 0;
++			goto out;
++		}
++		uk_hnet_guest_dirty = 1;
++		break;
++	}
++	case __NR_epoll_pwait:
++		ret = uk_hnet_epoll_pwait((int)u->a0, (struct epoll_event *)u->a1,
++					  (int)u->a2, (int)u->a3, u->a4, u->a5);
++		goto out;
++	case __NR_ppoll:
++		ret = uk_hnet_ppoll((struct pollfd *)u->a0, (unsigned long)u->a1,
++				    (const struct __kernel_timespec *)u->a2, u->a3, u->a4);
++		goto out;
+ 	case __NR_mmap:
+-		return uk_sys_mmap(a0, a1, a2, a3, a4, a5);
++		ret = uk_sys_mmap(u->a0, u->a1, u->a2, u->a3, u->a4, u->a5);
++		goto out;
+ 	case __NR_munmap:
+-		return uk_sys_munmap(a0, a1);
++		ret = uk_sys_munmap(u->a0, u->a1);
++		goto out;
+ 	case __NR_mremap:
+-		return uk_sys_mremap(a0, a1, a2, a3);
++		ret = uk_sys_mremap(u->a0, u->a1, u->a2, u->a3);
++		goto out;
++	case __NR_msync:
++#ifdef CONFIG_BLK_DEV_KWDAX
++		if (u->a0 >= memory_end && (u->a2 & MS_SYNC)) {
++			extern void kwdax_sync_all(void);
++			kwdax_sync_all();
++		}
++#endif
++		ret = 0;
++		goto out;
+ 	case __NR_mprotect:
+ 	case __NR_madvise:
+ 	case __NR_set_robust_list:
+ 	case __NR_get_robust_list:
+-		return 0;
++	case __NR_sigaltstack:
++		ret = 0;
++		goto out;
++	case __NR_membarrier:
++		ret = -ENOSYS;
++		goto out;
+ 	case __NR_brk:
+-		return uk_sys_brk(a0);
++		ret = uk_sys_brk(u->a0);
++		goto out;
+ 	case __NR_futex:
+-		return uk_sys_futex((u32 *)a0, (int)a1, (u32)a2,
+-				    (const struct __kernel_timespec *)a3,
+-				    (u32 *)a4, (u32)a5);
++		ret = uk_sys_futex((u32 *)u->a0, (int)u->a1, (u32)u->a2,
++				   (const struct __kernel_timespec *)u->a3,
++				   (u32 *)u->a4, (u32)u->a5);
++		goto out;
+ 	case __NR_set_tid_address:
+-		current->thread.uk_clear_child_tid = (int __user *)a0;
+-		return task_pid_vnr(current);
++		current->thread.uk_clear_child_tid = (int __user *)u->a0;
++		ret = task_pid_vnr(current);
++		goto out;
++	case __NR_rt_sigaction:
++		ret = uk_sys_rt_sigaction((int)u->a0,
++					  (const struct uk_kernel_sigaction *)u->a1,
++					  (struct uk_kernel_sigaction *)u->a2,
++					  (size_t)u->a3);
++		goto out;
+ 	case __NR_exit_group:
+-		ksys_sync();
+-		wasm_halt((int)(a0 & 0xff));
+-		for (;;)
+-			;
++		uk_do_process_exit(u->a0);
+ 	case __NR_exit:
+-		if (task_pid_nr(current) == 1) {
+-			ksys_sync();
+-			wasm_halt((int)(a0 & 0xff));
+-			for (;;)
+-				;
+-		}
++		if (task_pid_nr(current) == 1 || current == current->group_leader)
++			uk_do_process_exit(u->a0);
+ 		kw_uk_exit_on_kstack(NULL, 0);
+-	case __NR_rt_sigaction:
+-	case __NR_sigaltstack:
+-		return 0;
+ 	default:
+ 		break;
+ 	}
+ 
+-	if (nr < 0 || nr >= __NR_syscalls)
+-		return -ENOSYS;
++	if (nr < 0 || nr >= __NR_syscalls) {
++		ret = -ENOSYS;
++		goto out;
++	}
+ 
+-	regs.orig_x0 = (u64)a0;
+-	regs.user.x[0] = (u64)a0;
+-	regs.user.x[1] = (u64)a1;
+-	regs.user.x[2] = (u64)a2;
+-	regs.user.x[3] = (u64)a3;
+-	regs.user.x[4] = (u64)a4;
+-	regs.user.x[5] = (u64)a5;
++	regs.orig_x0 = (u64)u->a0;
++	regs.user.x[0] = (u64)u->a0;
++	regs.user.x[1] = (u64)u->a1;
++	regs.user.x[2] = (u64)u->a2;
++	regs.user.x[3] = (u64)u->a3;
++	regs.user.x[4] = (u64)u->a4;
++	regs.user.x[5] = (u64)u->a5;
+ 	regs.user.x[8] = (u64)nr;
+ 
+ 	ret = ((uk_sys_fn_t)sys_call_table[nr])(&regs);
++
++out:
++	if (unlikely(uk_deliver_pending_signals(&ret)))
++		goto restart;
+ 	kw_poll_now();
++	cond_resched();
+ 	return ret;
+ }
+ 
++long kw_uk_syscall(long nr, long a0, long a1, long a2,
++		   long a3, long a4, long a5)
++{
++	/* Ultra-fast user-stack syscall fast-paths (zero kernel stack switch!). */
++	if (nr == __NR_recvfrom || nr == __NR_read) {
++		struct uk_hnet_fd *he = uk_hnet_get(a0);
++		if (he) {
++			u32 fl = (nr == __NR_recvfrom) ? (u32)a3 : 0;
++			long r = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)a1, (unsigned long)a2, fl);
++			if (r != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
++				return r;
++		}
++	} else if (nr == __NR_sendto || nr == __NR_write) {
++		struct uk_hnet_fd *he = uk_hnet_get(a0);
++		if (he) {
++			u32 fl = (nr == __NR_sendto) ? (u32)a3 : 0;
++			long r = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)a1, (unsigned long)a2, fl);
++			if (r != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
++				return r;
++		} else {
++			uk_hnet_guest_dirty = 1;
++		}
++	} else if (nr == __NR_epoll_pwait && uk_hnet_ep_hi > 0 && a1 != 0 && a2 > 0 && a4 == 0) {
++		unsigned int cpu = smp_processor_id();
++		if (likely((++uk_fast_ticks & 1023U) != 0) &&
++		    !uk_hnet_guest_dirty &&
++		    atomic64_read(&kw_hnet_guest_gen) == uk_hnet_seen_gen &&
++		    !READ_ONCE(kw_hnet_cpu[cpu].guest_dirty) &&
++		    !kw_irq_pending() && !need_resched() && !signal_pending(current)) {
++			int hfds[16];
++			u32 evs[16];
++			u32 revs[16];
++			u64 datas[16];
++			u32 n_hnet = 0, i;
++			int epfd = (int)a0;
++			for (i = 0; i < uk_hnet_ep_hi && n_hnet < 16; i++) {
++				if (uk_hnet_ep[i].used && uk_hnet_ep[i].epfd == epfd) {
++					struct uk_hnet_fd *he = uk_hnet_get(uk_hnet_ep[i].fd);
++					if (he) {
++						hfds[n_hnet] = he->hfd_plus1 - 1;
++						evs[n_hnet] = uk_hnet_ep[i].events;
++						datas[n_hnet] = uk_hnet_ep[i].data;
++						revs[n_hnet] = 0;
++						n_hnet++;
++					}
++				}
++			}
++			if (n_hnet > 0) {
++				int timeout_ms = (int)a3;
++				int r;
++				WRITE_ONCE(kw_hnet_cpu[cpu].polling, 1);
++				smp_mb();
++				if (atomic64_read(&kw_hnet_guest_gen) == uk_hnet_seen_gen &&
++				    !READ_ONCE(kw_hnet_cpu[cpu].guest_dirty) &&
++				    !kw_irq_pending() && !need_resched()) {
++					r = wasm_hnet_poll(hfds, evs, revs, n_hnet, timeout_ms);
++					WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
++					if (r > 0) {
++						struct epoll_event *out_ev = (struct epoll_event *)a1;
++						int maxev = (int)a2, out = 0;
++						for (i = 0; i < n_hnet && out < maxev; i++) {
++							if (revs[i]) {
++								out_ev[out].events = revs[i];
++								out_ev[out].data = datas[i];
++								out++;
++							}
++						}
++						if (out > 0)
++							return out;
++					} else if (r == 0 && timeout_ms == 0) {
++						return 0;
++					}
++				} else {
++					WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
++				}
++			}
++		}
++	} else if (nr == __NR_clock_gettime && a1 != 0) {
++		if (a0 == CLOCK_MONOTONIC || a0 == CLOCK_MONOTONIC_COARSE || a0 == CLOCK_MONOTONIC_RAW) {
++			u64 ns = wasm_cpu_clock_get_monotonic();
++			struct __kernel_timespec *ts = (struct __kernel_timespec *)a1;
++			ts->tv_sec = (s64)(ns / 1000000000ULL);
++			ts->tv_nsec = (s64)(ns % 1000000000ULL);
++			return 0;
++		} else if (a0 == CLOCK_REALTIME || a0 == CLOCK_REALTIME_COARSE) {
++			u64 ns = wasm_clock_get_realtime();
++			struct __kernel_timespec *ts = (struct __kernel_timespec *)a1;
++			ts->tv_sec = (s64)(ns / 1000000000ULL);
++			ts->tv_nsec = (s64)(ns % 1000000000ULL);
++			return 0;
++		}
++#ifdef __NR_gettimeofday
++	} else if (nr == __NR_gettimeofday) {
++		if (a0 != 0) {
++			u64 ns = wasm_clock_get_realtime();
++			s64 *tv = (s64 *)a0;
++			tv[0] = (s64)(ns / 1000000000ULL);
++			tv[1] = (s64)((ns % 1000000000ULL) / 1000ULL);
++		}
++		if (a1 != 0)
++			memset((void *)a1, 0, 8);
++		return 0;
++#endif
++	} else if (nr == __NR_getpid) {
++		return task_tgid_vnr(current);
++	}
++
++	/* Handle process fork() on the user stack BEFORE switching to kernel stack! */
++	if (nr == __NR_clone && !(a0 & CLONE_VM))
++		return uk_sys_fork((unsigned long)a0);
++
++	struct uk_syscall_args u = { nr, a0, a1, a2, a3, a4, a5 };
++	return kw_uk_call_on_stack(uk_syscall_body, &u, uk_kstack_top());
++}
++
+ /* -------------------------------------------------------------------------
+- * Boot-time VFS/network setup and PID 1 entry into kw_unikernel_entry()
++ * Boot-time VFS/network setup, COW region activation, and PID 1 entry
+  * ------------------------------------------------------------------------- */
+-
+ static void uk_setup_fs(void)
+ {
+ 	kw_uk_syscall(__NR_mkdirat, AT_FDCWD, (long)"/dev", 0755, 0, 0, 0);
+@@ -641,43 +1931,9 @@ static void uk_set_ipv4(int sfd, const char *ifname, u32 ip_be, u32 mask_be)
+ static void uk_setup_net(void)
+ {
+ 	int sfd = (int)kw_uk_syscall(__NR_socket, AF_INET, SOCK_DGRAM, 0, 0, 0, 0);
+-	struct ifreq ifr;
+-
+ 	if (sfd < 0)
+ 		return;
+-
+ 	uk_set_ipv4(sfd, "lo", htonl(0x7f000001U), htonl(0xff000000U));
+-
+-	memset(&ifr, 0, sizeof(ifr));
+-	strscpy(ifr.ifr_name, "eth0", IFNAMSIZ);
+-	if (kw_uk_syscall(__NR_ioctl, sfd, SIOCGIFINDEX, (long)&ifr, 0, 0, 0) == 0) {
+-		struct rtentry rt;
+-		struct sockaddr_in *s;
+-		long rfd;
+-
+-		uk_set_ipv4(sfd, "eth0", htonl(0x0a00020fU), htonl(0xffffff00U));
+-
+-		memset(&rt, 0, sizeof(rt));
+-		s = (struct sockaddr_in *)&rt.rt_dst;
+-		s->sin_family = AF_INET;
+-		s = (struct sockaddr_in *)&rt.rt_genmask;
+-		s->sin_family = AF_INET;
+-		s = (struct sockaddr_in *)&rt.rt_gateway;
+-		s->sin_family = AF_INET;
+-		s->sin_addr.s_addr = htonl(0x0a000202U);
+-		rt.rt_flags = RTF_UP | RTF_GATEWAY;
+-		rt.rt_dev = "eth0";
+-		kw_uk_syscall(__NR_ioctl, sfd, SIOCADDRT, (long)&rt, 0, 0, 0);
+-
+-		rfd = kw_uk_syscall(__NR_openat, AT_FDCWD, (long)"/etc/resolv.conf",
+-				    O_WRONLY | O_CREAT | O_EXCL, 0644, 0, 0);
+-		if (rfd >= 0) {
+-			static const char dns[] = "nameserver 10.0.2.3\n";
+-			kw_uk_syscall(__NR_write, rfd, (long)dns, sizeof(dns) - 1, 0, 0, 0);
+-			kw_uk_syscall(__NR_close, rfd, 0, 0, 0, 0, 0);
+-		}
+-	}
+-
+ 	kw_uk_syscall(__NR_close, sfd, 0, 0, 0, 0, 0);
+ }
+ #else
+@@ -696,14 +1952,12 @@ struct uk_main_ctx {
+ static long uk_run_main(void *p)
+ {
+ 	struct uk_main_ctx *c = p;
+-
+ 	return kw_unikernel_entry(c->argc, c->argv, c->envp);
+ }
+ 
+ static char *uk_next_tok(char **p)
+ {
+-	char *s = *p;
+-	char *start, *dst;
++	char *s = *p, *start, *dst;
+ 
+ 	while (*s == ' ' || *s == '\t')
+ 		s++;
+@@ -739,7 +1993,7 @@ int kw_unikernel_exec(void)
+ 	static char *argv_buf[UK_MAX_ARGS + 1];
+ 	static char *envp_buf[UK_MAX_ENV + 4];
+ 	int argc = 0, envc = 0;
+-	size_t stack_kb = 1024;
++	size_t stack_kb = 2048;
+ 	char *p, *tok;
+ 	bool after_sep = false;
+ 	void *stack;
+@@ -747,13 +2001,34 @@ int kw_unikernel_exec(void)
+ 	long rc;
+ 
+ 	uk_futex_init_once();
++#ifdef CONFIG_SMP
++	{
++		extern void rcu_expedite_gp(void);
++		rcu_expedite_gp();
++	}
++	uk_reap_wq = alloc_workqueue("uk_reap", WQ_PERCPU, 1);
++	set_cpus_allowed_ptr(current, cpumask_of(0));
++
++	/* Activate hardware MAP_PRIVATE COW over [__uk_cow_start, kw_uk_cow_heap_end)
++	 * BEFORE userland runs or forks! Everything outside stays MAP_SHARED. */
++	if (kw_uk_cow_heap_end > kw_uk_cow_heap_start) {
++		unsigned long cow_start = __uk_cow_start ? (unsigned long)__uk_cow_start : kw_uk_cow_heap_start;
++		unsigned long cow_size = kw_uk_cow_heap_end - cow_start;
++		int cow_rc = wasm_uk_cow_init(cow_start, cow_size);
++		if (cow_rc != 0)
++			pr_warn("unkernel: wasm_uk_cow_init(0x%lx, 0x%lx) failed: %d\n", cow_start, cow_size, cow_rc);
++	}
++#endif
++	uk_priv_init();
++
+ 	set_thread_flag(TIF_UNIKERNEL);
++	current->flags &= ~PF_KTHREAD;
+ 
+ 	uk_setup_fs();
+ 	uk_setup_net();
+ 
+-	argv_buf[argc++] = "unikernel";
+-	envp_buf[envc++] = "PATH=/bin:/usr/bin";
++	argv_buf[argc++] = "rekernel";
++	envp_buf[envc++] = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+ 	envp_buf[envc++] = "HOME=/";
+ 	envp_buf[envc++] = "TERM=xterm-256color";
+ 
+@@ -779,7 +2054,9 @@ int kw_unikernel_exec(void)
+ 	argv_buf[argc] = NULL;
+ 	envp_buf[envc] = NULL;
+ 
+-	stack = vzalloc(stack_kb << 10);
++	stack = uk_priv_alloc(stack_kb << 10);
++	if (!stack)
++		stack = vzalloc(stack_kb << 10);
+ 	if (!stack)
+ 		panic("unkernel: failed to allocate %zu KiB user stack", stack_kb);
+ 
+@@ -789,9 +2066,18 @@ int kw_unikernel_exec(void)
+ 
+ 	rc = kw_uk_call_on_stack(uk_run_main, &ctx,
+ 				 ((unsigned long)stack + (stack_kb << 10)) & ~15UL);
+-	vfree(stack);
++	if (uk_priv_owns((unsigned long)stack))
++		uk_priv_free((unsigned long)stack, stack_kb << 10);
++	else
++		vfree(stack);
+ 
+ 	ksys_sync();
++#ifdef CONFIG_BLK_DEV_KWDAX
++	{
++		extern void kwdax_sync_all(void);
++		kwdax_sync_all();
++	}
++#endif
+ 	wasm_halt((int)(rc & 0xff));
+ 	return 0;
+ }
+diff --git a/arch/wasm/kernel/vmlinux.lds.S b/arch/wasm/kernel/vmlinux.lds.S
+index 39c5a6eab..4f8f57ec9 100644
+--- a/arch/wasm/kernel/vmlinux.lds.S
++++ b/arch/wasm/kernel/vmlinux.lds.S
+@@ -107,4 +107,4 @@ SECTIONS
+  * Due to the way linker scripts are implemented in wasm-ld, any symbol-alias
+  * assignments have to happen after the symbol has been placed into the output.
+  */
+-jiffies = jiffies_64;
++/* jiffies alias in timer.c */
+diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
+index 62c43ddb4..00c98692a 100644
+--- a/arch/wasm/kernel/wasi.c
++++ b/arch/wasm/kernel/wasi.c
+@@ -76,6 +76,13 @@ static bool wasi_low(const void *p, size_t len)
+ 
+ static u64 notrace wasi_clock(u32 id)
+ {
++	u64 t = 0;
++
++	if (likely(wasi_low(&t, sizeof(t)))) {
++		if (wasi_clock_time_get(id, 1, wasi_ptr(&t)))
++			return 0;
++		return t;
++	}
+ 	if (wasi_clock_time_get(id, 1, wasi_ptr(&wasi_time)))
+ 		return 0;
+ 	return READ_ONCE(wasi_time);
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+index a703b6946..cb307568d 100644
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -236,10 +236,18 @@ void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
+  * off.
+  */
+ #ifdef CONFIG_KW_UNIKERNEL
++#include <linux/sizes.h>
+ static inline bool kw_uk_ptr_ok(unsigned long addr, unsigned long len)
+ {
+-	return addr >= memory_start && addr <= memory_end &&
+-	       len <= memory_end - addr;
++	if (addr >= memory_start && addr <= memory_end &&
++	    len <= memory_end - addr)
++		return true;
++#ifdef CONFIG_BLK_DEV_KWDAX
++	if (wasm_linear_end > SZ_4G && addr >= SZ_4G &&
++	    addr <= wasm_linear_end && len <= wasm_linear_end - addr)
++		return true;
++#endif
++	return false;
+ }
+ #endif
+ 
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+index bbe614b16..56397648b 100644
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -72,6 +72,10 @@ early_initcall(kw_cpu_setup);
+ /* A secondary CPU sets up its kwemu (smp.c), with the ISA CPU 0 enabled. */
+ void kw_cpu_start(void)
+ {
++#ifdef CONFIG_KW_UNIKERNEL
++	kw_loaded_mm = &init_mm;
++	return;
++#endif
+ 	struct kw_cpu *cpu = wasm_kw_cpu;
+ 
+ 	kw_cpu_init(cpu);
+diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
+index 95fb31fda..7abb44c84 100644
+--- a/drivers/block/kwdax.c
++++ b/drivers/block/kwdax.c
+@@ -8,12 +8,6 @@
+  * section (128 MiB) at a time on first dax_direct_access() via
+  * memremap_pages(MEMORY_DEVICE_FS_DAX), so large windows do not pay upfront
+  * boot time or RAM cost for untouched sections.
+- *
+- * Bio reads and writes copy directly to/from the DAX window under a read
+- * lock (`copying`), while host COMMIT flushes take the write lock so a bio
+- * is never half-committed. Discards round inward to the host page size and
+- * invoke UNMAP. Online resize raises WASM_IRQ_DAX; the work item re-queries
+- * host info and calls set_capacity_and_notify().
+  */
+ 
+ #include <linux/bio.h>
+@@ -40,7 +34,6 @@
+ #define KWDAX_MAX_DEVS		16
+ #define KWDAX_MINORS		16
+ 
+-/* Shared with the host (js/core/dax.ts); little-endian, packed. */
+ #define KWDAX_F_RO		(1U << 0)
+ 
+ struct kwdax_info {
+@@ -57,7 +50,6 @@ struct kwdax_done {
+ 	u32 pad;		/* 12 */
+ } __packed;
+ 
+-/* Host imports, module "unkernel" (js/core/dax.ts). */
+ int wasm_driver_dax_info(u32 idx, struct kwdax_info *info)
+ 	__unkernel_import(wasm_driver_dax_info);
+ int wasm_driver_dax_commit(u32 idx, u64 tag)
+@@ -84,12 +76,10 @@ struct kwdax_dev {
+ 	void *kaddr;
+ 	struct dax_device *dax;
+ 	struct gendisk *disk;
+-	/* Lazy per-section dev_pagemap array; serialized by map_lock. */
+ 	struct dev_pagemap *parts;
+ 	unsigned long *made_parts;
+ 	unsigned int nr_parts;
+ 	struct mutex map_lock;
+-	/* Read lock for bio copies, write lock for COMMIT flushes. */
+ 	struct rw_semaphore copying;
+ 	struct work_struct resize_work;
+ };
+@@ -98,7 +88,7 @@ static int kwdax_major;
+ static struct kwdax_dev *kwdax_devs[KWDAX_MAX_DEVS];
+ static unsigned int kwdax_ndevs;
+ 
+-#ifdef CONFIG_SMP
++#if defined(CONFIG_SMP) && !defined(CONFIG_KW_UNIKERNEL)
+ struct kwdax_info_call {
+ 	u32 idx;
+ 	struct kwdax_info *info;
+@@ -107,14 +97,12 @@ struct kwdax_info_call {
+ static long kwdax_info_cpu0(void *arg)
+ {
+ 	struct kwdax_info_call *c = arg;
+-
+ 	return wasm_driver_dax_info(c->idx, c->info);
+ }
+ 
+ static int kwdax_host_info(u32 idx, struct kwdax_info *info)
+ {
+ 	struct kwdax_info_call c = { .idx = idx, .info = info };
+-
+ 	return (int)kw_host_call(kwdax_info_cpu0, &c);
+ }
+ 
+@@ -126,14 +114,12 @@ struct kwdax_commit_call {
+ static long kwdax_commit_cpu0(void *arg)
+ {
+ 	struct kwdax_commit_call *c = arg;
+-
+ 	return wasm_driver_dax_commit(c->idx, c->tag);
+ }
+ 
+ static int kwdax_host_commit(u32 idx, u64 tag)
+ {
+ 	struct kwdax_commit_call c = { .idx = idx, .tag = tag };
+-
+ 	return (int)kw_host_call(kwdax_commit_cpu0, &c);
+ }
+ 
+@@ -147,14 +133,12 @@ struct kwdax_unmap_call {
+ static long kwdax_unmap_cpu0(void *arg)
+ {
+ 	struct kwdax_unmap_call *c = arg;
+-
+ 	return wasm_driver_dax_unmap(c->idx, c->off, c->len, c->tag);
+ }
+ 
+ static int kwdax_host_unmap(u32 idx, u64 off, u64 len, u64 tag)
+ {
+ 	struct kwdax_unmap_call c = { .idx = idx, .off = off, .len = len, .tag = tag };
+-
+ 	return (int)kw_host_call(kwdax_unmap_cpu0, &c);
+ }
+ #else
+@@ -202,14 +186,12 @@ static int kwdax_unmap_sync(struct kwdax_dev *kd, u64 off, u64 len)
+ 	return w.status;
+ }
+ 
+-/* Section index within the DAX window covering byte @offset. */
+ static unsigned int kwdax_part(const struct kwdax_dev *kd, u64 offset)
+ {
+ 	return ((kd->phys + offset) >> PA_SECTION_SHIFT) -
+ 	       (kd->phys >> PA_SECTION_SHIFT);
+ }
+ 
+-/* Populate struct pages for section @part with map_lock held. */
+ static int kwdax_make_part(struct kwdax_dev *kd, unsigned int part)
+ {
+ 	struct dev_pagemap *pgmap = &kd->parts[part];
+@@ -222,13 +204,11 @@ static int kwdax_make_part(struct kwdax_dev *kd, unsigned int part)
+ 	if (IS_ERR(kaddr))
+ 		return PTR_ERR(kaddr);
+ 	WARN_ON_ONCE(kaddr != kd->kaddr + (pgmap->range.start - kd->phys));
+-	/* Pairs with test_bit_acquire() in kwdax_make_parts(). */
+ 	smp_mb__before_atomic();
+ 	set_bit(part, kd->made_parts);
+ 	return 0;
+ }
+ 
+-/* Ensure struct pages exist for [offset, offset + len). May sleep. */
+ static int kwdax_make_parts(struct kwdax_dev *kd, u64 offset, u64 len)
+ {
+ 	unsigned int part = kwdax_part(kd, offset);
+@@ -291,6 +271,8 @@ static int kwdax_flush(struct kwdax_dev *kd)
+ {
+ 	int err;
+ 
++	if (IS_ENABLED(CONFIG_KW_UNIKERNEL))
++		return kwdax_commit_sync(kd);
+ 	down_write(&kd->copying);
+ 	err = kwdax_commit_sync(kd);
+ 	up_write(&kd->copying);
+diff --git a/fs/eventpoll.c b/fs/eventpoll.c
+index c6e1d683e..63230a588 100644
+--- a/fs/eventpoll.c
++++ b/fs/eventpoll.c
+@@ -1498,6 +1498,12 @@ static int ep_poll_callback(wait_queue_entry_t *wait, unsigned mode, int sync, v
+ 	int ewake = 0;
+ 
+ 	spin_lock_irqsave(&ep->lock, flags);
++#ifdef CONFIG_KW_UNIKERNEL
++	{
++		extern void kw_hnet_notify_guest_event(void);
++		kw_hnet_notify_guest_event();
++	}
++#endif
+ 
+ 	ep_set_busy_poll_napi_id(epi);
+ 
+diff --git a/kernel/cpu.c b/kernel/cpu.c
+index b3c8553d7..a39c3860d 100644
+--- a/kernel/cpu.c
++++ b/kernel/cpu.c
+@@ -3337,3 +3337,18 @@ static int __init mitigations_parse_cmdline(char *arg)
+ }
+ #endif
+ early_param("mitigations", mitigations_parse_cmdline);
++
++#ifdef CONFIG_KW_UNIKERNEL
++#ifdef CONFIG_SMP
++int kw_uk_cpu_up_target(unsigned int cpu, enum cpuhp_state target)
++{
++	return cpu_up(cpu, target);
++}
++#ifdef CONFIG_HOTPLUG_CPU
++int kw_uk_cpu_down(unsigned int cpu)
++{
++	return cpu_down(cpu, CPUHP_OFFLINE);
++}
++#endif
++#endif
++#endif
+diff --git a/kernel/fork.c b/kernel/fork.c
+index ddd3dbc08..d176b39cf 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -3461,3 +3461,61 @@ static int __init init_fork_sysctl(void)
+ }
+ 
+ subsys_initcall(init_fork_sysctl);
++
++#ifdef CONFIG_KW_UNIKERNEL
++struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu)
++{
++	struct kernel_clone_args args = {
++		.flags = clone_flags,
++		.exit_signal = SIGCHLD,
++	};
++	struct task_struct *p;
++
++	p = copy_process(NULL, 0, NUMA_NO_NODE, &args);
++	if (IS_ERR(p))
++		return p;
++	p->flags &= ~PF_KTHREAD;
++	task_thread_info(p)->flags &= ~_TIF_NEVER_RUN;
++	set_ti_thread_flag(task_thread_info(p), TIF_UNIKERNEL);
++	p->thread.uk_tls = current->thread.uk_tls;
++	p->thread.uk_fork_cpu = target_cpu;
++#ifdef CONFIG_SMP
++	{
++		extern unsigned int kw_cpu_gen[NR_CPUS];
++		p->thread.stack_cpu = target_cpu;
++		p->thread.stack_gen = kw_cpu_gen[target_cpu];
++	}
++	p->thread_info.cpu = target_cpu;
++	cpumask_copy(&p->cpus_mask, cpumask_of(target_cpu));
++	p->cpus_ptr = &p->cpus_mask;
++	p->nr_cpus_allowed = 1;
++#endif
++	return p;
++}
++
++void kw_uk_fork_wake(struct task_struct *p)
++{
++	wake_up_new_task(p);
++}
++
++pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu)
++{
++	struct task_struct *p;
++	pid_t nr;
++
++	p = copy_process(NULL, 0, NUMA_NO_NODE, args);
++	if (IS_ERR(p))
++		return PTR_ERR(p);
++#ifdef CONFIG_SMP
++	if (target_cpu >= 0) {
++		p->thread_info.cpu = target_cpu;
++		cpumask_copy(&p->cpus_mask, cpumask_of(target_cpu));
++		p->cpus_ptr = &p->cpus_mask;
++		p->nr_cpus_allowed = 1;
++	}
++#endif
++	nr = task_pid_vnr(p);
++	wake_up_new_task(p);
++	return nr;
++}
++#endif
+diff --git a/kernel/kthread.c b/kernel/kthread.c
+index 2fc38bea6..662472939 100644
+--- a/kernel/kthread.c
++++ b/kernel/kthread.c
+@@ -310,7 +310,7 @@ static void __kthread_parkme_restartable(struct kthread *self)
+ 
+ void kthread_parkme(void)
+ {
+-	__kthread_parkme(to_kthread(current));
++	__kthread_parkme_restartable(to_kthread(current));
+ }
+ EXPORT_SYMBOL_GPL(kthread_parkme);
+ 
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 44d552eb7..a738a653b 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -8808,8 +8808,12 @@ static void balance_push(struct rq *rq)
+ 		 * pinned and scheduled out tasks on the runqueue. They
+ 		 * need to leave the migrate disabled section first.
+ 		 */
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++		if (!rq->nr_running && rcuwait_active(&rq->hotplug_wait)) {
++#else
+ 		if (!rq->nr_running && !rq_has_pinned_tasks(rq) &&
+ 		    rcuwait_active(&rq->hotplug_wait)) {
++#endif
+ 			raw_spin_rq_unlock(rq);
+ 			rcuwait_wake_up(&rq->hotplug_wait);
+ 			raw_spin_rq_lock(rq);
+@@ -8860,9 +8864,15 @@ static void balance_hotplug_wait(void)
+ {
+ 	struct rq *rq = this_rq();
+ 
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++	rcuwait_wait_event(&rq->hotplug_wait,
++			   rq->nr_running == 1,
++			   TASK_UNINTERRUPTIBLE);
++#else
+ 	rcuwait_wait_event(&rq->hotplug_wait,
+ 			   rq->nr_running == 1 && !rq_has_pinned_tasks(rq),
+ 			   TASK_UNINTERRUPTIBLE);
++#endif
+ }
+ 
+ #else /* !CONFIG_HOTPLUG_CPU: */
+@@ -9174,7 +9184,11 @@ int sched_cpu_dying(unsigned int cpu)
+ 
+ 	rq_lock_irqsave(rq, &rf);
+ 	update_rq_clock(rq);
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++	if (rq->nr_running != 1) {
++#else
+ 	if (rq->nr_running != 1 || rq_has_pinned_tasks(rq)) {
++#endif
+ 		WARN(true, "Dying CPU not properly vacated!");
+ 		dump_rq_tasks(rq, KERN_WARNING);
+ 	}
+diff --git a/kernel/time/timer.c b/kernel/time/timer.c
+index fc374444a..1778ceb08 100644
+--- a/kernel/time/timer.c
++++ b/kernel/time/timer.c
+@@ -59,6 +59,7 @@
+ #include <trace/events/timer.h>
+ 
+ __visible u64 jiffies_64 __cacheline_aligned_in_smp = INITIAL_JIFFIES;
++__visible extern unsigned long volatile jiffies __attribute__((alias("jiffies_64")));
+ 
+ EXPORT_SYMBOL(jiffies_64);
+ 
+diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
+index 4c088366a..531b6c4c3 100644
+--- a/net/vmw_vsock/kwvsock.c
++++ b/net/vmw_vsock/kwvsock.c
+@@ -161,16 +161,15 @@ static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
+ 	 * cannot race the work item); else in order behind the waiting
+ 	 * packets.
+ 	 */
+-#ifdef CONFIG_SMP
+-	if (smp_processor_id()) {
++static DEFINE_SPINLOCK(kwvsock_tx_lock);
++	unsigned long tx_flags;
++	bool sent;
++
++	spin_lock_irqsave(&kwvsock_tx_lock, tx_flags);
++	sent = skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb);
++	if (!sent)
+ 		virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
+-		queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
+-		return len;
+-	}
+-#endif
+-	if (skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb))
+-		return len;
+-	virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
++	spin_unlock_irqrestore(&kwvsock_tx_lock, tx_flags);
+ 	return len;
+ }
+ 
+diff --git a/arch/wasm/configs/kw_unikernel_smp_defconfig b/arch/wasm/configs/kw_unikernel_smp_defconfig
+new file mode 100644
+index 000000000..94a623d87
+--- /dev/null
++++ b/arch/wasm/configs/kw_unikernel_smp_defconfig
+@@ -0,0 +1,74 @@
++# rekernel: pure wasm64 SFI SMP + Process-Split COW fork() + XFS FS-DAX (zero ARM)
++# CONFIG_LOCALVERSION_AUTO is not set
++CONFIG_DEFAULT_HOSTNAME="rekernel"
++CONFIG_SMP=y
++CONFIG_NR_CPUS=32
++CONFIG_HOTPLUG_CPU=y
++CONFIG_KW_UNIKERNEL=y
++CONFIG_SYSVIPC=y
++CONFIG_POSIX_MQUEUE=y
++CONFIG_SPARSEMEM=y
++CONFIG_SPARSEMEM_MANUAL=y
++CONFIG_MEMORY_HOTPLUG=y
++CONFIG_MEMORY_HOTREMOVE=y
++CONFIG_ZONE_DEVICE=y
++CONFIG_FS_DAX=y
++CONFIG_PAGE_BLOCK_MAX_ORDER=10
++CONFIG_CONTIG_ALLOC=y
++CONFIG_NO_HZ_IDLE=y
++CONFIG_HIGH_RES_TIMERS=y
++CONFIG_BLK_DEV_INITRD=y
++# CONFIG_RD_BZIP2 is not set
++# CONFIG_RD_LZMA is not set
++# CONFIG_RD_XZ is not set
++# CONFIG_RD_LZO is not set
++# CONFIG_RD_LZ4 is not set
++# CONFIG_RD_ZSTD is not set
++CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
++CONFIG_INIT_STACK_NONE=y
++CONFIG_EXPERT=y
++# CONFIG_KALLSYMS is not set
++# CONFIG_IO_URING is not set
++# CONFIG_BPF_SYSCALL is not set
++# CONFIG_SWAP is not set
++# CONFIG_COREDUMP is not set
++# CONFIG_MODULES is not set
++# CONFIG_BINFMT_ELF is not set
++# CONFIG_BINFMT_SCRIPT is not set
++# CONFIG_BINFMT_MISC is not set
++CONFIG_NET=y
++CONFIG_UNIX=y
++CONFIG_INET=y
++# CONFIG_IPV6 is not set
++CONFIG_NETDEVICES=y
++# CONFIG_ETHERNET is not set
++# CONFIG_WLAN is not set
++# CONFIG_WIRELESS is not set
++CONFIG_KWNET=y
++CONFIG_VSOCKETS=y
++CONFIG_KWVSOCK=y
++CONFIG_BLOCK=y
++CONFIG_BLK_DEV=y
++CONFIG_BLK_DEV_KWBLK=y
++CONFIG_BLK_DEV_KWDAX=y
++CONFIG_EXT4_FS=y
++CONFIG_XFS_FS=y
++CONFIG_XFS_POSIX_ACL=y
++CONFIG_KWSHM=y
++CONFIG_TTY=y
++# CONFIG_VT is not set
++# CONFIG_INPUT is not set
++# CONFIG_HID_SUPPORT is not set
++# CONFIG_USB_SUPPORT is not set
++# CONFIG_SOUND is not set
++CONFIG_HVC_WASM=y
++# CONFIG_LEGACY_PTYS is not set
++# CONFIG_HW_RANDOM is not set
++CONFIG_PROC_FS=y
++CONFIG_SYSFS=y
++CONFIG_TMPFS=y
++CONFIG_TMPFS_POSIX_ACL=y
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++CONFIG_PRINTK=y
++CONFIG_FRAME_WARN=3072

@@ -51,3 +51,4 @@ wasm-add-CONFIG_KW_UNIKERNEL-for-native-wasm64-unike.patch
 wasm-add-kw_unikernel_defconfig.patch
 mm-vmalloc-flat-provide-find_vmap_area-stub.patch
 wasm-add-kw_fs_hardened_defconfig.patch
+wasm-unikernel-smp-cow-fork-hnet-dax.patch
