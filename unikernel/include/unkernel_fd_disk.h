@@ -17,6 +17,8 @@ struct fd_disk {
 	int fd;
 	int close_on_exit;
 	int ro;
+	/* Only the guest thread runs these synchronous block callbacks. */
+	int flush_failed;
 };
 
 static int fd_disk_read(void *ctx, uint64_t offset, uint8_t *buf, size_t len) {
@@ -41,6 +43,8 @@ static int fd_disk_write(void *ctx, uint64_t offset, const uint8_t *buf, size_t 
 	struct fd_disk *d = (struct fd_disk *)ctx;
 	if (d->ro)
 		return -KW_EROFS;
+	if (d->flush_failed)
+		return -KW_EIO;
 	size_t off = 0;
 	while (off < len) {
 		ssize_t n = pwrite(d->fd, buf + off, len - off, (off_t)(offset + off));
@@ -57,7 +61,20 @@ static int fd_disk_flush(void *ctx) {
 	struct fd_disk *d = (struct fd_disk *)ctx;
 	if (d->ro)
 		return 0;
-	return fsync(d->fd) == 0 ? 0 : -KW_EIO;
+	if (d->flush_failed)
+		return -KW_EIO;
+	/* Darwin fsync alone does not drain the drive's volatile cache. */
+#if defined(__APPLE__)
+	int rc = fcntl(d->fd, F_FULLFSYNC);
+#else
+	int rc = fsync(d->fd);
+#endif
+	if (rc == 0)
+		return 0;
+	/* Writeback may have discarded dirty pages. A successful retry
+	 * cannot prove the missing writes ever reached the disk. */
+	d->flush_failed = 1;
+	return -KW_EIO;
 }
 
 static int add_fd_disk(struct fd_disk *fd_disks, kw_w2c_blk_ops_t *blk_ops,
@@ -76,6 +93,7 @@ static int add_fd_disk(struct fd_disk *fd_disks, kw_w2c_blk_ops_t *blk_ops,
 	fd_disks[idx].fd = fd;
 	fd_disks[idx].ro = ro;
 	fd_disks[idx].close_on_exit = close_on_exit;
+	fd_disks[idx].flush_failed = 0;
 
 	memset(&blk_ops[idx], 0, sizeof(blk_ops[idx]));
 	blk_ops[idx].ctx = &fd_disks[idx];
