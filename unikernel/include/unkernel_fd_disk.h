@@ -64,11 +64,14 @@ static int fd_disk_flush(void *ctx) {
 	if (d->flush_failed)
 		return -KW_EIO;
 	/* Darwin fsync alone does not drain the drive's volatile cache. */
+	int rc;
+	do {
 #if defined(__APPLE__)
-	int rc = fcntl(d->fd, F_FULLFSYNC);
+		rc = fcntl(d->fd, F_FULLFSYNC);
 #else
-	int rc = fsync(d->fd);
+		rc = fsync(d->fd);
 #endif
+	} while (rc < 0 && errno == EINTR);
 	if (rc == 0)
 		return 0;
 	/* Writeback may have discarded dirty pages. A successful retry
