@@ -72,7 +72,14 @@ interface CustomSections {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
-const wabtDir = path.join(repoRoot, "unikernel/wabt");
+const wabtDir = (() => {
+	const candidates = [
+		process.env.UNKERNEL_WABT_DIR,
+		path.join(repoRoot, "../wabt"),
+		path.join(repoRoot, "unikernel/wabt"),
+	].filter((p): p is string => Boolean(p));
+	return candidates.find((p) => existsSync(path.join(p, "wasm2c/wasm-rt.h"))) ?? path.join(repoRoot, "../wabt");
+})();
 const wabtBuildDir = path.join(repoRoot, "vendor/build/wabt");
 const hostSrc = path.join(here, "wasm2c-host.c");
 const includeDir = path.join(repoRoot, "unikernel/include");
@@ -178,15 +185,6 @@ function ensureWasm2c(override?: string): { wasm2cBin: string; runtimeDir: strin
 			statSync(path.join(wabtDir, "src/template/wasm2c.declarations.c")).mtimeMs > statSync(builtWasm2c).mtimeMs;
 		if (needsBuild) {
 			const picosha = path.join(wabtDir, "third_party/picosha2/picosha2.h");
-			if (!existsSync(picosha) || !existsSync(path.join(defaultSimde, "simde"))) {
-				try {
-					execFileSync("git", ["-C", wabtDir, "submodule", "update", "--init", "third_party/picosha2", "third_party/simde"], {
-						stdio: "inherit",
-					});
-				} catch {
-					// Proceed; system OpenSSL / external SIMDe may still work
-				}
-			}
 			const cmakeArgs = [
 				"-S", wabtDir,
 				"-B", wabtBuildDir,
@@ -215,7 +213,7 @@ function ensureWasm2c(override?: string): { wasm2cBin: string; runtimeDir: strin
 			simdeDir: existsSync(defaultSimde) ? defaultSimde : undefined,
 		};
 	}
-	throw new Error("wasm2c not found: initialize submodule unikernel/wabt or pass --wasm2c PATH");
+	throw new Error("wasm2c not found: set UNKERNEL_WABT_DIR or pass --wasm2c PATH");
 }
 
 function escapeCString(s: string): string {
