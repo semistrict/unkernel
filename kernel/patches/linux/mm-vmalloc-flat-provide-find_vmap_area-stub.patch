@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 12 Dec 2026 22:27:00 +0000
+Subject: [PATCH] mm: vmalloc-flat: provide find_vmap_area() stub
+
+CONFIG_HARDENED_USERCOPY calls find_vmap_area() from mm/usercopy.c.
+Under CONFIG_VMALLOC_FLAT there are no vmap areas (is_vmalloc_addr()
+is always false), so return NULL.
+---
+ mm/vmalloc-flat.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/mm/vmalloc-flat.c b/mm/vmalloc-flat.c
+--- a/mm/vmalloc-flat.c
++++ b/mm/vmalloc-flat.c
+@@ -312,6 +312,11 @@ int is_vmalloc_or_module_addr(const void *x)
+ 	return 0;
+ }
+ 
++struct vmap_area *find_vmap_area(unsigned long addr)
++{
++	return NULL;
++}
++
+ void vfree_atomic(const void *addr)
+ {
+ 	kfree(addr);

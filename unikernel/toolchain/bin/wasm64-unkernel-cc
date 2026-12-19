@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 unkernel contributors
+# Dispatcher for wasm64-unkernel-* / wasm64-unknown-linux-musl-* toolchain shims.
+set -euo pipefail
+
+self="$(basename "$0")"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+case "$self" in
+  *-cc|*-clang|*-gcc)       mode=cc ;;
+  *-c++|*-clang++|*-g++)    mode=c++ ;;
+  *-ld)                     mode=ld ;;
+  *-ar)                     mode=ar ;;
+  *-ranlib)                 mode=ranlib ;;
+  *-nm)                     mode=nm ;;
+  *-strip)                  mode=strip ;;
+  *-objdump)                mode=objdump ;;
+  *-readelf)                mode=readelf ;;
+  *-pkg-config)             mode=pkg-config ;;
+  *)
+    echo "wasm64-unkernel-dispatch: unrecognized tool name: $self" >&2
+    exit 2
+    ;;
+esac
+
+exec "${KW_UK_NODE:-node}" "$here/../driver.mjs" "$mode" "$@"
