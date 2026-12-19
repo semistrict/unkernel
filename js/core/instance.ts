@@ -4,6 +4,7 @@
 // inline VM and inside a kernel worker. The SDK entry is create-kernel.ts.
 
 import { MAX_DEVS, type BlockDevice, type BlockStats } from "./block.ts";
+import type { DaxDevice, DaxHost, DaxStats } from "./dax.ts";
 import type { CpuBlocker, CpuEndpoint, CpuInit, CpuLimit } from "./cpu.ts";
 import type { DisplayFrame, DisplayHost, DisplayMode, DisplayOption, DisplaySize, DisplayStats } from "./display.ts";
 import type { Evdev, InputHost, InputState, InputStats } from "./input.ts";
@@ -139,6 +140,8 @@ export interface CreateKernelOptions {
 	 * most 16 (MAX_DEVS), the distro image included: more is a BootError.
 	 */
 	disks?: Array<BlockDevice | DiskSpec>;
+	/** kwdax DAX-backed block devices inside memory64 linear memory (/dev/kwdax0, ...; inline only). */
+	dax?: DaxDevice[];
 	/**
 	 * A distro image for the base initramfs of the bundled kernel
 	 * (unkernel.wasm, which mounts the disk labelled kwroot read-only under
@@ -489,6 +492,7 @@ export interface InstanceStats extends KernelStats {
 	/** Milliseconds to download and compile the kernel (0 if a Module was given). */
 	compileMs: number;
 	block: BlockStats;
+	dax?: DaxStats;
 	net?: NetStats;
 	/** JIT counters, of all CPUs together. */
 	jit: JitStats;
@@ -1116,6 +1120,7 @@ export class KernelInstance implements KernelHandle {
 			cpuLimit: k.cpuLimit && { ...k.cpuLimit },
 			compileMs: this.#compileMs,
 			block: k.block.allStats(),
+			dax: k.dax.enabled ? { ...k.dax.stats } : undefined,
 			jit: k.jitStatsAll(),
 			jitCpus: k.cpus > 1 ? k.jitStatsPerCpu() : undefined,
 			kwemu: k.jit.kwemuStats(),
@@ -1162,9 +1167,14 @@ export class KernelInstance implements KernelHandle {
 		return c.enabled ? { get format() { return c.format; } } : undefined;
 	}
 
-	/** Memory actually allocated, in MiB. */
+	/** Memory actually allocated (guest RAM), in MiB. */
 	get memoryMiB(): number {
-		return this.kernel.memory.buffer.byteLength / 1048576;
+		return (this.kernel.ramBytes || this.kernel.memory.buffer.byteLength) / 1048576;
+	}
+
+	/** With the dax option: the DAX host (resize(), window(), stats). */
+	get dax(): DaxHost | undefined {
+		return this.kernel.dax.enabled ? this.kernel.dax : undefined;
 	}
 
 	get memory64(): boolean {
@@ -1358,7 +1368,7 @@ export async function bootLocalKernel(
 	// From here a failure ends the Tailscale node too: before the instance exists through this catch, after it through its exit.
 	try {
 		kernel = new Kernel({
-			module, initrd, cmdline, disks, net,
+			module, initrd, cmdline, disks, dax: opts.dax, net,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,

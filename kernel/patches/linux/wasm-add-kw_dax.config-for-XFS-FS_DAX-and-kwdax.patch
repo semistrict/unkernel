@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sat, 19 Dec 2026 12:22:50 +0200
+Subject: [PATCH] wasm: add kw_dax.config for XFS, FS_DAX, and kwdax
+
+---
+ arch/wasm/configs/kw_dax.config | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+ create mode 100644 arch/wasm/configs/kw_dax.config
+
+diff --git a/arch/wasm/configs/kw_dax.config b/arch/wasm/configs/kw_dax.config
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/configs/kw_dax.config
+@@ -0,0 +1,15 @@
++# unkernel memory64 DAX build: merged over kw_defconfig
++# (make kw_defconfig kw_dax.config). Enables SPARSEMEM + ZONE_DEVICE + FS_DAX,
++# XFS and the kwdax block driver for DAX windows at >= 4 GiB.
++# CONFIG_FLATMEM_MANUAL is not set
++CONFIG_SPARSEMEM_MANUAL=y
++CONFIG_MEMORY_HOTPLUG=y
++CONFIG_MEMORY_HOTREMOVE=y
++CONFIG_ZONE_DEVICE=y
++CONFIG_FS_DAX=y
++CONFIG_XFS_FS=y
++CONFIG_BLK_DEV_KWDAX=y
++CONFIG_XFS_POSIX_ACL=y
++CONFIG_NFSD=y
++CONFIG_NFSD_V4=y
++CONFIG_NFSD_LEGACY_CLIENT_TRACKING=y
