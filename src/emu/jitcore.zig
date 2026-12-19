@@ -147,6 +147,9 @@ pub const cap_v2: u32 = 256;
 pub const cap_chain: u32 = 512;
 /// The engine compiles both WebAssembly wide multiply instructions.
 pub const cap_wide_mul: u32 = 1024;
+/// Static AOT cache host: compile single-block deterministic modules and do
+/// not grow or merge combinatorial regions across runs (`st.region_max = 1`).
+pub const cap_no_grow: u32 = 2048;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
 /// grows along them only after 2^chain_grow_shift times as many exits as
 /// along exits through `run` (each grow compiles the region again).
@@ -467,9 +470,9 @@ pub fn init(cpu: *Cpu) void {
     askHost(st);
     st.xfer_log_n = xfer_log_cap + 1;
     clearXfer(cpu);
-    st.region_max = max_members;
+    st.region_max = if (st.caps & cap_no_grow != 0) 1 else max_members;
     // 0: never (no member counts that many exits)
-    st.grow_threshold = if (options.jit_grow == 0) std.math.maxInt(u32) else options.jit_grow;
+    st.grow_threshold = if (options.jit_grow == 0 or st.caps & cap_no_grow != 0) std.math.maxInt(u32) else options.jit_grow;
     // Volatile stores: no memcpy import in the wasm object.
     const t: *volatile AesTab = &st.aes;
     const A = core.aes;
@@ -2088,23 +2091,28 @@ pub fn Jit(comptime I: type) type {
                     Emit.patchSleb32(&st.buf, rg.op_patch[m], @bitCast(cpu.priv.blocks[rg.idx[m]].op));
                 }
             }
-            if (grow) |g| {
-                // (Making room in the tenured ring may have freed it already.)
-                if (st.owner[g] != 0) freeSlot(cpu, g, .exit_grow);
-                st.exit_grows += 1;
-            }
             const i = allocSlot(cpu);
             // A guest-only module would never be entered (cut down to its guests).
             var home = false;
             for (rg.idx[0..rg.n]) |x| home = home or cpu.priv.blocks[x].jx.st < compiled;
-            if (!home) return;
+            if (!home and grow == null) return;
             st.max_bytes = @max(st.max_bytes, @as(u32, @intCast(len)));
             st.size[i] = @intCast(len);
             const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_warm);
             if (r < 0) {
-                if (hot) b.jx.st = never;
+                if (grow) |g| {
+                    st.page[g] |= page_closed;
+                } else if (hot) {
+                    b.jx.st = never;
+                }
                 st.fails += 1;
                 return;
+            }
+            if (grow) |g| {
+                // Free the replaced region only after the grown module compiled
+                // so a host refusal keeps the existing compiled region alive.
+                if (st.owner[g] != 0) freeSlot(cpu, g, .exit_grow);
+                st.exit_grows += 1;
             }
             costShift(st, r);
             st.owner[i] = rg.idx[0] + 1;
