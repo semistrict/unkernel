@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 2 Dec 2026 01:29:39 +0000
+Subject: [PATCH] mm: allow MEMORY_HOTPLUG with SPARSEMEM and VMALLOC_FLAT
+
+On architectures with CONFIG_VMALLOC_FLAT (arch/wasm) there is no
+kernel MMU to back SPARSEMEM_VMEMMAP, yet ZONE_DEVICE and FS_DAX still
+need MEMORY_HOTPLUG and MEMORY_HOTREMOVE to populate struct pages for
+device windows lazily per section.
+
+Allow MEMORY_HOTPLUG when SPARSEMEM and VMALLOC_FLAT are enabled and
+provide online_mem_sections(), offline_mem_sections(),
+sparse_add_section() and sparse_remove_section() in mm/sparse.c for
+!SPARSEMEM_VMEMMAP, allocating each section memmap with
+alloc_pages_exact_nid().
+---
+ mm/Kconfig  |  2 +-
+ mm/sparse.c | 94 ++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 94 insertions(+), 2 deletions(-)
+
+diff --git a/mm/Kconfig b/mm/Kconfig
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -514,7 +514,7 @@ config ARCH_ENABLE_MEMORY_HOTPLUG
+ menuconfig MEMORY_HOTPLUG
+ 	bool "Memory hotplug"
+ 	select MEMORY_ISOLATION
+-	depends on SPARSEMEM_VMEMMAP
++	depends on SPARSEMEM_VMEMMAP || (SPARSEMEM && VMALLOC_FLAT)
+ 	depends on ARCH_ENABLE_MEMORY_HOTPLUG
+ 	depends on 64BIT
+ 	select NUMA_KEEP_MEMINFO if NUMA
+diff --git a/mm/sparse.c b/mm/sparse.c
+--- a/mm/sparse.c
++++ b/mm/sparse.c
+@@ -220,7 +220,7 @@ unsigned long __init section_map_size(void)
+ }
+ 
+ #else
+-unsigned long __init section_map_size(void)
++unsigned long section_map_size(void)
+ {
+ 	return PAGE_ALIGN(sizeof(struct page) * PAGES_PER_SECTION);
+ }
+@@ -352,3 +352,95 @@ void __init sparse_init(void)
+ 	sparse_init_subsection_map();
+ 	vmemmap_populate_print_last();
+ }
++
++#if defined(CONFIG_MEMORY_HOTPLUG) && !defined(CONFIG_SPARSEMEM_VMEMMAP)
++void online_mem_sections(unsigned long start_pfn, unsigned long end_pfn)
++{
++	unsigned long pfn;
++
++	for (pfn = start_pfn; pfn < end_pfn; pfn += PAGES_PER_SECTION) {
++		unsigned long section_nr = pfn_to_section_nr(pfn);
++		struct mem_section *ms = __nr_to_section(section_nr);
++
++		ms->section_mem_map |= SECTION_IS_ONLINE;
++	}
++}
++
++void offline_mem_sections(unsigned long start_pfn, unsigned long end_pfn)
++{
++	unsigned long pfn;
++
++	for (pfn = start_pfn; pfn < end_pfn; pfn += PAGES_PER_SECTION) {
++		unsigned long section_nr = pfn_to_section_nr(pfn);
++		struct mem_section *ms = __nr_to_section(section_nr);
++
++		ms->section_mem_map &= ~SECTION_IS_ONLINE;
++	}
++}
++
++int __meminit sparse_add_section(int nid, unsigned long start_pfn,
++		unsigned long nr_pages, struct vmem_altmap *altmap,
++		struct dev_pagemap *pgmap)
++{
++	unsigned long section_nr = pfn_to_section_nr(start_pfn);
++	unsigned long size = section_map_size();
++	struct mem_section_usage *usage;
++	struct mem_section *ms;
++	struct page *memmap;
++	int ret;
++
++	ret = sparse_index_init(section_nr, nid);
++	if (ret < 0)
++		return ret;
++
++	ms = __nr_to_section(section_nr);
++	if (valid_section(ms))
++		return -EEXIST;
++
++	usage = kzalloc_node(mem_section_usage_size(), GFP_KERNEL, nid);
++	if (!usage)
++		return -ENOMEM;
++
++	memmap = alloc_pages_exact_nid(nid, size, GFP_KERNEL | __GFP_ZERO);
++	if (!memmap) {
++		kfree(usage);
++		return -ENOMEM;
++	}
++
++	memmap_pages_add(size >> PAGE_SHIFT);
++	page_init_poison(memmap + (start_pfn - section_nr_to_pfn(section_nr)),
++			 sizeof(struct page) * nr_pages);
++
++	__section_mark_present(ms, section_nr);
++	sparse_init_one_section(ms, section_nr, memmap, usage, 0);
++	return 0;
++}
++
++void sparse_remove_section(unsigned long pfn, unsigned long nr_pages,
++		struct vmem_altmap *altmap, struct dev_pagemap *pgmap)
++{
++	unsigned long section_nr = pfn_to_section_nr(pfn);
++	struct mem_section *ms = __nr_to_section(section_nr);
++	struct page *memmap;
++
++	if (WARN_ON_ONCE(!valid_section(ms)))
++		return;
++
++	memmap = __section_mem_map_addr(ms) + section_nr_to_pfn(section_nr);
++	ms->section_mem_map &= ~SECTION_HAS_MEM_MAP;
++
++	if (ms->usage && !PageReserved(virt_to_page(ms->usage))) {
++		kfree_rcu(ms->usage, rcu);
++		WRITE_ONCE(ms->usage, NULL);
++	}
++
++	if (!early_section(ms)) {
++		unsigned long size = section_map_size();
++
++		free_pages_exact(memmap, size);
++		memmap_pages_add(-(long)(size >> PAGE_SHIFT));
++	}
++
++	ms->section_mem_map = 0;
++}
++#endif /* CONFIG_MEMORY_HOTPLUG && !CONFIG_SPARSEMEM_VMEMMAP */
