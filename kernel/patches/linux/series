@@ -50,3 +50,16 @@ xfs-add-kthread-park-points-for-ARCH_TASKS_STAY.patch
 wasm-add-SPARSEMEM-ZONE_DEVICE-and-DAX-memory-layout.patch
 wasm-kwdax-DAX-backed-block-devices-in-linear-memory.patch
 wasm-add-kw_dax.config-for-XFS-FS_DAX-and-kwdax.patch
+wasm-add-CONFIG_KW_UNIKERNEL-for-native-wasm64-unike.patch
+wasm-add-kw_unikernel_defconfig.patch
+mm-vmalloc-flat-provide-find_vmap_area-stub.patch
+wasm-add-kw_fs_hardened_defconfig.patch
+wasm-unikernel-SMP-COW-fork-HOTPLUG_CPU-hnet-FS-DAX-.patch
+wasm-unikernel-a-program-s-threads-on-every-CPU-each.patch
+wasm-unikernel-place-.uk.user.bss-in-the-image.patch
+wasm-unikernel-run-the-task-s-work-as-its-system-cal.patch
+wasm-unikernel-a-writable-shared-DAX-mapping-unshare.patch
+wasm-unikernel-fix-MAP_SHARED-writeback-MAP_FIXED-fi.patch
+wasm-unikernel-fix-futex-hash-bucket-collision-deadl.patch
+wasm-unikernel-harden-syscall-pointer-length-bounds-.patch
+wasm-unikernel-publish-clone-tid-before-wake-and-unm.patch
