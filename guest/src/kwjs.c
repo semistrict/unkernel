@@ -51,6 +51,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -488,18 +489,31 @@ static int connect_host(int min_fd)
 		.svm_cid = VMADDR_CID_HOST,
 		.svm_port = KWJS_PORT,
 	};
-	int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#ifdef RK_BROWSER_WASM64
+	for (int tries = 0; tries < 500; tries++) {
+#endif
+		int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
 
-	if (s < 0)
-		return -1;
-	if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		if (s < 0)
+			return -1;
+		if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+			return high_fd(s, min_fd);
 		int e = errno;
 
 		close(s);
+#ifdef RK_BROWSER_WASM64
+		if ((e == ECONNREFUSED || e == ECONNRESET || e == ETIMEDOUT || e == ENODEV) && tries + 1 < 500) {
+			usleep(20000);
+			continue;
+		}
+#endif
 		errno = e;
 		return -1;
+#ifdef RK_BROWSER_WASM64
 	}
-	return high_fd(s, min_fd);
+	errno = ECONNREFUSED;
+	return -1;
+#endif
 }
 
 enum { KIND_UNKNOWN, KIND_NEVER, KIND_MAY, KIND_SOCK };
@@ -602,6 +616,18 @@ static void on_caught_signal(int sig)
 	}
 	errno = saved;
 }
+
+#ifdef RK_BROWSER_WASM64
+void kwjs_notify_sigchld(void)
+{
+	on_caught_signal(SIGCHLD);
+}
+extern int rk_browser_spawn(uint32_t fl, const int32_t smode[3], int pipes[3][2], int devnull,
+			    const char *exe, const char *cwd, char *const argv[], char *const envp[],
+			    pid_t *pid_out);
+extern pid_t rk_browser_waitpid(pid_t pid, int *status, int options);
+extern int rk_browser_kill(pid_t pid, int sig);
+#endif
 
 static void install_signal_hook(int sig, int catch_it)
 {
@@ -1465,8 +1491,28 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		char *path = rrest_alloc(r);
 
 		if (r->bad || !path) { free(path); return EINVAL; }
-		if (!mkdtemp(path)) e = errno;
-		else bput(out, path, strlen(path));
+		size_t plen = strlen(path);
+		if (plen < 6 || strcmp(path + plen - 6, "XXXXXX") != 0) {
+			free(path);
+			return EINVAL;
+		}
+		static const char alpha[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+		static uint64_t seq = 0;
+		int ok = 0;
+		for (int attempt = 0; attempt < 64; attempt++) {
+			uint8_t rnd[6];
+			if (getrandom(rnd, sizeof(rnd), 0) != (ssize_t)sizeof(rnd)) {
+				struct timespec ts;
+				clock_gettime(CLOCK_MONOTONIC, &ts);
+				uint64_t v = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 20) ^ (++seq * 0x9e3779b97f4a7c15ULL);
+				for (int i = 0; i < 6; i++) { rnd[i] = (uint8_t)(v & 0xff); v >>= 8; }
+			}
+			for (int i = 0; i < 6; i++) path[plen - 6 + i] = alpha[rnd[i] % (sizeof(alpha) - 1)];
+			if (mkdir(path, 0700) == 0) { ok = 1; break; }
+			if (errno != EEXIST) { e = errno; break; }
+		}
+		if (ok) bput(out, path, plen);
+		else if (!e) e = EEXIST;
 		free(path);
 		break;
 	}
@@ -1859,6 +1905,10 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		}
 
 		char **use_env = (fl & 2) ? environ : (cenvp ? cenvp : (char *[]){ NULL });
+#ifdef RK_BROWSER_WASM64
+		posix_spawn_file_actions_destroy(&fa);
+		e = rk_browser_spawn(fl, smode, pipes, devnull, exe, cwd, cargv, use_env, &pid);
+#else
 		if (fl & 8) {
 			/* PTY / new-session spawn: fork + setsid + TIOCSCTTY on stdio_mode[0] if >= 0 */
 			posix_spawn_file_actions_destroy(&fa);
@@ -1910,6 +1960,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 				     : posix_spawn(&pid, exe, &fa, NULL, cargv, use_env);
 			posix_spawn_file_actions_destroy(&fa);
 		}
+#endif
 		if (chd)
 			(void)chdir(saved_cwd);
 
@@ -1952,9 +2003,13 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		int st = 0;
 		pid_t got;
 
+#ifdef RK_BROWSER_WASM64
+		got = rk_browser_waitpid(pid, &st, fl);
+#else
 		do
 			got = waitpid(pid, &st, fl);
 		while (got < 0 && errno == EINTR);
+#endif
 		if (got < 0) {
 			e = errno;
 		} else {
@@ -1967,7 +2022,11 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		pid_t pid = (pid_t)(int32_t)ru32(r);
 		int sig = (int32_t)ru32(r);
 
+#ifdef RK_BROWSER_WASM64
+		if (rk_browser_kill(pid, sig) < 0) e = errno;
+#else
 		SYS(kill(pid, sig));
+#endif
 		break;
 	}
 
@@ -2192,7 +2251,11 @@ static _Noreturn void serve_loop(void)
 	}
 }
 
+#ifdef RK_BROWSER_WASM64
+int kwjs_main(int argc, char **argv)
+#else
 int main(int argc, char **argv)
+#endif
 {
 	struct buf start = { 0 };
 	extern char **environ;

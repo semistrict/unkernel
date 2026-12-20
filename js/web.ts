@@ -39,6 +39,7 @@ export type { UserMediaResult } from "./web/user-media.ts";
 export { webCpuBlocker } from "./web/cpu.ts";
 export { serveWasiPrograms } from "./web/wasi.ts";
 export { serveJsPrograms } from "./web/js.ts";
+export { serveWasm64Programs } from "./web/wasm64.ts";
 export { WebSerialBackend, serialPortLabel, webSerial, webSerialBackend, webSerialBlocker } from "./web/serial.ts";
 export type { WebSerial, WebSerialBackendOptions, WebSerialPort } from "./web/serial.ts";
 export { WEB_BLUETOOTH_BLOCKLIST, WEB_BLUETOOTH_SERVICES, WebBluetoothCentral, gattErrorFromDom, webBluetooth, webBluetoothAvailable, webBluetoothBlocker } from "./web/bluetooth.ts";

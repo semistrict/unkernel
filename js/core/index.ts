@@ -102,6 +102,8 @@ export { WASI_EXEC_PORT } from "./wasi-exec.ts";
 export type { WasiExecOptions, WasiExecServer, WasiExecStats } from "./wasi-exec.ts";
 export { JS_EXEC_PORT, jsSharedChannelAvailable } from "./js-exec.ts";
 export type { JsExecOptions, JsExecServer, JsExecStats } from "./js-exec.ts";
+export { WASM64_EXEC_PORT } from "./wasm64-exec.ts";
+export type { Wasm64ExecOptions, Wasm64ExecServer } from "./wasm64-exec.ts";
 export { registerSqliteWasmBackend } from "./node-shim/sqlite.ts";
 export type { SqliteWasmBackend, SqliteWasmDbHandle, SqliteWasmStmtHandle } from "./node-shim/sqlite.ts";
 export { DistroDisk, probeDistro } from "./distro.ts";

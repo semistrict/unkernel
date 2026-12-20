@@ -34,6 +34,7 @@ export type { OpenDiskOptions } from "./node/disk.ts";
 export { nodeFs } from "./node/nodefs.ts";
 export { serveWasiPrograms } from "./node/wasi.ts";
 export { serveJsPrograms } from "./node/js.ts";
+export { serveWasm64Programs } from "./node/wasm64.ts";
 export { directBackend } from "./node/net.ts";
 
 /**

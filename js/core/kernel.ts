@@ -1460,6 +1460,26 @@ export class Kernel {
 			// IRQ_SYNC's work item, on CPU 0, around its ksys_sync() (kernel sync.c).
 			wasm_sync_begin: (): void => k.syncBegan(),
 			wasm_sync_end: (): void => k.syncEnded(),
+			// CONFIG_KW_UNIKERNEL host-OS hooks (no-op/ENOSYS fallbacks in browser/JS runtime so
+			// pure-wasm64 fused unikernels run directly in V8/Chrome over Linux's own TCP/IP stack).
+			wasm_uk_cow_init: (): number => 0,
+			wasm_uk_fork: (): number => -38,
+			wasm_uk_cpu_dead: (): void => {},
+			wasm_uk_cpu_is_dead: (): number => 0,
+			wasm_hnet_claim_port: (): number => -1,
+			wasm_hnet_accept: (): number => -38,
+			wasm_hnet_recv: (): bigint => -38n,
+			wasm_hnet_send: (): bigint => -38n,
+			wasm_hnet_poll: (): number => -38,
+			wasm_hnet_wake: (): void => {},
+			wasm_hnet_connect: (): number => -38,
+			wasm_hnet_so_error: (): number => -38,
+			wasm_hnet_shutdown: (): number => -38,
+			wasm_hnet_close: (): number => -38,
+			wasm_exec_caps: (): number => 0,
+			wasm_exec_spawn: (): number => -38,
+			wasm_exec_wait_state: (): number => 0,
+			wasm_exec_wake_state: (): void => {},
 			// (JSPI) Suspends only for snapshot({ commit }), which holds the kernel at its consistent point.
 			wasm_snapshot_point: new WebAssembly.Suspending((result: number, blocker: bigint, freeMap: bigint, freeBits: bigint) => k.snapshotPoint(result, blocker, freeMap, freeBits)),
 
