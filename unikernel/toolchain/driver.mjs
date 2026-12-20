@@ -51,6 +51,7 @@ const ALLOWED_KERNEL_UNDEFS = new Set([
 	"kw_uk_clone",
 	"kw_uk_tls_set",
 	"kw_uk_tls_get",
+	"kw_uk_tls",
 	"kw_uk_current_tls",
 	"kw_uk_poll",
 	"kw_uk_exit_on_kstack",
@@ -293,7 +294,7 @@ function linkUnikernel({ env, ldArgs, outPath, nostdlib, nostartfiles, nodefault
 		const localized = localizeWasmObject(readFileSync(appReloc), new Set(["kw_unikernel_entry"]));
 
 		if (!allowUndefined) {
-			const missing = localized.strongUndefinedSyms.filter((s) => !ALLOWED_KERNEL_UNDEFS.has(s));
+			const missing = localized.strongUndefinedSyms.filter((s) => !ALLOWED_KERNEL_UNDEFS.has(s) && !s.startsWith("kw_sys_"));
 			if (missing.length > 0) {
 				for (const s of missing) {
 					console.error(`wasm64-unkernel-ld: error: undefined symbol: ${s}`);

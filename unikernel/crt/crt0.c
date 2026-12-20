@@ -34,6 +34,8 @@ char **__uk_envp;
 
 #define MAX_ENV 256
 
+extern long kw_sys_getrandom(long buf, long buflen, long flags);
+
 __attribute__((visibility("default")))
 int kw_unikernel_entry(int argc, char **argv, char **envp)
 {
@@ -45,8 +47,7 @@ int kw_unikernel_entry(int argc, char **argv, char **envp)
 	unsigned char rand_bytes[16];
 	size_t i = 0;
 
-	if (kw_uk_syscall(SYS_getrandom, (long)rand_bytes, sizeof(rand_bytes),
-			  0, 0, 0, 0) != (long)sizeof(rand_bytes)) {
+	if (kw_sys_getrandom((long)rand_bytes, sizeof(rand_bytes), 0) != (long)sizeof(rand_bytes)) {
 		for (size_t k = 0; k < sizeof(rand_bytes); k++)
 			rand_bytes[k] = (unsigned char)(0xa5 ^ (k * 37));
 	}

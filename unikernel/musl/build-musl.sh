@@ -70,10 +70,67 @@ open(p, "w").write(s)
 PYEOF
 fi
 
+# Wire direct per-syscall cancellation-point dispatch into musl's src/internal/syscall.h
+# and install __kw_cp_pre_fn / __kw_cp_post_fn inside pthread_cancel() so non-cancelling
+# callers pay zero overhead and dispatch read/write/openat/close/epoll_pwait directly to
+# kw_sys_<name> without pulling pthread_cancel.o or kw_uk_syscall.
+python3 - "$src/src/internal/syscall.h" "$src/src/thread/pthread_cancel.c" << 'PYEOF'
+import sys
+sysh, pcan = sys.argv[1], sys.argv[2]
+s = open(sysh).read()
+if "__KW_DIRECT_SYSCALL_CP" not in s:
+    old = """#define __syscall_cp0(n) (__syscall_cp)(n,0,0,0,0,0,0)
+#define __syscall_cp1(n,a) (__syscall_cp)(n,__scc(a),0,0,0,0,0)
+#define __syscall_cp2(n,a,b) (__syscall_cp)(n,__scc(a),__scc(b),0,0,0,0)
+#define __syscall_cp3(n,a,b,c) (__syscall_cp)(n,__scc(a),__scc(b),__scc(c),0,0,0)
+#define __syscall_cp4(n,a,b,c,d) (__syscall_cp)(n,__scc(a),__scc(b),__scc(c),__scc(d),0,0)
+#define __syscall_cp5(n,a,b,c,d,e) (__syscall_cp)(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),0)
+#define __syscall_cp6(n,a,b,c,d,e,f) (__syscall_cp)(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),__scc(f))"""
+    new = """#ifdef __KW_DIRECT_SYSCALL_CP
+#define __syscall_cp0(n) __KW_CP_CALL((n), __syscall0((n)))
+#define __syscall_cp1(n,a) __KW_CP_CALL((n), __syscall1((n), (a)))
+#define __syscall_cp2(n,a,b) __KW_CP_CALL((n), __syscall2((n), (a), (b)))
+#define __syscall_cp3(n,a,b,c) __KW_CP_CALL((n), __syscall3((n), (a), (b), (c)))
+#define __syscall_cp4(n,a,b,c,d) __KW_CP_CALL((n), __syscall4((n), (a), (b), (c), (d)))
+#define __syscall_cp5(n,a,b,c,d,e) __KW_CP_CALL((n), __syscall5((n), (a), (b), (c), (d), (e)))
+#define __syscall_cp6(n,a,b,c,d,e,f) __KW_CP_CALL((n), __syscall6((n), (a), (b), (c), (d), (e), (f)))
+#else
+""" + old + "\n#endif"
+    assert old in s, "could not find __syscall_cp0..6 in src/internal/syscall.h"
+    open(sysh, "w").write(s.replace(old, new, 1))
+
+pc = open(pcan).read()
+if "__kw_cp_pre_fn" not in pc:
+    needle = "static void init_cancellation()"
+    if needle in pc:
+        inject = """extern void (*__kw_cp_pre_fn)(void);
+extern void (*__kw_cp_post_fn)(void);
+static void __kw_cp_pre_impl(void)
+{
+\tpthread_t self = __pthread_self();
+\tif (self->cancel && !self->canceldisable) __cancel();
+}
+static void __kw_cp_post_impl(void)
+{
+\tpthread_t self = __pthread_self();
+\tif (self->cancel && !self->canceldisable) __cancel();
+}
+""" + needle
+        pc = pc.replace(needle, inject, 1)
+        hook_needle = "\tsigaction(SIGCANCEL, &sa, 0);"
+        assert hook_needle in pc, "could not find sigaction(SIGCANCEL) in pthread_cancel.c"
+        pc = pc.replace(
+            hook_needle,
+            "\t__kw_cp_pre_fn = __kw_cp_pre_impl;\n\t__kw_cp_post_fn = __kw_cp_post_impl;\n" + hook_needle,
+            1,
+        )
+        open(pcan, "w").write(pc)
+PYEOF
+
 mkdir -p "$obj"
 clang_res="$("$clang_bin" -print-resource-dir)"
 WASM_FEATURES="-matomics -mbulk-memory -msimd128 -mrelaxed-simd -mtail-call -mextended-const -mexception-handling -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false"
-CFLAGS_WASM64="--target=wasm64-unknown-unknown -O3 $WASM_FEATURES -isystem $clang_res/include -fno-builtin -Wno-shift-op-parentheses -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int -Wno-dangling-else -Wno-unknown-pragmas -Wno-ignored-attributes"
+CFLAGS_WASM64="--target=wasm64-unknown-unknown -O3 -ffunction-sections -fdata-sections $WASM_FEATURES -isystem $clang_res/include -fno-builtin -Wno-shift-op-parentheses -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int -Wno-dangling-else -Wno-unknown-pragmas -Wno-ignored-attributes"
 
 (
 	cd "$obj"
