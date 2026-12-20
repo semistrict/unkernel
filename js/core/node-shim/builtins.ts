@@ -1,0 +1,1367 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 rekernel contributors
+// Universal Node.js built-in modules: os, util, url, crypto, zlib, tty, timers,
+// dns, querystring, assert, string_decoder, worker_threads, perf_hooks,
+// diagnostics_channel, async_hooks, console.
+
+import { ShimBuffer, type BufferEncoding } from "./buffer.ts";
+import { checkErr, makeErrnoError } from "./errors.ts";
+import { EventEmitter } from "./events.ts";
+import type { NodeProcess } from "./process.ts";
+import { Transform } from "./stream.ts";
+import type { EventLoop, SyscallClient } from "./syscall.ts";
+
+const utf8Enc = new TextEncoder();
+const utf8Dec = new TextDecoder();
+
+// ---- node:os ----
+export function createOsModule(sys: SyscallClient, proc: NodeProcess) {
+	const u = sys.uname();
+	const si = sys.sysinfo();
+	const cpus = () => Array.from({ length: Math.max(1, si.nproc) }, () => ({
+		model: "unkernel virtual CPU",
+		speed: 2400,
+		times: { user: 100, nice: 0, sys: 20, idle: 1000, irq: 0 },
+	}));
+	const mod = {
+		EOL: "\n",
+		arch: () => "arm64",
+		platform: () => "linux",
+		type: () => u.sysname || "Linux",
+		release: () => u.release || "7.3.0",
+		version: () => u.version || "#1 SMP",
+		machine: () => u.machine || "aarch64",
+		hostname: () => u.nodename || "unkernel",
+		homedir: () => proc.env.HOME || "/root",
+		tmpdir: () => proc.env.TMPDIR || "/tmp",
+		totalmem: () => sys.sysinfo().totalram,
+		freemem: () => sys.sysinfo().freeram,
+		uptime: () => sys.sysinfo().uptime,
+		loadavg: () => [0, 0, 0],
+		cpus,
+		availableParallelism: () => Math.max(1, si.nproc),
+		endianness: () => "LE",
+		networkInterfaces: () => ({
+			lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
+		}),
+		userInfo: () => ({
+			uid: proc.getuid(),
+			gid: proc.getgid(),
+			username: proc.env.USER || "root",
+			homedir: proc.env.HOME || "/root",
+			shell: proc.env.SHELL || "/bin/sh",
+		}),
+		constants: { signals: {}, errno: {} },
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+// ---- node:util ----
+export function createUtilModule() {
+	function inspect(v: unknown, _opts?: unknown): string {
+		if (v === null) return "null";
+		if (v === undefined) return "undefined";
+		if (typeof v === "string") return `'${v}'`;
+		if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return String(v);
+		if (typeof v === "symbol") return v.toString();
+		if (typeof v === "function") return `[Function: ${v.name || "(anonymous)"}]`;
+		if (v instanceof Error) return v.stack || `${v.name}: ${v.message}`;
+		if (ShimBuffer.isBuffer(v)) {
+			const hex = Array.from(v.subarray(0, 50), (b) => b.toString(16).padStart(2, "0")).join(" ");
+			return `<Buffer ${hex}${v.length > 50 ? " ..." : ""}>`;
+		}
+		if (v instanceof Date) return v.toISOString();
+		if (v instanceof RegExp) return v.toString();
+		try {
+			return JSON.stringify(v, (_k, val) => (typeof val === "bigint" ? `${val}n` : val), 2);
+		} catch {
+			return Object.prototype.toString.call(v);
+		}
+	}
+
+	function format(f: unknown, ...args: unknown[]): string {
+		if (typeof f !== "string") {
+			return [f, ...args].map((a) => (typeof a === "string" ? a : inspect(a))).join(" ");
+		}
+		let i = 0;
+		let out = f.replace(/%[sdifjoO%]/g, (m) => {
+			if (m === "%%") return "%";
+			if (i >= args.length) return m;
+			const a = args[i++];
+			switch (m) {
+				case "%s": return String(a);
+				case "%d": return String(Number(a));
+				case "%i": return String(parseInt(String(a), 10));
+				case "%f": return String(parseFloat(String(a)));
+				case "%j": try { return JSON.stringify(a); } catch { return "[Circular]"; }
+				default: return inspect(a);
+			}
+		});
+		while (i < args.length) {
+			const a = args[i++];
+			out += " " + (typeof a === "string" ? a : inspect(a));
+		}
+		return out;
+	}
+
+	function promisify<T extends (...args: any[]) => any>(fn: T) {
+		const custom = (fn as unknown as Record<symbol, unknown>)[promisify.custom];
+		if (typeof custom === "function") return custom;
+		return (...args: any[]) => new Promise((resolve, reject) => {
+			fn(...args, (err: unknown, ...vals: unknown[]) => {
+				if (err) reject(err);
+				else resolve(vals.length <= 1 ? vals[0] : vals);
+			});
+		});
+	}
+	promisify.custom = Symbol.for("nodejs.util.promisify.custom");
+
+	function callbackify(fn: (...args: any[]) => Promise<unknown>) {
+		return (...args: any[]) => {
+			const cb = args.pop() as (err: unknown, val?: unknown) => void;
+			fn(...args).then((v) => cb(null, v), (e) => cb(e));
+		};
+	}
+
+	function inherits(ctor: any, superCtor: any): void {
+		ctor.super_ = superCtor;
+		Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+	}
+
+	const types = {
+		isUint8Array: (v: unknown) => v instanceof Uint8Array,
+		isArrayBuffer: (v: unknown) => v instanceof ArrayBuffer,
+		isSharedArrayBuffer: (v: unknown) => typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer,
+		isAnyArrayBuffer: (v: unknown) => v instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer),
+		isArrayBufferView: (v: unknown) => ArrayBuffer.isView(v),
+		isDate: (v: unknown) => v instanceof Date,
+		isRegExp: (v: unknown) => v instanceof RegExp,
+		isPromise: (v: unknown) => v instanceof Promise,
+		isNativeError: (v: unknown) => v instanceof Error,
+		isMap: (v: unknown) => v instanceof Map,
+		isSet: (v: unknown) => v instanceof Set,
+		isTypedArray: (v: unknown) => ArrayBuffer.isView(v) && !(v instanceof DataView),
+	};
+
+	const mod = {
+		format,
+		inspect,
+		promisify,
+		callbackify,
+		inherits,
+		deprecate: <T extends (...args: any[]) => any>(fn: T, _msg: string) => fn,
+		debuglog: () => () => {},
+		types,
+		TextEncoder,
+		TextDecoder,
+		stripVTControlCharacters: (s: string) => s.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, ""),
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+// ---- node:url ----
+export function createUrlModule() {
+	function fileURLToPath(url: string | URL): string {
+		const u = typeof url === "string" ? new URL(url) : url;
+		if (u.protocol !== "file:") throw new TypeError("The URL must be of scheme file");
+		return decodeURIComponent(u.pathname);
+	}
+	function pathToFileURL(p: string): URL {
+		const encoded = p.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+		return new URL(`file://${encoded.startsWith("/") ? "" : "/"}${encoded}`);
+	}
+	function parse(urlStr: string) {
+		try {
+			const u = new URL(urlStr, "http://localhost");
+			const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlStr);
+			return {
+				protocol: hasScheme ? u.protocol : null,
+				slashes: hasScheme,
+				host: hasScheme ? u.host : null,
+				hostname: hasScheme ? u.hostname : null,
+				port: hasScheme && u.port ? u.port : null,
+				pathname: u.pathname,
+				search: u.search || null,
+				query: u.search ? u.search.slice(1) : null,
+				hash: u.hash || null,
+				path: `${u.pathname}${u.search}`,
+				href: hasScheme ? u.href : urlStr,
+			};
+		} catch {
+			return { pathname: urlStr, path: urlStr, href: urlStr };
+		}
+	}
+	const mod = {
+		URL,
+		URLSearchParams,
+		fileURLToPath,
+		pathToFileURL,
+		parse,
+		format: (u: URL | string) => (typeof u === "string" ? u : u.toString()),
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+// ---- node:crypto ----
+const HASH_ALGS: Record<string, number> = {
+	sha1: 0, "sha-1": 0,
+	sha256: 1, "sha-256": 1,
+	sha384: 2, "sha-384": 2,
+	sha512: 3, "sha-512": 3,
+};
+
+export function createCryptoModule(sys: SyscallClient) {
+	function randomBytes(size: number, cb?: (err: Error | null, buf: ShimBuffer) => void): ShimBuffer | void {
+		const buf = ShimBuffer.alloc(size);
+		for (let off = 0; off < size; off += 65536) {
+			crypto.getRandomValues(buf.subarray(off, Math.min(size, off + 65536)));
+		}
+		if (cb) { queueMicrotask(() => cb(null, buf)); return; }
+		return buf;
+	}
+
+	function randomUUID(): string {
+		if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+		const b = randomBytes(16) as ShimBuffer;
+		b[6] = (b[6]! & 0x0f) | 0x40;
+		b[8] = (b[8]! & 0x3f) | 0x80;
+		const h = b.toString("hex");
+		return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+	}
+
+	function createHash(algorithm: string) {
+		const algId = HASH_ALGS[algorithm.toLowerCase()];
+		if (algId === undefined) throw new Error(`Digest method not supported: ${algorithm}`);
+		const chunks: Uint8Array[] = [];
+		const h = {
+			update(data: string | Uint8Array, enc?: BufferEncoding) {
+				chunks.push(typeof data === "string" ? ShimBuffer.from(data, enc ?? "utf8") : data);
+				return h;
+			},
+			digest(encoding?: BufferEncoding): ShimBuffer | string {
+				const all = ShimBuffer.concat(chunks);
+				const r = sys.hostCryptoDigest(algId, all);
+				checkErr(r.err, "crypto.digest");
+				const out = ShimBuffer.from(r.data);
+				return encoding ? out.toString(encoding) : out;
+			},
+		};
+		return h;
+	}
+
+	function createHmac(algorithm: string, key: string | Uint8Array) {
+		const algId = HASH_ALGS[algorithm.toLowerCase()];
+		if (algId === undefined) throw new Error(`HMAC digest method not supported: ${algorithm}`);
+		const keyBytes = typeof key === "string" ? ShimBuffer.from(key, "utf8") : key;
+		const chunks: Uint8Array[] = [];
+		const h = {
+			update(data: string | Uint8Array, enc?: BufferEncoding) {
+				chunks.push(typeof data === "string" ? ShimBuffer.from(data, enc ?? "utf8") : data);
+				return h;
+			},
+			digest(encoding?: BufferEncoding): ShimBuffer | string {
+				const all = ShimBuffer.concat(chunks);
+				const r = sys.hostCryptoHmac(algId, keyBytes, all);
+				checkErr(r.err, "crypto.hmac");
+				const out = ShimBuffer.from(r.data);
+				return encoding ? out.toString(encoding) : out;
+			},
+		};
+		return h;
+	}
+
+	function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
+		if (a.byteLength !== b.byteLength) throw new RangeError("Input buffers must have the same byte length");
+		let diff = 0;
+		for (let i = 0; i < a.byteLength; i++) diff |= a[i]! ^ b[i]!;
+		return diff === 0;
+	}
+
+	const mod = {
+		randomBytes,
+		randomFillSync: (buf: Uint8Array, off = 0, len = buf.length - off) => {
+			for (let i = 0; i < len; i += 65536) {
+				const slice = buf.subarray(off + i, off + Math.min(len, i + 65536));
+				crypto.getRandomValues(slice as Uint8Array<ArrayBuffer>);
+			}
+			return buf;
+		},
+		randomUUID,
+		randomInt: (min: number, max?: number) => {
+			const lo = max === undefined ? 0 : min;
+			const hi = max === undefined ? min : max;
+			const arr = new Uint32Array(1);
+			crypto.getRandomValues(arr);
+			return lo + (arr[0]! % (hi - lo));
+		},
+		createHash,
+		createHmac,
+		timingSafeEqual,
+		verify: (_alg: string | null, _data: Uint8Array, _key: unknown, _sig: Uint8Array) => false,
+		webcrypto: crypto,
+		subtle: crypto.subtle,
+		getHashes: () => ["sha1", "sha256", "sha384", "sha512"],
+		getCiphers: () => [] as string[],
+		X509Certificate: class X509Certificate {
+			raw: Uint8Array;
+			constructor(buf: Uint8Array | string) {
+				this.raw = typeof buf === "string" ? utf8Enc.encode(buf) : buf;
+			}
+		},
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+// ---- node:zlib ----
+export function createZlibModule(sys: SyscallClient) {
+	// ZLIB_MODES in wasi-program.ts: 0 gzip, 1 gunzip, 2 deflate, 3 inflate, 4 deflateRaw, 5 inflateRaw
+	const runSync = (mode: number, input: string | Uint8Array): ShimBuffer => {
+		const bytes = typeof input === "string" ? ShimBuffer.from(input, "utf8") : input;
+		const r = sys.hostZlib(mode, bytes);
+		checkErr(r.err, "zlib");
+		return ShimBuffer.from(r.data);
+	};
+	const runAsync = (mode: number) => (input: string | Uint8Array, optsOrCb: unknown, maybeCb?: (err: Error | null, res?: ShimBuffer) => void) => {
+		const cb = typeof optsOrCb === "function" ? (optsOrCb as (err: Error | null, res?: ShimBuffer) => void) : maybeCb!;
+		queueMicrotask(() => {
+			try { cb(null, runSync(mode, input)); } catch (e) { cb(e as Error); }
+		});
+	};
+	const makeStream = (mode: number) => {
+		const chunks: Uint8Array[] = [];
+		return new Transform({
+			transform(chunk, _enc, cb) { chunks.push(chunk as Uint8Array); cb(); },
+			flush(cb) {
+				try { cb(null, runSync(mode, ShimBuffer.concat(chunks))); } catch (e) { cb(e as Error); }
+			},
+		});
+	};
+	const mod = {
+		gzipSync: (b: string | Uint8Array) => runSync(0, b),
+		gunzipSync: (b: string | Uint8Array) => runSync(1, b),
+		deflateSync: (b: string | Uint8Array) => runSync(2, b),
+		inflateSync: (b: string | Uint8Array) => runSync(3, b),
+		deflateRawSync: (b: string | Uint8Array) => runSync(4, b),
+		inflateRawSync: (b: string | Uint8Array) => runSync(5, b),
+		gzip: runAsync(0),
+		gunzip: runAsync(1),
+		deflate: runAsync(2),
+		inflate: runAsync(3),
+		deflateRaw: runAsync(4),
+		inflateRaw: runAsync(5),
+		createGzip: () => makeStream(0),
+		createGunzip: () => makeStream(1),
+		createDeflate: () => makeStream(2),
+		createInflate: () => makeStream(3),
+		createDeflateRaw: () => makeStream(4),
+		createInflateRaw: () => makeStream(5),
+		constants: { Z_NO_FLUSH: 0, Z_SYNC_FLUSH: 2, Z_FINISH: 4, Z_DEFAULT_COMPRESSION: -1 },
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+// ---- node:tty ----
+export function createTtyModule(sys: SyscallClient) {
+	const mod = {
+		isatty: (fd: number) => sys.isatty(fd),
+		openpty: (rows = 24, cols = 80) => {
+			const r = sys.openpty(rows, cols);
+			checkErr(r.err, "openpty");
+			return { masterFd: r.masterFd, slaveFd: r.slaveFd, slavePath: r.slavePath };
+		},
+		ReadStream: class TtyReadStream {},
+		WriteStream: class TtyWriteStream {},
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+// ---- Ref-counted Node timers (keeps event loop alive like real Node!) ----
+export function createTimers(loop: EventLoop): { timers: Record<string, any>; timersPromises: Record<string, any> } {
+	const rawSetTimeout = globalThis.setTimeout.bind(globalThis);
+	const rawClearTimeout = globalThis.clearTimeout.bind(globalThis);
+	const rawSetInterval = globalThis.setInterval.bind(globalThis);
+	const rawClearInterval = globalThis.clearInterval.bind(globalThis);
+	(globalThis as { __kwRawSetTimeout?: typeof setTimeout }).__kwRawSetTimeout = rawSetTimeout;
+
+	class Timeout {
+		#id: ReturnType<typeof setTimeout>;
+		#isInterval: boolean;
+		#refd = true;
+		#cleared = false;
+
+		constructor(id: ReturnType<typeof setTimeout>, isInterval: boolean) {
+			this.#id = id;
+			this.#isInterval = isInterval;
+			loop.ref(this);
+		}
+		ref(): this {
+			if (!this.#cleared && !this.#refd) { this.#refd = true; loop.ref(this); }
+			return this;
+		}
+		unref(): this {
+			if (this.#refd) { this.#refd = false; loop.unref(this); }
+			return this;
+		}
+		hasRef(): boolean { return this.#refd && !this.#cleared; }
+		refresh(): this { return this; }
+		_clear(): void {
+			if (this.#cleared) return;
+			this.#cleared = true;
+			if (this.#refd) { this.#refd = false; loop.unref(this); }
+			if (this.#isInterval) rawClearInterval(this.#id);
+			else rawClearTimeout(this.#id);
+		}
+		[Symbol.toPrimitive]() { return Number(this.#id); }
+	}
+
+	function setTimeoutNode(fn: (...args: any[]) => void, delay = 0, ...args: any[]): Timeout {
+		let handle!: Timeout;
+		const id = rawSetTimeout(() => {
+			handle._clear();
+			fn(...args);
+		}, delay);
+		handle = new Timeout(id, false);
+		return handle;
+	}
+
+	function clearTimeoutNode(t?: Timeout | number): void {
+		if (t instanceof Timeout) t._clear();
+		else if (typeof t === "number") rawClearTimeout(t);
+	}
+
+	function setIntervalNode(fn: (...args: any[]) => void, delay = 0, ...args: any[]): Timeout {
+		const id = rawSetInterval(() => fn(...args), delay);
+		return new Timeout(id, true);
+	}
+
+	function clearIntervalNode(t?: Timeout | number): void {
+		if (t instanceof Timeout) t._clear();
+		else if (typeof t === "number") rawClearInterval(t);
+	}
+
+	function setImmediateNode(fn: (...args: any[]) => void, ...args: any[]): Timeout {
+		return setTimeoutNode(fn, 0, ...args);
+	}
+
+	function clearImmediateNode(t?: Timeout | number): void {
+		clearTimeoutNode(t);
+	}
+
+	const promises = {
+		setTimeout: <T = void>(ms = 0, value?: T) => new Promise<T>((r) => { setTimeoutNode(() => r(value as T), ms); }),
+		setImmediate: <T = void>(value?: T) => new Promise<T>((r) => { setImmediateNode(() => r(value as T)); }),
+	};
+
+	const mod = {
+		setTimeout: setTimeoutNode,
+		clearTimeout: clearTimeoutNode,
+		setInterval: setIntervalNode,
+		clearInterval: clearIntervalNode,
+		setImmediate: setImmediateNode,
+		clearImmediate: clearImmediateNode,
+		promises,
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return { timers: mod, timersPromises: { ...promises, default: promises } };
+}
+
+// ---- node:dns ----
+export function createDnsModule(sys: SyscallClient, loop: EventLoop) {
+	function lookupSync(hostname: string, opts?: number | { family?: number; all?: boolean }) {
+		const family = typeof opts === "number" ? opts : (opts?.family ?? 0);
+		const all = typeof opts === "object" && !!opts?.all;
+		const r = sys.dnsLookup(hostname, family);
+		if (r.err || r.results.length === 0) throw makeErrnoError(r.err || 2, "getaddrinfo", hostname);
+		return all ? r.results : r.results[0]!;
+	}
+
+	function lookup(hostname: string, optsOrCb: unknown, maybeCb?: (...args: any[]) => void): void {
+		const opts = typeof optsOrCb === "function" ? undefined : (optsOrCb as number | { family?: number; all?: boolean });
+		const cb = (typeof optsOrCb === "function" ? optsOrCb : maybeCb!) as (...args: any[]) => void;
+		loop.beginAsync();
+		queueMicrotask(() => {
+			try {
+				const res = lookupSync(hostname, opts);
+				if (Array.isArray(res)) cb(null, res);
+				else cb(null, res.address, res.family);
+			} catch (e) {
+				cb(e);
+			} finally {
+				loop.endAsync();
+			}
+		});
+	}
+
+	const promises = {
+		lookup: (hostname: string, opts?: number | { family?: number; all?: boolean }) =>
+			new Promise((res, rej) => {
+				try { res(lookupSync(hostname, opts)); } catch (e) { rej(e); }
+			}),
+	};
+
+	const mod = { lookup, promises, default: undefined as unknown };
+	mod.default = mod;
+	return { dns: mod, dnsPromises: { ...promises, default: promises } };
+}
+
+// ---- node:querystring ----
+export function createQuerystringModule() {
+	function parse(str: string, sep = "&", eq = "="): Record<string, string | string[]> {
+		const out: Record<string, string | string[]> = {};
+		if (!str) return out;
+		for (const part of str.split(sep)) {
+			if (!part) continue;
+			const idx = part.indexOf(eq);
+			const k = decodeURIComponent((idx >= 0 ? part.slice(0, idx) : part).replace(/\+/g, " "));
+			const v = decodeURIComponent((idx >= 0 ? part.slice(idx + 1) : "").replace(/\+/g, " "));
+			const prev = out[k];
+			if (prev === undefined) out[k] = v;
+			else out[k] = Array.isArray(prev) ? [...prev, v] : [prev, v];
+		}
+		return out;
+	}
+	function stringify(obj: Record<string, unknown>, sep = "&", eq = "="): string {
+		const parts: string[] = [];
+		for (const [k, v] of Object.entries(obj)) {
+			const ek = encodeURIComponent(k);
+			if (Array.isArray(v)) {
+				for (const item of v) parts.push(`${ek}${eq}${encodeURIComponent(String(item))}`);
+			} else if (v !== undefined) {
+				parts.push(`${ek}${eq}${encodeURIComponent(String(v))}`);
+			}
+		}
+		return parts.join(sep);
+	}
+	const mod = { parse, decode: parse, stringify, encode: stringify, escape: encodeURIComponent, unescape: decodeURIComponent, default: undefined as unknown };
+	mod.default = mod;
+	return mod;
+}
+
+// ---- node:assert ----
+export function createAssertModule() {
+	class AssertionError extends Error {
+		actual: unknown;
+		expected: unknown;
+		operator: string;
+		constructor(opts: { message?: string; actual?: unknown; expected?: unknown; operator?: string }) {
+			super(opts.message || `${String(opts.actual)} ${opts.operator ?? "=="} ${String(opts.expected)}`);
+			this.name = "AssertionError";
+			this.actual = opts.actual;
+			this.expected = opts.expected;
+			this.operator = opts.operator ?? "==";
+		}
+	}
+	const deepEqualImpl = (a: unknown, b: unknown): boolean => {
+		if (Object.is(a, b)) return true;
+		if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+		if (a instanceof Uint8Array && b instanceof Uint8Array) {
+			if (a.length !== b.length) return false;
+			for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+			return true;
+		}
+		if (Array.isArray(a) !== Array.isArray(b)) return false;
+		const ka = Object.keys(a), kb = Object.keys(b);
+		if (ka.length !== kb.length) return false;
+		for (const k of ka) {
+			if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+			if (!deepEqualImpl((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) return false;
+		}
+		return true;
+	};
+	function ok(val: unknown, msg?: string): asserts val {
+		if (!val) throw new AssertionError({ message: msg, actual: val, expected: true, operator: "==" });
+	}
+	const assertFn = Object.assign(ok, {
+		ok,
+		AssertionError,
+		equal: (a: unknown, b: unknown, msg?: string) => { if (a != b) throw new AssertionError({ message: msg, actual: a, expected: b, operator: "==" }); },
+		notEqual: (a: unknown, b: unknown, msg?: string) => { if (a == b) throw new AssertionError({ message: msg, actual: a, expected: b, operator: "!=" }); },
+		strictEqual: (a: unknown, b: unknown, msg?: string) => { if (!Object.is(a, b)) throw new AssertionError({ message: msg, actual: a, expected: b, operator: "===" }); },
+		notStrictEqual: (a: unknown, b: unknown, msg?: string) => { if (Object.is(a, b)) throw new AssertionError({ message: msg, actual: a, expected: b, operator: "!==" }); },
+		deepEqual: (a: unknown, b: unknown, msg?: string) => { if (!deepEqualImpl(a, b)) throw new AssertionError({ message: msg, actual: a, expected: b, operator: "deepEqual" }); },
+		deepStrictEqual: (a: unknown, b: unknown, msg?: string) => { if (!deepEqualImpl(a, b)) throw new AssertionError({ message: msg, actual: a, expected: b, operator: "deepStrictEqual" }); },
+		match: (s: string, re: RegExp, msg?: string) => { if (!re.test(s)) throw new AssertionError({ message: msg || `${s} did not match ${re}`, actual: s, expected: re, operator: "match" }); },
+		throws: (fn: () => void, expected?: RegExp | ((e: unknown) => boolean) | string) => {
+			let threw = false;
+			try { fn(); } catch (e) {
+				threw = true;
+				if (expected instanceof RegExp && !expected.test(String(e))) throw e;
+				if (typeof expected === "function" && !expected(e)) throw e;
+			}
+			if (!threw) throw new AssertionError({ message: "Missing expected exception", operator: "throws" });
+		},
+		rejects: async (fn: Promise<unknown> | (() => Promise<unknown>)) => {
+			let threw = false;
+			try { await (typeof fn === "function" ? fn() : fn); } catch { threw = true; }
+			if (!threw) throw new AssertionError({ message: "Missing expected rejection", operator: "rejects" });
+		},
+		fail: (msg?: string) => { throw new AssertionError({ message: msg || "Failed", operator: "fail" }); },
+	});
+	(assertFn as unknown as Record<string, unknown>).strict = assertFn;
+	(assertFn as unknown as Record<string, unknown>).default = assertFn;
+	return assertFn;
+}
+
+// ---- node:string_decoder ----
+export function createStringDecoderModule(): Record<string, any> {
+	class StringDecoder {
+		#dec: TextDecoder;
+		constructor(encoding = "utf8") {
+			this.#dec = new TextDecoder(encoding === "utf8" ? "utf-8" : encoding);
+		}
+		write(buf: Uint8Array): string {
+			return this.#dec.decode(buf, { stream: true });
+		}
+		end(buf?: Uint8Array): string {
+			return buf ? this.#dec.decode(buf) : this.#dec.decode();
+		}
+	}
+	return { StringDecoder, default: { StringDecoder } };
+}
+
+// ---- node:worker_threads (fast in-worker isolated realm + MessagePort) ----
+export interface WorkerSpawnRunner {
+	runWorker(
+		script: string | URL,
+		opts: { eval?: boolean; workerData?: unknown },
+		childWorkerThreads: Record<string, unknown>,
+	): Promise<void>;
+}
+
+export function createWorkerThreadsModule(loop: EventLoop, runner?: WorkerSpawnRunner): Record<string, any> {
+	let nextThreadId = 1;
+
+	class ShimMessagePort extends EventEmitter {
+		#peer: ShimMessagePort | null = null;
+		#closed = false;
+		#onClose?: () => void;
+
+		_pair(peer: ShimMessagePort, onClose?: () => void): void {
+			this.#peer = peer;
+			this.#onClose = onClose;
+		}
+
+		postMessage(value: unknown, _transferList?: unknown[]): void {
+			if (this.#closed || !this.#peer || this.#peer.#closed) return;
+			const target = this.#peer;
+			queueMicrotask(() => {
+				if (!target.#closed) target.emit("message", value);
+			});
+		}
+
+		start(): void {}
+
+		close(): void {
+			if (this.#closed) return;
+			this.#closed = true;
+			this.emit("close");
+			this.#onClose?.();
+		}
+
+		ref(): this { return this; }
+		unref(): this { return this; }
+	}
+
+	class ShimMessageChannel {
+		port1: ShimMessagePort;
+		port2: ShimMessagePort;
+		constructor() {
+			this.port1 = new ShimMessagePort();
+			this.port2 = new ShimMessagePort();
+			this.port1._pair(this.port2);
+			this.port2._pair(this.port1);
+		}
+	}
+
+	class ShimWorker extends EventEmitter {
+		threadId: number;
+		#parentSide: ShimMessagePort;
+		#childSide: ShimMessagePort;
+		#terminated = false;
+		#refd = true;
+
+		constructor(filename: string | URL, options: { eval?: boolean; workerData?: unknown; execArgv?: string[] } = {}) {
+			super();
+			this.threadId = nextThreadId++;
+			this.#parentSide = new ShimMessagePort();
+			this.#childSide = new ShimMessagePort();
+			this.#parentSide._pair(this.#childSide);
+			this.#childSide._pair(this.#parentSide, () => this.#finish(0));
+			this.#parentSide.on("message", (msg: unknown) => {
+				if (!this.#terminated) this.emit("message", msg);
+			});
+			loop.ref(this);
+
+			if (!runner) {
+				queueMicrotask(() => this.emit("error", new Error("worker_threads runner not initialized")));
+				return;
+			}
+
+			const childMod: Record<string, unknown> = {
+				isMainThread: false,
+				threadId: this.threadId,
+				parentPort: this.#childSide,
+				workerData: options.workerData,
+				MessageChannel: ShimMessageChannel,
+				MessagePort: ShimMessagePort,
+				BroadcastChannel: globalThis.BroadcastChannel,
+				Worker: ShimWorker,
+			};
+			childMod.default = childMod;
+
+			queueMicrotask(() => {
+				if (this.#terminated) return;
+				this.emit("online");
+				void runner.runWorker(filename, options, childMod).catch((err) => {
+					if (this.#terminated) return;
+					if (this.listenerCount("error") > 0) this.emit("error", err);
+					this.#finish(1);
+				});
+			});
+		}
+
+		#finish(code: number): void {
+			if (this.#terminated) return;
+			this.#terminated = true;
+			this.#parentSide.close();
+			this.#childSide.close();
+			this.unref();
+			queueMicrotask(() => this.emit("exit", code));
+		}
+
+		postMessage(value: unknown, transferList?: unknown[]): void {
+			if (this.#terminated) return;
+			this.#parentSide.postMessage(value, transferList);
+		}
+
+		terminate(): Promise<number> {
+			this.#finish(0);
+			return Promise.resolve(0);
+		}
+
+		ref(): void {
+			if (!this.#terminated && !this.#refd) {
+				this.#refd = true;
+				loop.ref(this);
+			}
+		}
+
+		unref(): void {
+			if (this.#refd) {
+				this.#refd = false;
+				loop.unref(this);
+			}
+		}
+	}
+
+	const mod = {
+		isMainThread: true,
+		threadId: 0,
+		parentPort: null,
+		workerData: null,
+		MessageChannel: ShimMessageChannel,
+		MessagePort: ShimMessagePort,
+		BroadcastChannel: globalThis.BroadcastChannel,
+		Worker: ShimWorker,
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+// ---- node:perf_hooks / diagnostics_channel / async_hooks ----
+export function createPerfHooksModule(): Record<string, any> {
+	const perfShim: Record<string, unknown> = {
+		now: () => performance.now(),
+		timeOrigin: performance.timeOrigin,
+		mark: (...a: any[]) => (performance as any).mark?.(...a),
+		measure: (...a: any[]) => (performance as any).measure?.(...a),
+		clearMarks: (...a: any[]) => (performance as any).clearMarks?.(...a),
+		clearMeasures: (...a: any[]) => (performance as any).clearMeasures?.(...a),
+		getEntries: () => (performance as any).getEntries?.() ?? [],
+		getEntriesByName: (n: string, t?: string) => (performance as any).getEntriesByName?.(n, t) ?? [],
+		getEntriesByType: (t: string) => (performance as any).getEntriesByType?.(t) ?? [],
+		eventLoopUtilization: (u1?: { idle: number; active: number }, u2?: { idle: number; active: number }) => {
+			if (typeof (performance as any).eventLoopUtilization === "function") {
+				return (performance as any).eventLoopUtilization(u1, u2);
+			}
+			const active = performance.now();
+			const idle = 0;
+			if (u1) {
+				const da = Math.max(0, active - u1.active);
+				const di = Math.max(0, idle - u1.idle);
+				return { idle: di, active: da, utilization: da + di > 0 ? da / (da + di) : 0 };
+			}
+			return { idle, active, utilization: active > 0 ? 1 : 0 };
+		},
+		nodeTiming: { name: "node", entryType: "node", startTime: 0, duration: 0, nodeStart: 0, v8Start: 0, bootstrapComplete: 0, environment: 0, loopStart: 0, loopExit: -1, idleTime: 0 },
+	};
+
+	const monitorEventLoopDelay = () => ({
+		min: 0, max: 0, mean: 0, stddev: 0, exceeds: 0,
+		percentiles: new Map<number, number>(),
+		percentile: () => 0,
+		enable: () => true,
+		disable: () => true,
+		reset: () => {},
+	});
+
+	const mod = {
+		performance: perfShim,
+		PerformanceObserver: (globalThis as { PerformanceObserver?: unknown }).PerformanceObserver,
+		monitorEventLoopDelay,
+		constants: {},
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+export function createDiagnosticsChannelModule() {
+	const channels = new Map<string, { name: string; subs: Set<(...a: any[]) => void> }>();
+	const channel = (name: string) => {
+		let ch = channels.get(name);
+		if (!ch) { ch = { name, subs: new Set() }; channels.set(name, ch); }
+		return {
+			name,
+			get hasSubscribers() { return ch!.subs.size > 0; },
+			subscribe: (fn: (...a: any[]) => void) => ch!.subs.add(fn),
+			unsubscribe: (fn: (...a: any[]) => void) => ch!.subs.delete(fn),
+			publish: (msg: unknown) => { for (const fn of ch!.subs) fn(msg, name); },
+		};
+	};
+	const mod = { channel, hasSubscribers: (n: string) => (channels.get(n)?.subs.size ?? 0) > 0, default: undefined as unknown };
+	mod.default = mod;
+	return mod;
+}
+
+export function createAsyncHooksModule(): Record<string, any> {
+	class AsyncLocalStorage<T = unknown> {
+		#store: T | undefined;
+		getStore(): T | undefined { return this.#store; }
+		run<R>(store: T, fn: (...a: any[]) => R, ...args: any[]): R {
+			const prev = this.#store;
+			this.#store = store;
+			try { return fn(...args); } finally { this.#store = prev; }
+		}
+		enterWith(store: T): void { this.#store = store; }
+		exit<R>(fn: (...a: any[]) => R, ...args: any[]): R {
+			const prev = this.#store;
+			this.#store = undefined;
+			try { return fn(...args); } finally { this.#store = prev; }
+		}
+	}
+	let nextAsyncId = 2;
+	class AsyncResource {
+		#id: number;
+		#triggerId: number;
+		constructor(_type?: string, opts?: number | { triggerAsyncId?: number }) {
+			this.#id = nextAsyncId++;
+			this.#triggerId = typeof opts === "number" ? opts : (opts?.triggerAsyncId ?? 1);
+		}
+		static bind<T extends (...a: any[]) => any>(fn: T, _type?: string, thisArg?: unknown): T {
+			return (thisArg !== undefined ? fn.bind(thisArg) : fn) as T;
+		}
+		runInAsyncScope<R>(fn: (...a: any[]) => R, thisArg?: unknown, ...args: any[]): R {
+			return fn.apply(thisArg, args);
+		}
+		bind<T extends (...a: any[]) => any>(fn: T, thisArg?: unknown): T {
+			return (thisArg !== undefined ? fn.bind(thisArg) : fn) as T;
+		}
+		emitDestroy(): this { return this; }
+		asyncId(): number { return this.#id; }
+		triggerAsyncId(): number { return this.#triggerId; }
+	}
+	const mod = { AsyncLocalStorage, AsyncResource, executionAsyncId: () => 1, triggerAsyncId: () => 0, default: undefined as unknown };
+	mod.default = mod;
+	return mod;
+}
+
+// ---- node:sea ----
+export function createSeaModule() {
+	const mod = {
+		isSea: () => false,
+		getAsset: (_key: string) => { throw new Error("Not running in a single executable application"); },
+		getAssetAsBlob: (_key: string) => { throw new Error("Not running in a single executable application"); },
+		getRawAsset: (_key: string) => { throw new Error("Not running in a single executable application"); },
+		getAssetKeys: () => [] as string[],
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+// ---- node:readline & node:readline/promises ----
+export function createReadlineModules(): { readline: Record<string, any>; readlinePromises: Record<string, any> } {
+	class Interface extends EventEmitter {
+		#input: any;
+		#output: any;
+		#buf = "";
+		#closed = false;
+		#lineQueue: string[] = [];
+		#waiters: Array<(r: IteratorResult<string>) => void> = [];
+
+		constructor(opts: { input: any; output?: any; crlfDelay?: number; terminal?: boolean }) {
+			super();
+			this.#input = opts?.input;
+			this.#output = opts?.output;
+			if (this.#input && typeof this.#input.on === "function") {
+				this.#input.on("data", (chunk: Uint8Array | string) => {
+					if (this.#closed) return;
+					this.#buf += typeof chunk === "string" ? chunk : utf8Dec.decode(chunk);
+					const parts = this.#buf.split(/\r?\n/);
+					this.#buf = parts.pop() ?? "";
+					for (const line of parts) this.#pushLine(line);
+				});
+				this.#input.on("end", () => {
+					if (this.#buf.length > 0) {
+						const last = this.#buf;
+						this.#buf = "";
+						this.#pushLine(last);
+					}
+					this.close();
+				});
+			}
+		}
+
+		#pushLine(line: string): void {
+			const w = this.#waiters.shift();
+			if (w) w({ value: line, done: false });
+			else this.#lineQueue.push(line);
+			this.emit("line", line);
+		}
+
+		question(query: string, cbOrOpts?: any, maybeCb?: (ans: string) => void): any {
+			if (this.#output && typeof this.#output.write === "function") this.#output.write(query);
+			const cb = typeof cbOrOpts === "function" ? cbOrOpts : maybeCb;
+			if (cb) {
+				this.once("line", (line: string) => cb(line));
+				return;
+			}
+			return new Promise<string>((resolve) => this.once("line", (line: string) => resolve(line)));
+		}
+
+		prompt(): void {}
+		pause(): this { this.#input?.pause?.(); return this; }
+		resume(): this { this.#input?.resume?.(); return this; }
+		write(data: string): void { this.#output?.write?.(data); }
+
+		close(): void {
+			if (this.#closed) return;
+			this.#closed = true;
+			while (this.#waiters.length > 0) this.#waiters.shift()!({ value: undefined as unknown as string, done: true });
+			this.emit("close");
+		}
+
+		[Symbol.asyncIterator]() {
+			return {
+				next: (): Promise<IteratorResult<string>> => {
+					if (this.#lineQueue.length > 0) return Promise.resolve({ value: this.#lineQueue.shift()!, done: false });
+					if (this.#closed) return Promise.resolve({ value: undefined as unknown as string, done: true });
+					return new Promise((resolve) => this.#waiters.push(resolve));
+				},
+			};
+		}
+	}
+
+	const createInterface = (inputOrOpts: any, output?: any) => {
+		const opts = inputOrOpts && typeof inputOrOpts === "object" && "input" in inputOrOpts
+			? inputOrOpts
+			: { input: inputOrOpts, output };
+		return new Interface(opts);
+	};
+
+	const emitKeypressEvents = () => {};
+	const clearLine = (_s: any, _dir?: number, cb?: () => void) => { cb?.(); return true; };
+	const cursorTo = (_s: any, _x?: number, _y?: number, cb?: () => void) => { cb?.(); return true; };
+	const moveCursor = (_s: any, _dx?: number, _dy?: number, cb?: () => void) => { cb?.(); return true; };
+
+	const rlPromises = { Interface, createInterface, default: undefined as unknown };
+	rlPromises.default = rlPromises;
+	const rl = { Interface, createInterface, emitKeypressEvents, clearLine, cursorTo, moveCursor, promises: rlPromises, default: undefined as unknown };
+	rl.default = rl;
+	return { readline: rl, readlinePromises: rlPromises };
+}
+
+// ---- node:stream/consumers & node:stream/web ----
+export function createStreamExtraModules() {
+	async function collectBytes(stream: AsyncIterable<Uint8Array | string> | ReadableStream<Uint8Array>): Promise<ShimBuffer> {
+		const chunks: Uint8Array[] = [];
+		if (stream && typeof (stream as ReadableStream<Uint8Array>).getReader === "function") {
+			const reader = (stream as ReadableStream<Uint8Array>).getReader();
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (value) chunks.push(value);
+			}
+		} else {
+			for await (const c of stream as AsyncIterable<Uint8Array | string>) {
+				chunks.push(typeof c === "string" ? ShimBuffer.from(c, "utf8") : c);
+			}
+		}
+		return ShimBuffer.concat(chunks);
+	}
+	const consumers = {
+		buffer: collectBytes,
+		arrayBuffer: async (s: any) => {
+			const b = await collectBytes(s);
+			return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+		},
+		blob: async (s: any) => new Blob([await collectBytes(s)]),
+		text: async (s: any) => (await collectBytes(s)).toString("utf8"),
+		json: async (s: any) => JSON.parse((await collectBytes(s)).toString("utf8")),
+		default: undefined as unknown,
+	};
+	consumers.default = consumers;
+
+	const web = {
+		ReadableStream: globalThis.ReadableStream,
+		WritableStream: globalThis.WritableStream,
+		TransformStream: globalThis.TransformStream,
+		ByteLengthQueuingStrategy: globalThis.ByteLengthQueuingStrategy,
+		CountQueuingStrategy: globalThis.CountQueuingStrategy,
+		TextEncoderStream: (globalThis as any).TextEncoderStream,
+		TextDecoderStream: (globalThis as any).TextDecoderStream,
+		CompressionStream: (globalThis as any).CompressionStream,
+		DecompressionStream: (globalThis as any).DecompressionStream,
+		default: undefined as unknown,
+	};
+	web.default = web;
+	return { streamConsumers: consumers, streamWeb: web };
+}
+
+// ---- node:v8, node:vm, node:tls, node:dgram, node:http2, node:constants ----
+export function createMiscNodeModules(netMod: any): { v8: Record<string, any>; vm: Record<string, any>; tls: Record<string, any>; dgram: Record<string, any>; http2: Record<string, any>; constants: Record<string, number> } {
+	const v8 = {
+		getHeapStatistics: () => ({
+			total_heap_size: 64 * 1024 * 1024,
+			total_heap_size_executable: 4 * 1024 * 1024,
+			total_physical_size: 48 * 1024 * 1024,
+			total_available_size: 1024 * 1024 * 1024,
+			used_heap_size: 24 * 1024 * 1024,
+			heap_size_limit: 2048 * 1024 * 1024,
+			malloced_memory: 0,
+			peak_malloced_memory: 0,
+			does_zap_garbage: 0,
+			number_of_native_contexts: 1,
+			number_of_detached_contexts: 0,
+			total_global_handles_size: 0,
+			used_global_handles_size: 0,
+			external_memory: 0,
+		}),
+		getHeapSpaceStatistics: () => [],
+		setFlagsFromString: () => {},
+		serialize: (v: unknown) => ShimBuffer.from(JSON.stringify(v), "utf8"),
+		deserialize: (b: Uint8Array) => JSON.parse(utf8Dec.decode(b)),
+		default: undefined as unknown,
+	};
+	v8.default = v8;
+
+	const vm = {
+		runInThisContext: (code: string) => (0, eval)(code),
+		runInNewContext: (code: string, ctx: Record<string, unknown> = {}) => {
+			const keys = Object.keys(ctx);
+			return new Function(...keys, `return (function() { ${code} })();`)(...keys.map((k) => ctx[k]));
+		},
+		createContext: (ctx: Record<string, unknown> = {}) => ctx,
+		isContext: () => true,
+		Script: class Script {
+			#code: string;
+			constructor(code: string) { this.#code = code; }
+			runInThisContext() { return (0, eval)(this.#code); }
+			runInNewContext(ctx: Record<string, unknown> = {}) { return vm.runInNewContext(this.#code, ctx); }
+		},
+		default: undefined as unknown,
+	};
+	vm.default = vm;
+
+	class TLSSocket extends netMod.Socket {
+		encrypted = true;
+		authorized = true;
+	}
+	const tls = {
+		TLSSocket,
+		connect: (...args: any[]) => netMod.createConnection(...args),
+		createServer: (...args: any[]) => netMod.createServer(...args),
+		createSecureContext: () => ({}),
+		rootCertificates: [] as string[],
+		default: undefined as unknown,
+	};
+	tls.default = tls;
+
+	class DgramSocket extends EventEmitter {
+		bind(_port?: number, _addr?: string, cb?: () => void) { cb?.(); return this; }
+		close(cb?: () => void) { cb?.(); return this; }
+		send(_msg: any, _port?: number, _addr?: string, cb?: (err: Error | null) => void) { cb?.(null); }
+		address() { return { address: "0.0.0.0", family: "IPv4", port: 0 }; }
+		unref() { return this; }
+		ref() { return this; }
+	}
+	const dgram = {
+		Socket: DgramSocket,
+		createSocket: () => new DgramSocket(),
+		default: undefined as unknown,
+	};
+	dgram.default = dgram;
+
+	const http2 = {
+		constants: { HTTP2_HEADER_STATUS: ":status", HTTP2_HEADER_METHOD: ":method", HTTP2_HEADER_PATH: ":path" },
+		createServer: () => { throw new Error("node:http2 server is not supported in kwjs (use node:http)"); },
+		connect: () => { throw new Error("node:http2 client is not supported in kwjs (use fetch/http)"); },
+		default: undefined as unknown,
+	};
+	http2.default = http2;
+
+	const constants = { O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 64, O_EXCL: 128, O_TRUNC: 512, O_APPEND: 1024 };
+
+	return { v8, vm, tls, dgram, http2, constants };
+}
+
+// ---- undici lightweight native-host shim (fetch, WebSocket, Agent, request, buildConnector) ----
+export function createUndiciModule(httpMod: any) {
+	class Agent {
+		options: Record<string, unknown>;
+		constructor(options: Record<string, unknown> = {}) { this.options = options; }
+		close() { return Promise.resolve(); }
+		destroy() { return Promise.resolve(); }
+	}
+	class Pool extends Agent {}
+	class Client extends Agent {}
+	function buildConnector(_opts?: Record<string, unknown>) {
+		return () => { throw new Error("undici custom connector not supported in kwjs"); };
+	}
+	const hostFetch = typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined;
+	const hostWebSocket = (globalThis as any).WebSocket;
+
+	async function undiciFetch(input: any, init?: any): Promise<Response> {
+		const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
+		// Route loopback / guest-local HTTP requests directly through guest Linux TCP stack!
+		if (urlStr && /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(urlStr)) {
+			return new Promise<Response>((resolve, reject) => {
+				const u = new URL(urlStr);
+				const method = (init?.method ?? "GET").toUpperCase();
+				const hdrs: Record<string, string> = {};
+				if (init?.headers) {
+					if (init.headers instanceof Headers) init.headers.forEach((v: string, k: string) => { hdrs[k] = v; });
+					else if (Array.isArray(init.headers)) { for (const [k, v] of init.headers) hdrs[k] = v; }
+					else Object.assign(hdrs, init.headers);
+				}
+				const req = httpMod.request({
+					hostname: u.hostname === "localhost" ? "127.0.0.1" : u.hostname,
+					port: Number(u.port || 80),
+					path: u.pathname + u.search,
+					method,
+					headers: hdrs,
+				}, (res: any) => {
+					const chunks: Uint8Array[] = [];
+					res.on("data", (c: Uint8Array) => chunks.push(c));
+					res.on("end", () => {
+						const body = ShimBuffer.concat(chunks);
+						resolve(new Response(body, { status: res.statusCode ?? 200, statusText: res.statusMessage ?? "OK", headers: res.headers ?? {} }));
+					});
+					res.on("error", reject);
+				});
+				req.on("error", reject);
+				if (init?.body !== undefined && init?.body !== null) {
+					req.write(typeof init.body === "string" || init.body instanceof Uint8Array ? init.body : String(init.body));
+				}
+				req.end();
+			});
+		}
+		if (!hostFetch) throw new Error("fetch is not available in this host environment");
+		return hostFetch(input, init);
+	}
+
+	async function request(url: string | URL, opts?: Record<string, any>) {
+		const res = await undiciFetch(url, {
+			method: opts?.method ?? "GET",
+			headers: opts?.headers,
+			body: opts?.body,
+			signal: opts?.signal,
+		});
+		const headers: Record<string, string> = {};
+		res.headers.forEach((v, k) => { headers[k] = v; });
+		const ab = await res.arrayBuffer();
+		const buf = ShimBuffer.from(new Uint8Array(ab));
+		return {
+			statusCode: res.status,
+			headers,
+			trailers: {},
+			body: {
+				text: async () => buf.toString("utf8"),
+				json: async () => JSON.parse(buf.toString("utf8")),
+				arrayBuffer: async () => ab,
+				bytes: async () => buf,
+				dump: async () => {},
+				async *[Symbol.asyncIterator]() { yield buf; },
+			},
+		};
+	}
+
+	const mod = {
+		Agent,
+		Pool,
+		Client,
+		Dispatcher: Agent,
+		WebSocket: hostWebSocket,
+		fetch: undiciFetch,
+		request,
+		buildConnector,
+		Headers: globalThis.Headers,
+		Request: globalThis.Request,
+		Response: globalThis.Response,
+		FormData: globalThis.FormData,
+		setGlobalDispatcher: () => {},
+		getGlobalDispatcher: () => new Agent(),
+		default: undefined as unknown,
+	};
+	mod.default = mod;
+	return mod;
+}
+
+// ---- @ff-labs/fff-node (fast JS guest-FS fuzzy file finder shim) ----
+export function createFffNodeModule(fsMod: any, pathMod: any): Record<string, any> {
+	class FileFinder {
+		#basePath: string;
+		#files: string[] = [];
+
+		constructor(basePath: string) {
+			this.#basePath = basePath;
+			this.#scan();
+		}
+
+		#scan(): void {
+			const out: string[] = [];
+			const walk = (dir: string, rel: string) => {
+				if (out.length > 50000) return;
+				let entries: any[];
+				try { entries = fsMod.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+				for (const e of entries) {
+					if (e.name === ".git" || e.name === "node_modules") continue;
+					const nextRel = rel ? `${rel}/${e.name}` : e.name;
+					const full = pathMod.join(dir, e.name);
+					if (e.isDirectory()) walk(full, nextRel);
+					else out.push(nextRel);
+				}
+			};
+			walk(this.#basePath, "");
+			this.#files = out;
+		}
+
+		static create(opts: { basePath: string }) {
+			try {
+				return { ok: true, value: new FileFinder(opts.basePath) };
+			} catch (e) {
+				return { ok: false, error: String(e) };
+			}
+		}
+
+		async waitForIndexReady(_timeoutMs?: number) {
+			return { ok: true, value: true };
+		}
+
+		async getScanProgressAsync() {
+			return { ok: true, value: { isScanning: false, isWarmupComplete: true, scannedFilesCount: this.#files.length } };
+		}
+
+		scanFiles() {
+			this.#scan();
+			return { ok: true, value: this.#files.length };
+		}
+
+		fileSearch(query: string, opts?: { pageSize?: number; maxResults?: number }) {
+			const q = (query || "").toLowerCase();
+			const limit = opts?.pageSize ?? opts?.maxResults ?? 100;
+			const items = [];
+			for (const rel of this.#files) {
+				if (!q || rel.toLowerCase().includes(q)) {
+					items.push({ path: pathMod.join(this.#basePath, rel), relativePath: rel, fileName: pathMod.basename(rel), size: 0, modified: 0, totalFrecencyScore: 0 });
+					if (items.length >= limit) break;
+				}
+			}
+			return { ok: true, value: { items, scores: items.map(() => ({ total: 100 })), totalMatched: items.length, totalFiles: this.#files.length } };
+		}
+
+		async fileSearchAsync(query: string, opts?: { pageSize?: number; maxResults?: number }) {
+			return this.fileSearch(query, opts);
+		}
+
+		grep(_query: string, _opts?: any) {
+			return { ok: true, value: { items: [], totalMatched: 0, totalFilesSearched: 0 } };
+		}
+
+		async grepAsync(query: string, opts?: any) {
+			return this.grep(query, opts);
+		}
+
+		destroy(): void {
+			this.#files = [];
+		}
+	}
+
+	const mod = { FileFinder, default: { FileFinder } };
+	return mod;
+}
+
+// ---- console wired directly to guest process.stdout / process.stderr ----
+export function createConsole(proc: NodeProcess, util: { format: (...a: unknown[]) => string; inspect: (v: unknown) => string }) {
+	const writeOut = (args: unknown[]) => { proc.stdout.write(`${util.format(...args)}\n`); };
+	const writeErr = (args: unknown[]) => { proc.stderr.write(`${util.format(...args)}\n`); };
+	const timers = new Map<string, number>();
+	return {
+		log: (...args: unknown[]) => writeOut(args),
+		info: (...args: unknown[]) => writeOut(args),
+		debug: (...args: unknown[]) => writeOut(args),
+		dir: (obj: unknown) => proc.stdout.write(`${util.inspect(obj)}\n`),
+		warn: (...args: unknown[]) => writeErr(args),
+		error: (...args: unknown[]) => writeErr(args),
+		trace: (...args: unknown[]) => writeErr(["Trace:", ...args, "\n", new Error().stack ?? ""]),
+		assert: (cond: unknown, ...args: unknown[]) => { if (!cond) writeErr(["Assertion failed:", ...args]); },
+		time: (label = "default") => { timers.set(label, performance.now()); },
+		timeEnd: (label = "default") => {
+			const t0 = timers.get(label);
+			if (t0 !== undefined) {
+				timers.delete(label);
+				writeOut([`${label}: ${(performance.now() - t0).toFixed(3)}ms`]);
+			}
+		},
+		timeLog: (label = "default", ...args: unknown[]) => {
+			const t0 = timers.get(label);
+			if (t0 !== undefined) writeOut([`${label}: ${(performance.now() - t0).toFixed(3)}ms`, ...args]);
+		},
+		group: (...args: unknown[]) => { if (args.length) writeOut(args); },
+		groupCollapsed: (...args: unknown[]) => { if (args.length) writeOut(args); },
+		groupEnd: () => {},
+		table: (data: unknown) => writeOut([data]),
+		count: () => {},
+		countReset: () => {},
+		clear: () => {},
+		Console: class Console {
+			stdout: NodeProcess["stdout"];
+			stderr: NodeProcess["stderr"];
+			constructor(stdout = proc.stdout, stderr = proc.stderr) {
+				this.stdout = stdout;
+				this.stderr = stderr;
+			}
+			log(...args: unknown[]) { this.stdout.write(`${util.format(...args)}\n`); }
+			error(...args: unknown[]) { this.stderr.write(`${util.format(...args)}\n`); }
+		},
+	};
+}
+
+// Silence unused-helper lint
+void utf8Enc;
+void utf8Dec;

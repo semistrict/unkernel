@@ -56,6 +56,7 @@ const WASM = process.env.UNKERNEL_BUNDLE || "vendor/build/bundle/unkernel.wasm";
 const GL_DIR = process.env.UNKERNEL_GL || "vendor/build/gl-wasm";
 const GL_FILES = ["virgl.mjs", "virgl.wasm"];
 const VK_WASM = process.env.UNKERNEL_VK || "vendor/build/vk/kwvk-naga.wasm";
+const SQLITE_WASM = "js/core/node-shim/sqlite3.wasm";
 
 /**
  * Worker entries and the module that starts each one with
@@ -98,6 +99,8 @@ const WORKERS: WorkerSpec[] = [
 	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
 	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
 	{ name: "webwasi", starter: "js/web/wasi.ts", entry: "js/web/web-wasi-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasiUrl(${s})`, entries: ["web.mjs"] },
+	{ name: "js", starter: "js/node/js.ts", entry: "js/node/js-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "webjs", starter: "js/web/js.ts", entry: "js/web/web-js-entry.ts", platform: "browser", wrap: (s: string) => `inlineJsUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },
 ];
@@ -244,6 +247,7 @@ export default defineBuildConfig({
 			for (const f of GL_FILES) await copyFile(path.resolve(ctx.pkgDir, GL_DIR, f), path.join(dist, f));
 			if ((await stat(path.resolve(ctx.pkgDir, VK_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, VK_WASM), path.join(dist, "kwvk-naga.wasm"));
 			else console.warn(`unkernel: ${VK_WASM} is missing (vk/naga): dist/ has no Vulkan translator, createKernel({ vk }) fails at the guest's first Vulkan instance`);
+			if ((await stat(path.resolve(ctx.pkgDir, SQLITE_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, SQLITE_WASM), path.join(dist, "sqlite3.wasm"));
 			// The files an entry loads (itself and its chunks) and its bare imports.
 			const reach = async (entry: string) => {
 				const files = new Map<string, string>(), bare: Array<[string, string]> = [];

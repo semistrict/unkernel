@@ -49,14 +49,14 @@
 #endif
 
 typedef int tool_main(int argc, char **argv);
-tool_main kwtty_main, kw9p_main, kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, kwhotplug_main, vtest_bridge_main;
+tool_main kwtty_main, kw9p_main, kwvsock_main, kwshm_main, kwwasi_main, kwjs_main, kwcmd_main, kwhotplug_main, vtest_bridge_main;
 
 /* kwbox's name for each, and the program's own (argv[0], comm). */
 static const struct { const char *name, *prog; tool_main *main; } tools[] = {
 	{ "tty", "kwtty", kwtty_main }, { "9p", "kw9p", kw9p_main },
 	{ "vsock", "kwvsock", kwvsock_main }, { "shm", "kwshm", kwshm_main },
-	{ "wasi", "kwwasi", kwwasi_main }, { "cmd", "kwcmd", kwcmd_main },
-	{ "hotplug", "kwhotplug", kwhotplug_main },
+	{ "wasi", "kwwasi", kwwasi_main }, { "js", "kwjs", kwjs_main },
+	{ "cmd", "kwcmd", kwcmd_main }, { "hotplug", "kwhotplug", kwhotplug_main },
 	{ "vtest", "vtest-bridge", vtest_bridge_main },
 };
 
@@ -111,6 +111,8 @@ int main(int argc, char **argv)
 	base = base ? base + 1 : argc ? argv[0] : "kwbox";
 	if (argc && !strcmp(argv[0], "/usr/lib/kw/kwwasi"))
 		return kwwasi_main(argc, argv);
+	if (argc && (!strcmp(argv[0], "/usr/lib/kw/kwjs") || !strcmp(base, "kwjs")))
+		return kwjs_main(argc, argv);
 	if (strcmp(base, "kwbox"))
 		return kwcmd_main(argc, argv);
 	for (size_t i = 0; argc >= 2 && i < sizeof(tools) / sizeof(tools[0]); i++) {
