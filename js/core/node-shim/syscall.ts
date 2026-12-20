@@ -534,6 +534,8 @@ export class EventLoop {
 	#sys: SyscallClient;
 	#fdHandlers = new Map<number, (events: number) => void>();
 	#sigHandlers = new Map<number, Set<() => void>>();
+	#childHandlers = new Map<number, (status: number) => void>();
+	#childReaperInstalled = false;
 	#refs = new Set<object>();
 	#idleCheckScheduled = false;
 	#started = false;
@@ -628,6 +630,38 @@ export class EventLoop {
 		if (set.size === 0) {
 			this.#sigHandlers.delete(sig);
 			this.#sys.sigSet(sig, false);
+		}
+	}
+
+	/**
+	 * Register a child PID with the shared SIGCHLD reaper so `child_process`
+	 * and `node-pty` never steal each other's `waitpid(-1, WNOHANG)` exits.
+	 */
+	watchChild(pid: number, cb: (status: number) => void): void {
+		if (!this.#childReaperInstalled) {
+			this.#childReaperInstalled = true;
+			this.addSignal(17 /* SIGCHLD */, () => this.reapChildren());
+		}
+		this.#childHandlers.set(pid, cb);
+	}
+
+	unwatchChild(pid: number): void {
+		this.#childHandlers.delete(pid);
+	}
+
+	reapChildren(): void {
+		for (;;) {
+			const r = this.#sys.procWaitpid(-1, true);
+			if (r.err || r.pid <= 0) break;
+			const cb = this.#childHandlers.get(r.pid);
+			if (cb) {
+				this.#childHandlers.delete(r.pid);
+				try {
+					cb(r.status);
+				} catch (e) {
+					queueMicrotask(() => { throw e; });
+				}
+			}
 		}
 	}
 

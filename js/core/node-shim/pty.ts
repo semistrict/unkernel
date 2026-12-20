@@ -14,9 +14,6 @@ import { EventEmitter } from "./events.ts";
 import type { NodeProcess } from "./process.ts";
 import type { EventLoop, SyscallClient } from "./syscall.ts";
 
-const SIGCHLD = 17;
-const utf8Dec = new TextDecoder();
-
 export interface IDisposable {
 	dispose(): void;
 }
@@ -31,29 +28,9 @@ export interface PtySpawnOptions {
 }
 
 export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: NodeProcess): Record<string, any> {
-	const livePtys = new Map<number, (status: number) => void>();
-	let sigchldHooked = false;
-
-	function reapPtyChildren(): void {
-		for (;;) {
-			const r = sys.procWaitpid(-1, true);
-			if (r.err || r.pid <= 0) break;
-			const cb = livePtys.get(r.pid);
-			if (cb) {
-				livePtys.delete(r.pid);
-				cb(r.status);
-			}
-		}
-	}
-
-	function ensureSigchld(): void {
-		if (sigchldHooked) return;
-		sigchldHooked = true;
-		loop.addSignal(SIGCHLD, reapPtyChildren);
-	}
-
 	class GuestPty extends EventEmitter {
 		readonly pid: number;
+		readonly ptsName: string;
 		cols: number;
 		rows: number;
 		process: string;
@@ -62,6 +39,7 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 		#closed = false;
 		#refd = false;
 		#encoding: string | null;
+		#decoder: TextDecoder | null;
 
 		constructor(
 			file: string,
@@ -69,15 +47,16 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 			opts: PtySpawnOptions = {},
 		) {
 			super();
-			ensureSigchld();
 			this.cols = opts.cols ?? 80;
 			this.rows = opts.rows ?? 24;
 			this.process = file;
 			this.#encoding = opts.encoding === undefined ? "utf8" : opts.encoding;
+			this.#decoder = this.#encoding === null ? null : new TextDecoder("utf-8", { fatal: false });
 
 			const opened = sys.openpty(this.rows, this.cols);
 			checkErr(opened.err, "openpty");
 			this.#masterFd = opened.masterFd;
+			this.ptsName = opened.slavePath;
 			const slaveFd = opened.slaveFd;
 
 			const mergedEnv: Record<string, string | undefined> = opts.env
@@ -108,9 +87,17 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 			this.#refd = true;
 			loop.ref(this);
 
+			const flushDecoder = () => {
+				if (!this.#decoder) return;
+				const tail = this.#decoder.decode();
+				this.#decoder = null;
+				if (tail.length > 0) this.emit("data", tail);
+			};
+
 			const closeMaster = () => {
 				if (this.#closed) return;
 				this.#closed = true;
+				flushDecoder();
 				if (this.#masterFd >= 0) {
 					loop.unwatchFd(this.#masterFd);
 					sys.close(this.#masterFd);
@@ -119,6 +106,10 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 				if (this.#refd) {
 					this.#refd = false;
 					loop.unref(this);
+				}
+				if (!this.#exited) {
+					// Child may have exited before SIGCHLD delivery reached JS.
+					loop.reapChildren();
 				}
 			};
 
@@ -133,12 +124,16 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 						closeMaster();
 						return;
 					}
-					const payload = this.#encoding === null ? ShimBuffer.from(r.data) : utf8Dec.decode(r.data);
-					this.emit("data", payload);
+					const payload = this.#decoder
+						? this.#decoder.decode(r.data, { stream: true })
+						: ShimBuffer.from(r.data);
+					if (payload.length > 0) {
+						this.emit("data", payload);
+					}
 				}
 			};
 
-			livePtys.set(this.pid, (status) => {
+			loop.watchChild(this.pid, (status) => {
 				this.#exited = true;
 				drain();
 				closeMaster();
@@ -160,8 +155,12 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 					});
 					drain();
 				}
-				reapPtyChildren();
+				loop.reapChildren();
 			});
+		}
+
+		get fd(): number {
+			return this.#masterFd;
 		}
 
 		onData(listener: (data: string) => void): IDisposable {
@@ -194,6 +193,10 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 			}
 		}
 
+		clear(): void {
+			// No-op on Unix PTY (node-pty compatibility).
+		}
+
 		pause(): void {
 			if (this.#masterFd >= 0 && !this.#closed) {
 				loop.unwatchFd(this.#masterFd);
@@ -206,9 +209,13 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 			}
 		}
 
-		kill(signal?: string): void {
+		kill(signal?: string | number): void {
 			if (this.#exited) return;
-			const sigNum = signal ? (SIG_NUM[signal] ?? SIG_NUM[`SIG${signal}`] ?? 1) : 1; // SIGHUP default like node-pty
+			const sigNum = typeof signal === "number"
+				? signal
+				: signal
+					? (SIG_NUM[signal] ?? SIG_NUM[`SIG${signal}`] ?? 1)
+					: 1; // SIGHUP default like node-pty
 			sys.procKill(-this.pid, sigNum); // kill process group
 			sys.procKill(this.pid, sigNum);
 		}

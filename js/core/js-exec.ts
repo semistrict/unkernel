@@ -16,9 +16,76 @@ import {
 	OP_EVENT_CONN, OP_EVENTS, OP_EXIT, OP_READY, OP_REPLY, OP_START,
 	jsChannelRoom, type JsEvent, type JsFromWorker, type JsProgramEndpoint, type JsStartInfo,
 } from "./js-protocol.ts";
-import { hostClockNs, runHostCrypto, runHostZlib } from "./wasi-program.ts";
+import { hostClockNs } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
 import { errorText } from "./output.ts";
+
+const CRYPTO_ALGS = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"] as const;
+const ZLIB_FORMATS = ["gzip", "deflate", "deflate-raw"] as const;
+
+async function runHostCrypto(payload: Uint8Array): Promise<{ err: number; data: Uint8Array }> {
+	if (payload.byteLength < 8) return { err: 22, data: new Uint8Array(0) };
+	const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+	const kind = dv.getUint32(0, true);
+	const alg = CRYPTO_ALGS[dv.getUint32(4, true)];
+	if (!alg) return { err: 22, data: new Uint8Array(0) };
+	try {
+		if (kind === 0) {
+			const data = payload.subarray(8);
+			const out = await crypto.subtle.digest(alg, data as BufferSource);
+			return { err: 0, data: new Uint8Array(out) };
+		}
+		if (kind === 1) {
+			if (payload.byteLength < 12) return { err: 22, data: new Uint8Array(0) };
+			const keyLen = dv.getUint32(8, true);
+			if (12 + keyLen > payload.byteLength) return { err: 22, data: new Uint8Array(0) };
+			const keyBytes = payload.subarray(12, 12 + keyLen);
+			const data = payload.subarray(12 + keyLen);
+			const key = await crypto.subtle.importKey("raw", keyBytes as BufferSource, { name: "HMAC", hash: alg }, false, ["sign"]);
+			const out = await crypto.subtle.sign("HMAC", key, data as BufferSource);
+			return { err: 0, data: new Uint8Array(out) };
+		}
+		return { err: 38, data: new Uint8Array(0) };
+	} catch {
+		return { err: 5, data: new Uint8Array(0) };
+	}
+}
+
+async function runHostZlib(payload: Uint8Array): Promise<{ err: number; data: Uint8Array }> {
+	if (payload.byteLength < 4) return { err: 22, data: new Uint8Array(0) };
+	const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+	const mode = dv.getUint32(0, true);
+	const fmt = ZLIB_FORMATS[mode >> 1];
+	if (!fmt) return { err: 22, data: new Uint8Array(0) };
+	const decompress = (mode & 1) === 1;
+	const input = payload.subarray(4);
+	try {
+		const stream = decompress ? new DecompressionStream(fmt) : new CompressionStream(fmt);
+		const writer = stream.writable.getWriter();
+		const writeDone = writer.write(input as BufferSource).then(() => writer.close());
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		const reader = stream.readable.getReader();
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value) {
+				chunks.push(value);
+				total += value.byteLength;
+			}
+		}
+		await writeDone;
+		const out = new Uint8Array(total);
+		let off = 0;
+		for (const c of chunks) {
+			out.set(c, off);
+			off += c.byteLength;
+		}
+		return { err: 0, data: out };
+	} catch {
+		return { err: 22, data: new Uint8Array(0) };
+	}
+}
 
 export { JS_EXEC_PORT } from "./js-protocol.ts";
 export type { JsFromWorker, JsProgramEndpoint, JsProgramPort, JsStartInfo, JsToWorker } from "./js-protocol.ts";

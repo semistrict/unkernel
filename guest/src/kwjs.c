@@ -1882,10 +1882,19 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 				/* Close any extra descriptors > 2 */
 				for (int fd = 3; fd < 1024; fd++)
 					close(fd);
-				signal(SIGPIPE, SIG_DFL);
+				sigset_t empty_mask;
+				sigemptyset(&empty_mask);
+				sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+				signal(SIGHUP, SIG_DFL);
 				signal(SIGINT, SIG_DFL);
+				signal(SIGQUIT, SIG_DFL);
+				signal(SIGPIPE, SIG_DFL);
 				signal(SIGTERM, SIG_DFL);
 				signal(SIGCHLD, SIG_DFL);
+				signal(SIGTSTP, SIG_DFL);
+				signal(SIGTTIN, SIG_DFL);
+				signal(SIGTTOU, SIG_DFL);
+				signal(SIGWINCH, SIG_DFL);
 				if (fl & 1) {
 					environ = use_env;
 					execvp(exe, cargv);

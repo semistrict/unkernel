@@ -13,8 +13,6 @@ import type { NodeProcess } from "./process.ts";
 import { Readable, Writable } from "./stream.ts";
 import type { EventLoop, SyscallClient } from "./syscall.ts";
 
-const SIGCHLD = 17;
-
 function parseWaitStatus(status: number): { exitCode: number | null; signalCode: string | null } {
 	if ((status & 0x7f) === 0) {
 		return { exitCode: (status >> 8) & 0xff, signalCode: null };
@@ -49,27 +47,6 @@ function envToList(env: Record<string, string | undefined>): string[] {
 }
 
 export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, proc: NodeProcess): Record<string, any> {
-	const liveChildren = new Map<number, (status: number) => void>();
-	let sigchldRegistered = false;
-
-	function reapChildren(): void {
-		for (;;) {
-			const r = sys.procWaitpid(-1, true);
-			if (r.err || r.pid <= 0) break;
-			const cb = liveChildren.get(r.pid);
-			if (cb) {
-				liveChildren.delete(r.pid);
-				cb(r.status);
-			}
-		}
-	}
-
-	function ensureSigchld(): void {
-		if (sigchldRegistered) return;
-		sigchldRegistered = true;
-		loop.addSignal(SIGCHLD, reapChildren);
-	}
-
 	class ChildProcess extends EventEmitter {
 		pid: number | undefined;
 		stdin: Writable | null = null;
@@ -109,7 +86,6 @@ export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, pr
 
 		/** @internal */
 		_start(command: string, args: string[], opts: Record<string, any>): void {
-			ensureSigchld();
 			let exe = command;
 			let argv = [command, ...args];
 			if (opts.shell) {
@@ -202,7 +178,7 @@ export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, pr
 			if (stderrFd >= 0) this.stderr = attachReadablePipe(stderrFd);
 			this.stdio = [this.stdin, this.stdout, this.stderr];
 
-			liveChildren.set(pid, (status) => {
+			loop.watchChild(pid, (status) => {
 				this.#exited = true;
 				const parsed = parseWaitStatus(status);
 				this.exitCode = parsed.exitCode;
@@ -213,7 +189,7 @@ export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, pr
 
 			queueMicrotask(() => {
 				this.emit("spawn");
-				reapChildren();
+				loop.reapChildren();
 			});
 		}
 
