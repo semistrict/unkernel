@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rekernel contributors <rekernel@semistrict.com>
+Date: Sun, 20 Dec 2026 11:45:00 +0200
+Subject: [PATCH] wasm: unikernel: pin threads to caller CPU when __uk_cow_start is defined
+
+Process-split COW fork() hosts define __uk_cow_start in the link script and
+remap [.uk.user.*, kw_uk_cow_heap_end) MAP_PRIVATE per host process. Under
+that model, scheduling a process's pthread onto another CPU (another host
+process) breaks shared user memory and TLS/stack visibility.
+
+Keep distributing threads across online CPUs when __uk_cow_start is
+undefined (threaded shared-address-space hosts), and pin threads to
+raw_smp_processor_id() when __uk_cow_start is defined.
+
+---
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+index 9f51612..38e0c41 100644
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -1603,6 +1603,16 @@ static int uk_thread_entry(void *p)
+ static int uk_thread_cpu(void)
+ {
+ #ifdef CONFIG_SMP
++	/*
++	 * Process-split COW fork() hosts (__uk_cow_start defined by the linker
++	 * script) remap .uk.user.* and the private arena MAP_PRIVATE per host
++	 * process, so a process's threads must stay on its creator's CPU to
++	 * share that process's private memory. Threaded shared-address-space
++	 * hosts leave __uk_cow_start undefined and spread threads across all
++	 * online CPUs.
++	 */
++	if (__uk_cow_start)
++		return (int)raw_smp_processor_id();
+ 	static atomic_t rotor = ATOMIC_INIT(0);
+ 	unsigned int n = num_online_cpus();
+ 	unsigned int cpu = cpumask_nth((unsigned int)atomic_inc_return(&rotor) % n,
