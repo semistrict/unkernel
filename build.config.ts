@@ -57,6 +57,7 @@ const GL_DIR = process.env.UNKERNEL_GL || "vendor/build/gl-wasm";
 const GL_FILES = ["virgl.mjs", "virgl.wasm"];
 const VK_WASM = process.env.UNKERNEL_VK || "vendor/build/vk/kwvk-naga.wasm";
 const SQLITE_WASM = "js/core/node-shim/sqlite3.wasm";
+const TLS_WASM = "js/core/node-shim/kw_tls.wasm";
 
 /**
  * Worker entries and the module that starts each one with
@@ -250,6 +251,7 @@ export default defineBuildConfig({
 			if ((await stat(path.resolve(ctx.pkgDir, VK_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, VK_WASM), path.join(dist, "kwvk-naga.wasm"));
 			else console.warn(`unkernel: ${VK_WASM} is missing (vk/naga): dist/ has no Vulkan translator, createKernel({ vk }) fails at the guest's first Vulkan instance`);
 			if ((await stat(path.resolve(ctx.pkgDir, SQLITE_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, SQLITE_WASM), path.join(dist, "sqlite3.wasm"));
+			if ((await stat(path.resolve(ctx.pkgDir, TLS_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, TLS_WASM), path.join(dist, "kw_tls.wasm"));
 			// The files an entry loads (itself and its chunks) and its bare imports.
 			const reach = async (entry: string) => {
 				const files = new Map<string, string>(), bare: Array<[string, string]> = [];

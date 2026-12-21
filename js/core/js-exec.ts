@@ -104,6 +104,8 @@ export interface JsExecSpawn {
 	spawn: () => JsProgramEndpoint;
 	/** Optional lazy loader for compiled universal SQLite 3 Wasm module (`node:sqlite`). */
 	loadSqliteModule?: () => Promise<WebAssembly.Module | undefined>;
+	/** Optional lazy loader for compiled rustls Wasm module (`node:tls` / `node:https`). */
+	loadTlsModule?: () => Promise<WebAssembly.Module | undefined>;
 }
 
 export interface JsExecStats {
@@ -201,6 +203,7 @@ interface RunContext {
 	pool: JsWorkerPool;
 	sessions: Map<string, JsSession>;
 	getSqliteModule: () => Promise<WebAssembly.Module | undefined>;
+	getTlsModule: () => Promise<WebAssembly.Module | undefined>;
 }
 
 /** Start the host-JS execution server on `vsock` (default port 1023). */
@@ -216,9 +219,15 @@ export function serveJsProgramsWith(vsock: Vsock, opts: JsExecOptions & JsExecSp
 		if (!opts.loadSqliteModule) return Promise.resolve(undefined);
 		return (sqlitePromise ??= opts.loadSqliteModule().catch(() => undefined));
 	};
-	// Start compiling sqlite3.wasm eagerly in the background if available
+	let tlsPromise: Promise<WebAssembly.Module | undefined> | undefined;
+	const getTlsModule = () => {
+		if (!opts.loadTlsModule) return Promise.resolve(undefined);
+		return (tlsPromise ??= opts.loadTlsModule().catch(() => undefined));
+	};
+	// Start compiling sqlite3.wasm and kw_tls.wasm eagerly in the background if available
 	if (opts.loadSqliteModule) void getSqliteModule();
-	const ctx: RunContext = { log, stats, pool, sessions: new Map(), getSqliteModule };
+	if (opts.loadTlsModule) void getTlsModule();
+	const ctx: RunContext = { log, stats, pool, sessions: new Map(), getSqliteModule, getTlsModule };
 	const listener: VsockListener = vsock.listen(port, (conn) => {
 		void acceptConn(conn, ctx).catch((e) => log(`[kwjs] ${errorText(e)}`));
 	});
@@ -343,8 +352,8 @@ async function startSession(conn: VsockConnection, reader: ByteReader, payload: 
 	const tokenHex = hex(token);
 	writer.write(new JsEnc().bytes(token).frame(OP_READY)).catch(() => {});
 
-	const sqliteModule = await ctx.getSqliteModule();
-	const session = new JsSession(ctx, tokenHex, parsed.start, conn, reader, writer, sqliteModule);
+	const [sqliteModule, tlsModule] = await Promise.all([ctx.getSqliteModule(), ctx.getTlsModule()]);
+	const session = new JsSession(ctx, tokenHex, parsed.start, conn, reader, writer, sqliteModule, tlsModule);
 	session.start();
 }
 
@@ -357,6 +366,7 @@ class JsSession {
 	#reader: ByteReader;
 	#writer: WritableStreamDefaultWriter<Uint8Array | string>;
 	#sqliteModule: WebAssembly.Module | undefined;
+	#tlsModule: WebAssembly.Module | undefined;
 	#eventConn: VsockConnection | undefined;
 	#eventReader: ByteReader | undefined;
 	#worker: PooledWorker | undefined;
@@ -372,6 +382,7 @@ class JsSession {
 		reader: ByteReader,
 		writer: WritableStreamDefaultWriter<Uint8Array | string>,
 		sqliteModule?: WebAssembly.Module,
+		tlsModule?: WebAssembly.Module,
 	) {
 		this.#ctx = ctx;
 		this.#token = token;
@@ -380,6 +391,7 @@ class JsSession {
 		this.#reader = reader;
 		this.#writer = writer;
 		this.#sqliteModule = sqliteModule;
+		this.#tlsModule = tlsModule;
 	}
 
 	start(): void {
@@ -428,7 +440,7 @@ class JsSession {
 			}
 		});
 
-		worker.ep.post({ t: "start", start: this.#start, channel, sqliteModule: this.#sqliteModule });
+		worker.ep.post({ t: "start", start: this.#start, channel, sqliteModule: this.#sqliteModule, tlsModule: this.#tlsModule });
 	}
 
 	attachEvents(conn: VsockConnection, reader: ByteReader): void {

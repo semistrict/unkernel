@@ -178,7 +178,7 @@ export function createNetModule(sys: SyscallClient, loop: EventLoop): Record<str
 					queueMicrotask(() => this.destroy(makeErrnoError(dns.err || 2, "getaddrinfo", host)));
 					return this;
 				}
-				const first = dns.results[0]!;
+				const first = dns.results.find((r) => r.family === 4) ?? dns.results[0]!;
 				family = first.family === 6 ? AF_INET6 : AF_INET;
 				addr = first.address;
 			}

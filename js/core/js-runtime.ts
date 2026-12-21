@@ -29,6 +29,7 @@ import { ProcessExitSignal, createProcess } from "./node-shim/process.ts";
 import { createNodePtyModule } from "./node-shim/pty.ts";
 import { createSqliteModule, registerSqliteWasmBackend } from "./node-shim/sqlite.ts";
 import { createSqliteWasmBackend } from "./node-shim/sqlite-wasm.ts";
+import { createTlsModule, registerTlsWasmModule } from "./node-shim/tls.ts";
 import { createStreamModule } from "./node-shim/stream.ts";
 import { EventLoop, SyscallClient } from "./node-shim/syscall.ts";
 import { createWasiModule } from "./node-shim/wasi.ts";
@@ -123,6 +124,9 @@ export function serveJsProgram(port: JsProgramPort): void {
 			if (msg.sqliteModule) {
 				registerSqliteWasmBackend(createSqliteWasmBackend(msg.sqliteModule));
 			}
+			if (msg.tlsModule) {
+				registerTlsWasmModule(msg.tlsModule);
+			}
 			activeLoop = runSession(port, msg.start, msg.channel);
 		}
 	});
@@ -170,7 +174,8 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	const streamMod = createStreamModule();
 	const { fs, fsPromises } = createFsModules(sys, loop);
 	const netMod = createNetModule(sys, loop);
-	const httpMod = createHttpModule(netMod);
+	const tlsMod = createTlsModule(netMod);
+	const httpMod = createHttpModule(netMod, tlsMod, () => sys.access("/run/rekernel/direct_tls", 0) === 0);
 	const childProcessMod = createChildProcessModule(sys, loop, proc);
 	const ptyMod = createNodePtyModule(sys, loop, proc);
 	const sqliteMod = createSqliteModule(sys);
@@ -213,8 +218,8 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	const seaMod = createSeaModule();
 	const { readline: readlineMod, readlinePromises: readlinePromisesMod } = createReadlineModules();
 	const { streamConsumers: streamConsumersMod, streamWeb: streamWebMod } = createStreamExtraModules();
-	const { v8: v8Mod, vm: vmMod, tls: tlsMod, dgram: dgramMod, http2: http2Mod, constants: constantsMod } = createMiscNodeModules(netMod);
-	const undiciMod = createUndiciModule(httpMod, loop);
+	const { v8: v8Mod, vm: vmMod, dgram: dgramMod, http2: http2Mod, constants: constantsMod } = createMiscNodeModules(netMod);
+	const undiciMod = createUndiciModule(httpMod, loop, tlsMod);
 	const fffNodeMod = createFffNodeModule(fs, pathMod);
 	const wasiMod = createWasiModule(sys, proc);
 	const consoleObj = createConsole(proc, utilMod);

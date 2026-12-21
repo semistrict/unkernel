@@ -325,7 +325,7 @@ class ChunkedDecoder {
 	}
 }
 
-export function createHttpModule(netMod: Record<string, any>): Record<string, any> {
+export function createHttpModule(netMod: Record<string, any>, tlsMod?: Record<string, any>, shouldUseDirectTls?: () => boolean): Record<string, any> {
 	const NetServer = netMod.Server;
 
 	class HttpServer extends NetServer {
@@ -457,6 +457,8 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		#path: string;
 		#host: string;
 		#port: number;
+		#servername: string;
+		#rejectUnauthorized: boolean;
 		#headers = new Map<string, { name: string; value: string | number | string[] }>();
 		#bodyChunks: Uint8Array[] = [];
 		#sent = false;
@@ -465,11 +467,13 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		socket: any = null;
 		connection: any = null;
 
-		constructor(opts: { protocol?: string; host?: string; hostname?: string; port?: number; path?: string; method?: string; headers?: Record<string, string | number | string[]> }, cb?: (res: IncomingMessage) => void) {
+		constructor(opts: { protocol?: string; host?: string; hostname?: string; servername?: string; rejectUnauthorized?: boolean; port?: number; path?: string; method?: string; headers?: Record<string, string | number | string[]> }, cb?: (res: IncomingMessage) => void) {
 			super();
 			this.#protocol = opts.protocol ?? (opts.port === 443 ? "https:" : "http:");
 			this.#host = opts.hostname ?? opts.host ?? "127.0.0.1";
 			this.#port = opts.port ?? (this.#protocol === "https:" ? 443 : 80);
+			this.#servername = opts.servername ?? this.#host;
+			this.#rejectUnauthorized = opts.rejectUnauthorized !== false;
 			this.#path = opts.path ?? "/";
 			this.#method = (opts.method ?? "GET").toUpperCase();
 			if (opts.headers) {
@@ -544,50 +548,60 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 			let connectHost = this.#host;
 			let connectPort = this.#port;
 			let reqPath = this.#path;
+			let useDirectTls = false;
 
 			if (this.#protocol === "https:") {
-				const proxyUrl = (globalThis as any).process?.env?.REKERNEL_FETCH_PROXY;
-				if (proxyUrl) {
-					const pu = new URL(proxyUrl);
-					connectHost = pu.hostname;
-					connectPort = pu.port ? Number(pu.port) : 8080;
-					const hostPort = this.#port && this.#port !== 443 ? `${this.#host}:${this.#port}` : this.#host;
-					const p = this.#path.startsWith("/") ? this.#path : `/${this.#path}`;
-					reqPath = `/${hostPort}${p}`;
-				} else if (typeof globalThis.fetch === "function") {
-					const hostPort = this.#port && this.#port !== 443 ? `${this.#host}:${this.#port}` : this.#host;
-					const p = this.#path.startsWith("/") ? this.#path : `/${this.#path}`;
-					const hdrs: Record<string, string> = {};
-					for (const [k, { name, value }] of this.#headers) {
-						if (k === "host" || k === "connection" || k === "content-length") continue;
-						hdrs[name] = Array.isArray(value) ? value.join(", ") : String(value);
-					}
-					globalThis.fetch(`https://${hostPort}${p}`, {
-						method: this.#method,
-						headers: hdrs,
-						body: (this.#method === "GET" || this.#method === "HEAD" || body.length === 0) ? undefined : new Uint8Array(body),
-					}).then(async (fres) => {
-						const res = new IncomingMessage(null);
-						res.statusCode = fres.status;
-						res.statusMessage = fres.statusText;
-						const rh: Record<string, string> = {};
-						const rawH: string[] = [];
-						fres.headers.forEach((v, k) => { rh[k.toLowerCase()] = v; rawH.push(k, v); });
-						res.headers = rh;
-						res.rawHeaders = rawH;
-						this.emit("response", res);
-						if (fres.body) {
-							const reader = fres.body.getReader();
-							for (;;) {
-								const { done, value } = await reader.read();
-								if (done) break;
-								if (value && value.byteLength) res.push(ShimBuffer.from(value));
-							}
+				const env = (globalThis as any).process?.env ?? {};
+				const proxyUrl = env.REKERNEL_FETCH_PROXY;
+				const forceProxy = env.REKERNEL_FORCE_HTTP_PROXY === "1";
+				const wantDirectTls = !forceProxy && Boolean(tlsMod?.hasTlsEngine?.()) && (
+					!proxyUrl || env.REKERNEL_DIRECT_TLS === "1" || Boolean(shouldUseDirectTls?.())
+				);
+				if (wantDirectTls) {
+					useDirectTls = true;
+				} else {
+					if (proxyUrl) {
+						const pu = new URL(proxyUrl);
+						connectHost = pu.hostname;
+						connectPort = pu.port ? Number(pu.port) : 8080;
+						const hostPort = this.#port && this.#port !== 443 ? `${this.#host}:${this.#port}` : this.#host;
+						const p = this.#path.startsWith("/") ? this.#path : `/${this.#path}`;
+						reqPath = `/${hostPort}${p}`;
+					} else if (typeof globalThis.fetch === "function") {
+						const hostPort = this.#port && this.#port !== 443 ? `${this.#host}:${this.#port}` : this.#host;
+						const p = this.#path.startsWith("/") ? this.#path : `/${this.#path}`;
+						const hdrs: Record<string, string> = {};
+						for (const [k, { name, value }] of this.#headers) {
+							if (k === "host" || k === "connection" || k === "content-length") continue;
+							hdrs[name] = Array.isArray(value) ? value.join(", ") : String(value);
 						}
-						res.complete = true;
-						res.push(null);
-					}).catch((e) => this.emit("error", e));
-					return;
+						globalThis.fetch(`https://${hostPort}${p}`, {
+							method: this.#method,
+							headers: hdrs,
+							body: (this.#method === "GET" || this.#method === "HEAD" || body.length === 0) ? undefined : new Uint8Array(body),
+						}).then(async (fres) => {
+							const res = new IncomingMessage(null);
+							res.statusCode = fres.status;
+							res.statusMessage = fres.statusText;
+							const rh: Record<string, string> = {};
+							const rawH: string[] = [];
+							fres.headers.forEach((v, k) => { rh[k.toLowerCase()] = v; rawH.push(k, v); });
+							res.headers = rh;
+							res.rawHeaders = rawH;
+							this.emit("response", res);
+							if (fres.body) {
+								const reader = fres.body.getReader();
+								for (;;) {
+									const { done, value } = await reader.read();
+									if (done) break;
+									if (value && value.byteLength) res.push(ShimBuffer.from(value));
+								}
+							}
+							res.complete = true;
+							res.push(null);
+						}).catch((e) => this.emit("error", e));
+						return;
+					}
 				}
 			}
 
@@ -598,7 +612,15 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 			}
 			head += "\r\n";
 
-			const sock = netMod.createConnection({ host: connectHost, port: connectPort });
+			const sock = useDirectTls
+				? tlsMod!.connect({
+					host: connectHost,
+					port: connectPort,
+					servername: this.#servername,
+					ALPNProtocols: ["http/1.1"],
+					rejectUnauthorized: this.#rejectUnauthorized,
+				})
+				: netMod.createConnection({ host: connectHost, port: connectPort });
 			this.#socket = sock;
 			this.socket = sock;
 			this.connection = sock;
@@ -606,7 +628,7 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 				if (!this.destroyed) this.emit("socket", sock);
 			});
 			sock.on("error", (e: Error) => this.emit("error", e));
-			sock.on("connect", () => {
+			sock.on(useDirectTls ? "secureConnect" : "connect", () => {
 				sock.write(head);
 				if (body.length > 0) sock.write(body);
 			});

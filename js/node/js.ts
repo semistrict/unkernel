@@ -43,7 +43,27 @@ export function spawnNodeJs(): JsProgramEndpoint {
 	};
 }
 
+let tlsModulePromise: Promise<WebAssembly.Module | undefined> | undefined;
+
+async function loadNodeTlsModule(): Promise<WebAssembly.Module | undefined> {
+	return (tlsModulePromise ??= (async () => {
+		for (const candidate of [
+			new URL("./kw_tls.wasm", import.meta.url),
+			new URL("../kw_tls.wasm", import.meta.url),
+			new URL("../core/node-shim/kw_tls.wasm", import.meta.url),
+		]) {
+			try {
+				const bytes = await readFile(candidate);
+				return await WebAssembly.compile(bytes);
+			} catch {
+				// try next location
+			}
+		}
+		return undefined;
+	})());
+}
+
 /** Run guest JS/Node programs (kwjs, vsock port 1023) on this Node host, each in a worker thread. */
 export function serveJsPrograms(vsock: Vsock, opts: JsExecOptions = {}): JsExecServer {
-	return serveJsProgramsWith(vsock, { ...opts, spawn: spawnNodeJs, loadSqliteModule: loadNodeSqliteModule });
+	return serveJsProgramsWith(vsock, { ...opts, spawn: spawnNodeJs, loadSqliteModule: loadNodeSqliteModule, loadTlsModule: loadNodeTlsModule });
 }

@@ -107,6 +107,7 @@ export interface NetSpec extends SpecCommon {
 	kind: "net";
 	backend:
 		| { kind: "direct" }
+		| { kind: "none" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
@@ -271,10 +272,23 @@ export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, r
 	return { disks, skipped };
 }
 
+/** A no-op backend for tunnel-only (e.g. Tailscale-only) networking with zero fallback proxy. */
+const noneBackend: NetBackend = {
+	connect(_target, ev) {
+		queueMicrotask(() => ev.onClose(new Error("direct network disabled (tunnel-only mode)")));
+		return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+	},
+	lookup() {
+		return Promise.reject(Object.assign(new Error("direct DNS disabled (tunnel-only mode)"), { code: "ENOTFOUND" }));
+	},
+};
+
 /** Build the network device of a spec; `tunnel` is the spec's `tailscale` (or a worker's RemoteTunnel), built by the caller. */
 export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ctx: Omit<DeviceContext, "index">, tunnel?: NetTunnel): NetStack | undefined {
 	checkVersion(spec, "net");
-	const make = registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined;
+	const make = spec.backend.kind === "none"
+		? (() => noneBackend)
+		: (registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined);
 	try {
 		if (!make) throw new BootError("support", `network backend "${spec.backend.kind}" is not available on this platform`);
 		if (spec.tailscale && !tunnel) throw new BootError("support", "net.tailscale: this platform cannot load the Tailscale client (Platform.tailscale)");

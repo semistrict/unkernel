@@ -341,7 +341,7 @@ export interface JsEvent {
 }
 
 export type JsToWorker =
-	| { t: "start"; start: JsStartInfo; channel: SharedArrayBuffer; sqliteModule?: WebAssembly.Module }
+	| { t: "start"; start: JsStartInfo; channel: SharedArrayBuffer; sqliteModule?: WebAssembly.Module; tlsModule?: WebAssembly.Module }
 	| { t: "events"; events: JsEvent[] };
 
 export type JsFromWorker =

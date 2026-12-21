@@ -1515,7 +1515,7 @@ export function createMiscNodeModules(netMod: any): { v8: Record<string, any>; v
 }
 
 // ---- undici lightweight native-host shim (fetch, WebSocket, Agent, request, buildConnector) ----
-export function createUndiciModule(httpMod: any, loop?: EventLoop) {
+export function createUndiciModule(httpMod: any, loop?: EventLoop, tlsMod?: any) {
 	class Agent {
 		options: Record<string, unknown>;
 		constructor(options: Record<string, unknown> = {}) { this.options = options; }
@@ -1535,11 +1535,12 @@ export function createUndiciModule(httpMod: any, loop?: EventLoop) {
 		try {
 			const isReqObj = input && typeof input === "object" && !(input instanceof URL) && typeof input.url === "string";
 			const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
-			const isLoopback = !!(urlStr && /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(urlStr));
-			const isProxiedHttps = !!(urlStr && /^https:\/\//i.test(urlStr) && (globalThis as any).process?.env?.REKERNEL_FETCH_PROXY);
-			// Route loopback HTTP and REKERNEL_FETCH_PROXY HTTPS through guest Linux TCP stack
-			// (avoids COEP blocks on cross-origin fetches inside blob: Workers).
-			if (urlStr && (isLoopback || isProxiedHttps)) {
+			const isHttp = !!(urlStr && /^http:\/\//i.test(urlStr));
+			const isHttps = !!(urlStr && /^https:\/\//i.test(urlStr));
+			const canGuestHttps = isHttps && !!(tlsMod?.hasTlsEngine?.() || (globalThis as any).process?.env?.REKERNEL_FETCH_PROXY);
+			// Route all HTTP (loopback + tailnet/LAN) and HTTPS (direct rustls TLS 1.3 over
+			// guest Linux sockets, or REKERNEL_FETCH_PROXY fallback) through the guest TCP stack.
+			if (urlStr && (isHttp || canGuestHttps)) {
 				const signal: AbortSignal | undefined = init?.signal ?? (isReqObj ? input.signal : undefined);
 				if (signal?.aborted) {
 					throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
@@ -1592,7 +1593,7 @@ export function createUndiciModule(httpMod: any, loop?: EventLoop) {
 					req: any;
 				}>((resolve, reject) => {
 					const u = new URL(urlStr);
-					const reqFn = isProxiedHttps ? httpMod.https.request : httpMod.request;
+					const reqFn = isHttps ? httpMod.https.request : httpMod.request;
 					let settled = false;
 					const onAbort = () => {
 						const err = signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
@@ -1602,7 +1603,7 @@ export function createUndiciModule(httpMod: any, loop?: EventLoop) {
 					const req = reqFn({
 						protocol: u.protocol,
 						hostname: u.hostname === "localhost" ? "127.0.0.1" : u.hostname,
-						port: Number(u.port || (isProxiedHttps ? 443 : 80)),
+						port: Number(u.port || (isHttps ? 443 : 80)),
 						path: u.pathname + u.search,
 						method,
 						headers: hdrs,

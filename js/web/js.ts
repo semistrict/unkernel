@@ -73,7 +73,35 @@ async function loadWebSqliteModule(): Promise<WebAssembly.Module | undefined> {
 	})());
 }
 
+let webTlsPromise: Promise<WebAssembly.Module | undefined> | undefined;
+
+async function loadWebTlsModule(): Promise<WebAssembly.Module | undefined> {
+	return (webTlsPromise ??= (async () => {
+		for (const candidate of [
+			new URL("./kw_tls.wasm", import.meta.url),
+			new URL("../kw_tls.wasm", import.meta.url),
+			new URL("../core/node-shim/kw_tls.wasm", import.meta.url),
+		]) {
+			try {
+				const res = await fetch(candidate);
+				if (!res.ok) continue;
+				if (typeof WebAssembly.compileStreaming === "function") {
+					try {
+						return await WebAssembly.compileStreaming(res.clone());
+					} catch {
+						// fallback if server didn't set application/wasm MIME type
+					}
+				}
+				return await WebAssembly.compile(await res.arrayBuffer());
+			} catch {
+				// try next candidate
+			}
+		}
+		return undefined;
+	})());
+}
+
 /** Run guest JS/Node programs (kwjs, vsock port 1023) in browsers, each in a Web Worker. */
 export function serveJsPrograms(vsock: Vsock, opts: JsExecOptions = {}): JsExecServer {
-	return serveJsProgramsWith(vsock, { ...opts, spawn: spawnWebJs, loadSqliteModule: loadWebSqliteModule });
+	return serveJsProgramsWith(vsock, { ...opts, spawn: spawnWebJs, loadSqliteModule: loadWebSqliteModule, loadTlsModule: loadWebTlsModule });
 }
