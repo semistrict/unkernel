@@ -6,37 +6,52 @@
 import { EventEmitter } from "./events.ts";
 import { ShimBuffer, type BufferEncoding } from "./buffer.ts";
 
-export class Stream extends EventEmitter {
-	pipe<T extends Writable>(dest: T, options?: { end?: boolean }): T {
-		const src = this as unknown as Readable;
-		const endOnFinish = options?.end !== false;
-		const onData = (chunk: unknown) => {
-			const ok = dest.write(chunk);
-			if (!ok && typeof src.pause === "function") src.pause();
-		};
-		const onDrain = () => {
-			if (typeof src.resume === "function") src.resume();
-		};
-		const onEnd = () => {
-			if (endOnFinish) dest.end();
-		};
-		const onClose = () => {
-			cleanup();
-		};
-		const cleanup = () => {
-			src.off("data", onData);
-			dest.off("drain", onDrain);
-			src.off("end", onEnd);
-			dest.off("close", onClose);
-		};
-		src.on("data", onData);
-		dest.on("drain", onDrain);
-		src.once("end", onEnd);
-		dest.once("close", onClose);
-		dest.emit("pipe", src);
-		return dest;
-	}
+export interface Stream extends EventEmitter {
+	pipe<T extends Writable>(dest: T, options?: { end?: boolean }): T;
 }
+
+export interface StreamConstructor {
+	new (): Stream;
+	(this: any): void;
+	readonly prototype: Stream;
+}
+
+function StreamCtor(this: any): void {
+	if (this) EventEmitter.call(this);
+}
+StreamCtor.prototype = Object.create(EventEmitter.prototype);
+StreamCtor.prototype.constructor = StreamCtor;
+StreamCtor.prototype.pipe = function <T extends Writable>(this: any, dest: T, options?: { end?: boolean }): T {
+	const src = this as unknown as Readable;
+	const endOnFinish = options?.end !== false;
+	const onData = (chunk: unknown) => {
+		const ok = dest.write(chunk);
+		if (!ok && typeof src.pause === "function") src.pause();
+	};
+	const onDrain = () => {
+		if (typeof src.resume === "function") src.resume();
+	};
+	const onEnd = () => {
+		if (endOnFinish) dest.end();
+	};
+	const onClose = () => {
+		cleanup();
+	};
+	const cleanup = () => {
+		src.off("data", onData);
+		dest.off("drain", onDrain);
+		src.off("end", onEnd);
+		dest.off("close", onClose);
+	};
+	src.on("data", onData);
+	dest.on("drain", onDrain);
+	src.once("end", onEnd);
+	dest.once("close", onClose);
+	dest.emit("pipe", src);
+	return dest;
+};
+
+export const Stream = StreamCtor as unknown as StreamConstructor;
 
 export class Readable extends Stream {
 	readable = true;

@@ -4,7 +4,7 @@
 // coordinator running inside the host-JS Worker.
 
 import {
-	H_CRYPTO, H_ZLIB, JS_CH_DATA, JS_CH_LEN, JS_CH_REP, JS_CH_REQ, JS_CH_SLEEP,
+	AT_FDCWD, H_CRYPTO, H_ZLIB, JS_CH_DATA, JS_CH_LEN, JS_CH_REP, JS_CH_REQ, JS_CH_SLEEP,
 	JsEnc, R_ACCESS, R_CHDIR, R_CHMOD, R_CHOWN, R_CLOSE, R_COPYFILE, R_DNS_LOOKUP,
 	R_DUP2, R_FCHMOD, R_FCNTL, R_FSTAT, R_FSYNC, R_FTRUNCATE, R_GETCWD, R_GETIDS,
 	R_INOTIFY_ADD, R_INOTIFY_INIT, R_INOTIFY_RM, R_ISATTY, R_LINK, R_LSEEK,
@@ -209,12 +209,68 @@ export class SyscallClient {
 		return r.err ? { err: r.err } : { err: 0, stat: parseStat(r.data) };
 	}
 	readFile(path: string, maxLen = 0): SyscallReply {
-		return this.call(R_READFILE, new JsEnc().u32(maxLen).utf8(path));
+		// Single-frame R_READFILE is fast (1 RTT) for files under 4 MiB; for larger
+		// files (e.g., pnpm.cjs, typescript.js, large bundles/wasm), stream via
+		// openat + 2 MiB read chunks so we never exceed vsock/channel frame limits.
+		const FAST_CAP = 4 * 1024 * 1024;
+		const CHUNK = 2 * 1024 * 1024;
+		if (maxLen > 0 && maxLen <= FAST_CAP) {
+			return this.call(R_READFILE, new JsEnc().u32(maxLen).utf8(path));
+		}
+		const first = this.call(R_READFILE, new JsEnc().u32(FAST_CAP).utf8(path));
+		if (first.err || first.data.byteLength < FAST_CAP) {
+			return first;
+		}
+		const opened = this.openat(AT_FDCWD, path, 0 /* O_RDONLY */, 0);
+		if (opened.err) return first;
+		const chunks: Uint8Array[] = [first.data];
+		let total = first.data.byteLength;
+		try {
+			const seeked = this.lseek(opened.fd, BigInt(total), 0 /* SEEK_SET */);
+			if (seeked.err) return { err: seeked.err, data: new Uint8Array(0) };
+			for (;;) {
+				const want = maxLen > 0 ? Math.min(CHUNK, maxLen - total) : CHUNK;
+				if (want <= 0) break;
+				const r = this.read(opened.fd, want);
+				if (r.err) return { err: r.err, data: new Uint8Array(0) };
+				if (r.data.byteLength === 0) break;
+				chunks.push(r.data);
+				total += r.data.byteLength;
+			}
+		} finally {
+			this.close(opened.fd);
+		}
+		const out = new Uint8Array(total);
+		let off = 0;
+		for (const c of chunks) {
+			out.set(c, off);
+			off += c.byteLength;
+		}
+		return { err: 0, data: out };
 	}
 	writeFile(path: string, data: Uint8Array, flags: number, mode = 0o666): { err: number; n: number } {
-		const r = this.call(R_WRITEFILE, new JsEnc(32 + path.length + data.length).u32(flags).u32(mode).str(path).bytes(data));
-		if (r.err) return { err: r.err, n: 0 };
-		return { err: 0, n: new DataView(r.data.buffer, r.data.byteOffset, 4).getUint32(0, true) };
+		const FAST_CAP = 4 * 1024 * 1024;
+		const CHUNK = 2 * 1024 * 1024;
+		if (data.byteLength <= FAST_CAP) {
+			const r = this.call(R_WRITEFILE, new JsEnc(32 + path.length + data.length).u32(flags).u32(mode).str(path).bytes(data));
+			if (r.err) return { err: r.err, n: 0 };
+			return { err: 0, n: new DataView(r.data.buffer, r.data.byteOffset, 4).getUint32(0, true) };
+		}
+		const opened = this.openat(AT_FDCWD, path, flags, mode);
+		if (opened.err) return { err: opened.err, n: 0 };
+		let written = 0;
+		try {
+			while (written < data.byteLength) {
+				const slice = data.subarray(written, Math.min(data.byteLength, written + CHUNK));
+				const w = this.write(opened.fd, slice);
+				if (w.err) return { err: w.err, n: written };
+				if (w.n === 0) break;
+				written += w.n;
+			}
+		} finally {
+			this.close(opened.fd);
+		}
+		return { err: 0, n: written };
 	}
 	readdir(path: string): { err: number; entries: DirEntryRaw[] } {
 		const r = this.call(R_READDIR, new JsEnc().utf8(path));

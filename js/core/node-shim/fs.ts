@@ -479,6 +479,65 @@ export function createFsModules(sys: SyscallClient, loop: EventLoop) {
 		checkErr(sys.fsync(fd, true), "fdatasync");
 	}
 
+	function writevSync(fd: number, buffers: ArrayBufferView[], position: number | null = null): number {
+		let total = 0;
+		let pos = position;
+		for (const view of buffers) {
+			const u8 = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+			const n = writeSync(fd, u8, 0, u8.byteLength, pos);
+			total += n;
+			if (pos !== null) pos += n;
+		}
+		return total;
+	}
+
+	function readvSync(fd: number, buffers: ArrayBufferView[], position: number | null = null): number {
+		let total = 0;
+		let pos = position;
+		for (const view of buffers) {
+			const u8 = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+			const n = readSync(fd, u8, 0, u8.byteLength, pos);
+			total += n;
+			if (pos !== null) pos += n;
+			if (n < u8.byteLength) break;
+		}
+		return total;
+	}
+
+	function cpSync(src: string | URL, dst: string | URL, opts?: { recursive?: boolean; force?: boolean }): void {
+		const s = toPathStr(src), d = toPathStr(dst);
+		const st = lstatSync(s);
+		if (st.isDirectory()) {
+			if (!opts?.recursive) throw makeErrnoError(21, "cp", s);
+			mkdirSync(d, { recursive: true });
+			for (const entry of readdirSync(s) as string[]) {
+				cpSync(`${s}/${entry}`, `${d}/${entry}`, opts);
+			}
+		} else if (st.isSymbolicLink()) {
+			const target = readlinkSync(s);
+			if (opts?.force !== false) { try { unlinkSync(d); } catch {} }
+			symlinkSync(target, d);
+		} else {
+			copyFileSync(s, d, 0);
+		}
+	}
+
+	function opendirSync(p: string | URL) {
+		const pathStr = toPathStr(p);
+		const entries = readdirSync(pathStr, { withFileTypes: true }) as Dirent[];
+		let idx = 0;
+		return {
+			path: pathStr,
+			readSync() { return idx < entries.length ? entries[idx++]! : null; },
+			async read() { return idx < entries.length ? entries[idx++]! : null; },
+			closeSync() { idx = entries.length; },
+			async close() { idx = entries.length; },
+			async *[Symbol.asyncIterator]() {
+				while (idx < entries.length) yield entries[idx++]!;
+			},
+		};
+	}
+
 	function statfsSync(p: string | URL) {
 		const pathStr = toPathStr(p);
 		const r = sys.statfs(pathStr);
@@ -713,6 +772,8 @@ export function createFsModules(sys: SyscallClient, loop: EventLoop) {
 		mkdtemp: wrapPromise(mkdtempSync),
 		truncate: wrapPromise(truncateSync),
 		statfs: wrapPromise(statfsSync),
+		cp: wrapPromise(cpSync),
+		opendir: wrapPromise(opendirSync),
 		open: wrapPromise((p: string | URL, flags?: string | number, mode?: number) => {
 			const fd = openSync(p, flags, mode);
 			return {
@@ -819,6 +880,28 @@ export function createFsModules(sys: SyscallClient, loop: EventLoop) {
 				finally { loop.endAsync(); }
 			});
 		},
+		writevSync, writev: (fd: number, buffers: ArrayBufferView[], posOrCb: number | null | ((e: Error | null, n?: number, bufs?: ArrayBufferView[]) => void), maybeCb?: (e: Error | null, n?: number, bufs?: ArrayBufferView[]) => void) => {
+			const pos = typeof posOrCb === "function" ? null : posOrCb;
+			const cb = (typeof posOrCb === "function" ? posOrCb : maybeCb)!;
+			loop.beginAsync();
+			queueMicrotask(() => {
+				try { cb(null, writevSync(fd, buffers, pos), buffers); }
+				catch (e) { cb(e as Error); }
+				finally { loop.endAsync(); }
+			});
+		},
+		readvSync, readv: (fd: number, buffers: ArrayBufferView[], posOrCb: number | null | ((e: Error | null, n?: number, bufs?: ArrayBufferView[]) => void), maybeCb?: (e: Error | null, n?: number, bufs?: ArrayBufferView[]) => void) => {
+			const pos = typeof posOrCb === "function" ? null : posOrCb;
+			const cb = (typeof posOrCb === "function" ? posOrCb : maybeCb)!;
+			loop.beginAsync();
+			queueMicrotask(() => {
+				try { cb(null, readvSync(fd, buffers, pos), buffers); }
+				catch (e) { cb(e as Error); }
+				finally { loop.endAsync(); }
+			});
+		},
+		cpSync, cp: wrapCb(cpSync),
+		opendirSync, opendir: wrapCb(opendirSync),
 		statSync, stat: wrapCb(statSync),
 		lstatSync, lstat: wrapCb(lstatSync),
 		fstatSync, fstat: wrapCb(fstatSync),

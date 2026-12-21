@@ -316,6 +316,23 @@ export function createProcess(
 	proc.title = "node";
 	proc.config = { variables: {} };
 	proc.features = { inspector: false, debug: false, uv: true, ipv6: true, tls_alpn: true, tls_sni: true, tls: true, typescript: "strip" } as any;
+	(proc as unknown as Record<string, unknown>).report = {
+		excludeNetwork: false,
+		getReport: () => ({
+			header: {
+				osName: "Linux",
+				osMachine: "wasm64",
+				glibcVersionRuntime: undefined,
+			},
+			sharedObjects: ["/lib/ld-musl-wasm64.so.1"],
+		}),
+	};
+	(proc as unknown as Record<string, unknown>).binding = (name: string) => {
+		if (name === "constants") {
+			return { fs: { O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 64, O_EXCL: 128, O_TRUNC: 512, O_APPEND: 1024 } };
+		}
+		return {};
+	};
 
 	proc.cwd = () => {
 		const r = sys.getcwd();

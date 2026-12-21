@@ -82,12 +82,18 @@ class BrowserFsFile implements FsFile {
 	#sizeHint: number | null = null;
 	#mtimeHint: number | null = null;
 	#closed = false;
+	readonly #onClose?: () => void;
 
-	constructor(handle: ExtFileSystemFileHandle, writableAllowed: boolean, uid: number, gid: number) {
+	constructor(handle: ExtFileSystemFileHandle, writableAllowed: boolean, uid: number, gid: number, onClose?: () => void) {
 		this.#handle = handle;
 		this.#writableAllowed = writableAllowed;
 		this.#uid = uid;
 		this.#gid = gid;
+		this.#onClose = onClose;
+	}
+
+	async flush(): Promise<void> {
+		if (this.#dirty || this.#writer) await this.#flushWriter();
 	}
 
 	async #ensureWriter(): Promise<FileSystemWritableFileStream> {
@@ -203,7 +209,11 @@ class BrowserFsFile implements FsFile {
 	async close(): Promise<void> {
 		if (this.#closed) return;
 		this.#closed = true;
-		await this.#flushWriter();
+		try {
+			await this.#flushWriter();
+		} finally {
+			this.#onClose?.();
+		}
 	}
 }
 
@@ -216,6 +226,34 @@ export function browserDirFs(rootHandle: FileSystemDirectoryHandle, opts: Browse
 	const readOnly = !!opts.readOnly;
 	const uid = opts.uid ?? FS_DEFAULT_OWNER;
 	const gid = opts.gid ?? FS_DEFAULT_OWNER;
+	const activeFiles = new Map<string, Set<BrowserFsFile>>();
+
+	function normPath(path: string): string {
+		return "/" + splitPath(path).join("/");
+	}
+
+	function trackFile(path: string, handle: ExtFileSystemFileHandle, writable: boolean): BrowserFsFile {
+		const key = normPath(path);
+		let set = activeFiles.get(key);
+		if (!set) {
+			set = new Set();
+			activeFiles.set(key, set);
+		}
+		const bf = new BrowserFsFile(handle, writable, uid, gid, () => {
+			set!.delete(bf);
+			if (set!.size === 0) activeFiles.delete(key);
+		});
+		set.add(bf);
+		return bf;
+	}
+
+	async function flushPath(path: string): Promise<void> {
+		const set = activeFiles.get(normPath(path));
+		if (!set || set.size === 0) return;
+		for (const f of [...set]) {
+			await f.flush();
+		}
+	}
 
 	async function resolveParent(parts: string[]): Promise<{ parent: ExtFileSystemDirectoryHandle; name: string }> {
 		if (parts.length === 0) throw new FsError("EINVAL", "root has no parent");
@@ -271,6 +309,7 @@ export function browserDirFs(rootHandle: FileSystemDirectoryHandle, opts: Browse
 
 	return {
 		async getattr(path: string): Promise<FsAttr> {
+			await flushPath(path);
 			const entry = await resolveEntry(path);
 			if (entry.kind === "dir") {
 				const now = Date.now();
@@ -322,9 +361,10 @@ export function browserDirFs(rootHandle: FileSystemDirectoryHandle, opts: Browse
 			if ((flags.write || flags.truncate || flags.append) && readOnly) {
 				throw new FsError("EROFS");
 			}
+			await flushPath(path);
 			const entry = await resolveEntry(path);
 			if (entry.kind !== "file") throw new FsError("EISDIR");
-			const file = new BrowserFsFile(entry.handle, !readOnly && (flags.write || flags.truncate || flags.append), uid, gid);
+			const file = trackFile(path, entry.handle, !readOnly && (flags.write || flags.truncate || flags.append));
 			if (flags.truncate) {
 				await file.setattr({ size: 0 });
 				await file.fsync();
@@ -334,6 +374,7 @@ export function browserDirFs(rootHandle: FileSystemDirectoryHandle, opts: Browse
 
 		async create(path: string, _mode: number): Promise<FsFile> {
 			if (readOnly) throw new FsError("EROFS");
+			await flushPath(path);
 			const parts = splitPath(path);
 			const { parent, name } = await resolveParent(parts);
 			// Fail with EEXIST if already present
@@ -347,7 +388,7 @@ export function browserDirFs(rootHandle: FileSystemDirectoryHandle, opts: Browse
 			if (exists) throw new FsError("EEXIST");
 			try {
 				const fh = (await parent.getFileHandle(name, { create: true })) as ExtFileSystemFileHandle;
-				return new BrowserFsFile(fh, true, uid, gid);
+				return trackFile(path, fh, true);
 			} catch (e) {
 				throw mapDomError(e);
 			}

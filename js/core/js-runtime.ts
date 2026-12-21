@@ -340,6 +340,23 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 		finish(1);
 	}
 
+	if (typeof globalThis.addEventListener === "function") {
+		globalThis.addEventListener("unhandledrejection", (ev: any) => {
+			const reason = ev?.reason;
+			if (reason instanceof ProcessExitSignal) {
+				ev?.preventDefault?.();
+				return;
+			}
+			if (proc.listenerCount("unhandledRejection") > 0) {
+				ev?.preventDefault?.();
+				proc.emit("unhandledRejection", reason, ev?.promise);
+				return;
+			}
+			ev?.preventDefault?.();
+			handleUncaught(reason);
+		});
+	}
+
 	const cli = parseNodeCli(start.argv);
 	proc.execArgv = cli.execArgv;
 

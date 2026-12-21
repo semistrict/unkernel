@@ -839,5 +839,10 @@ int main(int argc, char **argv) {
 		(char *)"/data/workspace",
 		NULL
 	};
-	return kwjs_main(11, t3_argv);
+	for (;;) {
+		int rc = kwjs_main(11, t3_argv);
+		fprintf(stderr, "[init] T3 Code server exited (rc=%d), restarting...\n", rc);
+		fflush(stderr);
+		sleep(1);
+	}
 }

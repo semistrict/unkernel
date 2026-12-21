@@ -539,9 +539,13 @@ export function createNetModule(sys: SyscallClient, loop: EventLoop): Record<str
 			if (!this.listening || this.#fd < 0) return;
 			for (;;) {
 				const r = sys.sockAccept(this.#fd, O_NONBLOCK);
-				if (r.err === 11) break; // EAGAIN
+				if (r.err === 11 || r.err === 4 || r.err === 103) break; // EAGAIN / EINTR / ECONNABORTED
 				if (r.err) {
-					this.emit("error", makeErrnoError(r.err, "accept"));
+					if (!this.listening || this.#fd < 0) return;
+					if (r.err === 22 || r.err === 9) return; // EINVAL / EBADF on closed or torn-down listener
+					if (this.listenerCount("error") > 0) {
+						this.emit("error", makeErrnoError(r.err, "accept"));
+					}
 					break;
 				}
 				const sock = new Socket({ fd: r.fd, allowHalfOpen: this.#allowHalfOpen, peer: r.peer });
