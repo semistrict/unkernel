@@ -647,7 +647,14 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 					const te = String(headers["transfer-encoding"] ?? "").toLowerCase();
 					if (te.includes("chunked")) chunked = new ChunkedDecoder();
 					else if (headers["content-length"] !== undefined) remaining = Number(headers["content-length"]);
+					else if (res.statusCode === 204 || res.statusCode === 304 || this.#method === "HEAD") remaining = 0;
 					this.emit("response", res);
+					if (remaining === 0 && !res.complete) {
+						res.complete = true;
+						res.push(null);
+						sock.destroy();
+						return;
+					}
 				}
 
 				if (res && buf.length > 0) {
@@ -690,6 +697,12 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		abort(): void {
 			this.aborted = true;
 			this.#socket?.destroy();
+		}
+
+		override destroy(err?: Error): this {
+			this.aborted = true;
+			this.#socket?.destroy(err);
+			return super.destroy(err);
 		}
 	}
 

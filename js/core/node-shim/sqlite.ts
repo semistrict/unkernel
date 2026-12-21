@@ -692,6 +692,11 @@ export function createSqliteModule(sys: SyscallClient): Record<string, any> {
 			// Custom JS SQL functions are a no-op stub when not needed
 		}
 
+		_exportBytes(): Uint8Array {
+			if (!this.#handle) throw new Error("Database is not open");
+			return this.#handle.exportBytes();
+		}
+
 		close(): void {
 			if (!this.#handle) return;
 			this._flushIfDirty();
@@ -699,6 +704,13 @@ export function createSqliteModule(sys: SyscallClient): Record<string, any> {
 			this.#handle.close();
 			this.#handle = null;
 		}
+	}
+
+	async function backup(sourceDb: DatabaseSync, destPath: string | URL, _opts?: Record<string, unknown>): Promise<number> {
+		const target = destPath instanceof URL ? decodeURIComponent(destPath.pathname) : String(destPath);
+		const bytes = sourceDb._exportBytes();
+		sys.writeFile(target, bytes, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+		return Math.max(1, Math.ceil(bytes.byteLength / 4096));
 	}
 
 	const constants = {
@@ -710,6 +722,7 @@ export function createSqliteModule(sys: SyscallClient): Record<string, any> {
 	const mod = {
 		DatabaseSync,
 		StatementSync,
+		backup,
 		constants,
 		registerSqliteWasmBackend,
 		_flushAll: flushAll,

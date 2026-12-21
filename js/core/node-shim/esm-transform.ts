@@ -436,6 +436,10 @@ export function hasStaticEsmSyntax(src: string): boolean {
 			const s = i++;
 			while (i < len && isIdPart(src.charCodeAt(i))) i++;
 			const idLen = i - s;
+			if (depth === 0 && prev !== PREV_DOT && idLen === 5 && c === 97 && src.startsWith("await", s)) {
+				const nt = readOneTok(src, i);
+				if (nt && nt.value === "import") return true;
+			}
 			if (depth === 0 && prev !== PREV_DOT && idLen === 6) {
 				if (c === 105 && src.startsWith("import", s)) {
 					const nt = readOneTok(src, i);

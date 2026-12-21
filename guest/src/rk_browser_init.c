@@ -815,6 +815,10 @@ int main(int argc, char **argv) {
 	if (access("/opt/w64/bin/tsc", F_OK) == 0) {
 		(void)symlink("/opt/w64/bin/tsc", "/usr/bin/tsc");
 	}
+	if (access("/opt/w64/bin/opencode", F_OK) == 0) {
+		(void)symlink("/opt/w64/bin/opencode", "/usr/bin/opencode");
+		(void)symlink("/opt/w64/bin/opencode", "/usr/bin/opencode2");
+	}
 	if (access("/opt/w64/etc/ssl/certs/ca-certificates.crt", F_OK) == 0) {
 		mkdir("/etc/ssl", 0755);
 		mkdir("/etc/ssl/certs", 0755);

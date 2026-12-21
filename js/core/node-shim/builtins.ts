@@ -51,7 +51,21 @@ export function createOsModule(sys: SyscallClient, proc: NodeProcess) {
 			homedir: proc.env.HOME || "/root",
 			shell: proc.env.SHELL || "/bin/sh",
 		}),
-		constants: { signals: {}, errno: {} },
+		constants: {
+			signals: {
+				SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
+				SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12,
+				SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19,
+				SIGTSTP: 20, SIGWINCH: 28,
+			},
+			errno: {
+				EPERM: 1, ENOENT: 2, ESRCH: 3, EINTR: 4, EIO: 5, EBADF: 9, EAGAIN: 11,
+				ENOMEM: 12, EACCES: 13, EBUSY: 16, EEXIST: 17, ENOTDIR: 20, EISDIR: 21,
+				EINVAL: 22, EMFILE: 24, ENOSPC: 28, EPIPE: 32, ERANGE: 34, ENOSYS: 38,
+				ENOTEMPTY: 39, ELOOP: 40, EADDRINUSE: 98, ECONNRESET: 104, ETIMEDOUT: 110,
+				ECONNREFUSED: 111,
+			},
+		},
 		default: undefined as unknown,
 	};
 	mod.default = mod;
@@ -179,12 +193,53 @@ export function createUtilModule() {
 		isModuleNamespaceObject: (v: unknown) => Object.prototype.toString.call(v) === "[object Module]",
 	};
 
+	function isDeepStrictEqual(a: unknown, b: unknown, seen = new WeakMap<object, object>()): boolean {
+		if (Object.is(a, b)) return true;
+		if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+		if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+		if (a instanceof Date && b instanceof Date) return Object.is(a.getTime(), b.getTime());
+		if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+		if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+			if (a.byteLength !== b.byteLength) return false;
+			const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+			const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+			for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+			return true;
+		}
+		if (seen.get(a) === b) return true;
+		seen.set(a, b);
+		if (Array.isArray(a) && Array.isArray(b)) {
+			if (a.length !== b.length) return false;
+			for (let i = 0; i < a.length; i++) if (!isDeepStrictEqual(a[i], b[i], seen)) return false;
+			return true;
+		}
+		if (a instanceof Map && b instanceof Map) {
+			if (a.size !== b.size) return false;
+			for (const [k, v] of a) if (!b.has(k) || !isDeepStrictEqual(v, b.get(k), seen)) return false;
+			return true;
+		}
+		if (a instanceof Set && b instanceof Set) {
+			if (a.size !== b.size) return false;
+			for (const v of a) if (!b.has(v)) return false;
+			return true;
+		}
+		const ka = Reflect.ownKeys(a);
+		const kb = Reflect.ownKeys(b);
+		if (ka.length !== kb.length) return false;
+		for (const k of ka) {
+			if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+			if (!isDeepStrictEqual((a as any)[k], (b as any)[k], seen)) return false;
+		}
+		return true;
+	}
+
 	const mod = {
 		format,
 		inspect,
 		promisify,
 		callbackify,
 		inherits,
+		isDeepStrictEqual,
 		deprecate: <T extends (...args: any[]) => any>(fn: T, _msg: string) => fn,
 		debuglog: () => () => {},
 		types,
@@ -337,7 +392,16 @@ export function createCryptoModule(sys: SyscallClient) {
 		createHash,
 		createHmac,
 		timingSafeEqual,
+		getRandomValues: (arr: ArrayBufferView) => crypto.getRandomValues(arr as Uint8Array<ArrayBuffer>),
 		verify: (_alg: string | null, _data: Uint8Array, _key: unknown, _sig: Uint8Array) => false,
+		sign: (_alg: string | null, _data: Uint8Array, _key: unknown) => ShimBuffer.alloc(0),
+		createCipheriv: () => { throw new Error("crypto.createCipheriv is not supported in host-JS shim"); },
+		createDecipheriv: () => { throw new Error("crypto.createDecipheriv is not supported in host-JS shim"); },
+		hkdfSync: () => { throw new Error("crypto.hkdfSync is not supported in host-JS shim"); },
+		createECDH: () => { throw new Error("crypto.createECDH is not supported in host-JS shim"); },
+		createPublicKey: (key: unknown) => ({ type: "public", raw: key }),
+		createPrivateKey: (key: unknown) => ({ type: "private", raw: key }),
+		diffieHellman: () => { throw new Error("crypto.diffieHellman is not supported in host-JS shim"); },
 		webcrypto: crypto,
 		subtle: crypto.subtle,
 		getHashes: () => ["sha1", "sha256", "sha384", "sha512"],
@@ -378,6 +442,25 @@ export function createZlibModule(sys: SyscallClient) {
 			},
 		});
 	};
+	const makeUnsupportedStream = (codec: string) =>
+		new Transform({
+			transform(_chunk, _enc, cb) {
+				cb(new Error(`zlib: ${codec} is not supported in host-JS shim`));
+			},
+		});
+	const makeUnzipStream = () => {
+		const chunks: Uint8Array[] = [];
+		return new Transform({
+			transform(chunk, _enc, cb) { chunks.push(chunk as Uint8Array); cb(); },
+			flush(cb) {
+				try {
+					const buf = ShimBuffer.concat(chunks);
+					const mode = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b ? 1 : 3;
+					cb(null, runSync(mode, buf));
+				} catch (e) { cb(e as Error); }
+			},
+		});
+	};
 	const mod = {
 		gzipSync: (b: string | Uint8Array) => runSync(0, b),
 		gunzipSync: (b: string | Uint8Array) => runSync(1, b),
@@ -385,19 +468,102 @@ export function createZlibModule(sys: SyscallClient) {
 		inflateSync: (b: string | Uint8Array) => runSync(3, b),
 		deflateRawSync: (b: string | Uint8Array) => runSync(4, b),
 		inflateRawSync: (b: string | Uint8Array) => runSync(5, b),
+		unzipSync: (b: string | Uint8Array) => {
+			const buf = typeof b === "string" ? ShimBuffer.from(b, "utf8") : b;
+			return runSync(buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b ? 1 : 3, buf);
+		},
+		brotliCompressSync: () => { throw new Error("zlib: brotliCompressSync is not supported in host-JS shim"); },
+		brotliDecompressSync: () => { throw new Error("zlib: brotliDecompressSync is not supported in host-JS shim"); },
+		zstdCompressSync: () => { throw new Error("zlib: zstdCompressSync is not supported in host-JS shim"); },
+		zstdDecompressSync: () => { throw new Error("zlib: zstdDecompressSync is not supported in host-JS shim"); },
 		gzip: runAsync(0),
 		gunzip: runAsync(1),
 		deflate: runAsync(2),
 		inflate: runAsync(3),
 		deflateRaw: runAsync(4),
 		inflateRaw: runAsync(5),
-		createGzip: () => makeStream(0),
-		createGunzip: () => makeStream(1),
-		createDeflate: () => makeStream(2),
-		createInflate: () => makeStream(3),
-		createDeflateRaw: () => makeStream(4),
-		createInflateRaw: () => makeStream(5),
-		constants: { Z_NO_FLUSH: 0, Z_SYNC_FLUSH: 2, Z_FINISH: 4, Z_DEFAULT_COMPRESSION: -1 },
+		unzip: (input: string | Uint8Array, optsOrCb: unknown, maybeCb?: (err: Error | null, res?: ShimBuffer) => void) => {
+			const cb = typeof optsOrCb === "function" ? (optsOrCb as (err: Error | null, res?: ShimBuffer) => void) : maybeCb!;
+			queueMicrotask(() => {
+				try {
+					const buf = typeof input === "string" ? ShimBuffer.from(input, "utf8") : input;
+					cb(null, runSync(buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b ? 1 : 3, buf));
+				} catch (e) { cb(e as Error); }
+			});
+		},
+		brotliCompress: (_input: unknown, optsOrCb: unknown, maybeCb?: (err: Error | null) => void) => {
+			const cb = typeof optsOrCb === "function" ? (optsOrCb as (err: Error | null) => void) : maybeCb;
+			queueMicrotask(() => cb?.(new Error("zlib: brotliCompress is not supported in host-JS shim")));
+		},
+		brotliDecompress: (_input: unknown, optsOrCb: unknown, maybeCb?: (err: Error | null) => void) => {
+			const cb = typeof optsOrCb === "function" ? (optsOrCb as (err: Error | null) => void) : maybeCb;
+			queueMicrotask(() => cb?.(new Error("zlib: brotliDecompress is not supported in host-JS shim")));
+		},
+		zstdCompress: (_input: unknown, optsOrCb: unknown, maybeCb?: (err: Error | null) => void) => {
+			const cb = typeof optsOrCb === "function" ? (optsOrCb as (err: Error | null) => void) : maybeCb;
+			queueMicrotask(() => cb?.(new Error("zlib: zstdCompress is not supported in host-JS shim")));
+		},
+		zstdDecompress: (_input: unknown, optsOrCb: unknown, maybeCb?: (err: Error | null) => void) => {
+			const cb = typeof optsOrCb === "function" ? (optsOrCb as (err: Error | null) => void) : maybeCb;
+			queueMicrotask(() => cb?.(new Error("zlib: zstdDecompress is not supported in host-JS shim")));
+		},
+		createGzip: (_opts?: unknown) => makeStream(0),
+		createGunzip: (_opts?: unknown) => makeStream(1),
+		createDeflate: (_opts?: unknown) => makeStream(2),
+		createInflate: (_opts?: unknown) => makeStream(3),
+		createDeflateRaw: (_opts?: unknown) => makeStream(4),
+		createInflateRaw: (_opts?: unknown) => makeStream(5),
+		createUnzip: (_opts?: unknown) => makeUnzipStream(),
+		createBrotliCompress: (_opts?: unknown) => makeUnsupportedStream("brotliCompress"),
+		createBrotliDecompress: (_opts?: unknown) => makeUnsupportedStream("brotliDecompress"),
+		createZstdCompress: (_opts?: unknown) => makeUnsupportedStream("zstdCompress"),
+		createZstdDecompress: (_opts?: unknown) => makeUnsupportedStream("zstdDecompress"),
+		constants: {
+			Z_NO_FLUSH: 0,
+			Z_PARTIAL_FLUSH: 1,
+			Z_SYNC_FLUSH: 2,
+			Z_FULL_FLUSH: 3,
+			Z_FINISH: 4,
+			Z_BLOCK: 5,
+			Z_OK: 0,
+			Z_STREAM_END: 1,
+			Z_NEED_DICT: 2,
+			Z_ERRNO: -1,
+			Z_STREAM_ERROR: -2,
+			Z_DATA_ERROR: -3,
+			Z_MEM_ERROR: -4,
+			Z_BUF_ERROR: -5,
+			Z_VERSION_ERROR: -6,
+			Z_NO_COMPRESSION: 0,
+			Z_BEST_SPEED: 1,
+			Z_BEST_COMPRESSION: 9,
+			Z_DEFAULT_COMPRESSION: -1,
+			Z_FILTERED: 1,
+			Z_HUFFMAN_ONLY: 2,
+			Z_RLE: 3,
+			Z_FIXED: 4,
+			Z_DEFAULT_STRATEGY: 0,
+			Z_DEFAULT_WINDOWBITS: 15,
+			Z_DEFAULT_MEMLEVEL: 8,
+			Z_DEFAULT_CHUNK: 16384,
+			BROTLI_OPERATION_PROCESS: 0,
+			BROTLI_OPERATION_FLUSH: 1,
+			BROTLI_OPERATION_FINISH: 2,
+			BROTLI_OPERATION_EMIT_METADATA: 3,
+			BROTLI_PARAM_MODE: 0,
+			BROTLI_PARAM_QUALITY: 1,
+			BROTLI_PARAM_LGWIN: 2,
+			BROTLI_PARAM_LGBLOCK: 3,
+			BROTLI_PARAM_SIZE_HINT: 5,
+			BROTLI_DECODER_PARAM_DISABLE_RING_BUFFER_REALLOCATION: 0,
+			BROTLI_DECODER_PARAM_LARGE_WINDOW: 1,
+			ZSTD_e_continue: 0,
+			ZSTD_e_flush: 1,
+			ZSTD_e_end: 2,
+			ZSTD_c_compressionLevel: 100,
+			ZSTD_c_windowLog: 101,
+			ZSTD_d_windowLogMax: 100,
+		},
 		default: undefined as unknown,
 	};
 	mod.default = mod;
@@ -801,15 +967,31 @@ export function createWorkerThreadsModule(loop: EventLoop, runner?: WorkerSpawnR
 		}
 	}
 
+	const untransferable = new WeakSet<object>();
+	const envData = new Map<unknown, unknown>();
 	const mod = {
 		isMainThread: true,
 		threadId: 0,
 		parentPort: null,
 		workerData: null,
+		SHARE_ENV: Symbol.for("nodejs.worker_threads.SHARE_ENV"),
 		MessageChannel: ShimMessageChannel,
 		MessagePort: ShimMessagePort,
 		BroadcastChannel: globalThis.BroadcastChannel,
 		Worker: ShimWorker,
+		markAsUncloneable: (_obj: unknown) => {},
+		markAsUntransferable: (obj: unknown) => {
+			if (obj && (typeof obj === "object" || typeof obj === "function")) untransferable.add(obj as object);
+		},
+		isMarkedAsUntransferable: (obj: unknown) =>
+			Boolean(obj && (typeof obj === "object" || typeof obj === "function") && untransferable.has(obj as object)),
+		getEnvironmentData: (key: unknown) => envData.get(key),
+		setEnvironmentData: (key: unknown, val: unknown) => {
+			if (val === undefined) envData.delete(key);
+			else envData.set(key, val);
+		},
+		moveMessagePortToContext: (port: unknown) => port,
+		receiveMessageOnPort: () => undefined,
 		default: undefined as unknown,
 	};
 	mod.default = mod;
@@ -864,20 +1046,188 @@ export function createPerfHooksModule(): Record<string, any> {
 	return mod;
 }
 
-export function createDiagnosticsChannelModule() {
-	const channels = new Map<string, { name: string; subs: Set<(...a: any[]) => void> }>();
-	const channel = (name: string) => {
+export function createDiagnosticsChannelModule(): Record<string, any> {
+	class Channel {
+		name: string | symbol;
+		#subs = new Set<(...a: any[]) => void>();
+		#stores = new Map<any, (msg: unknown) => unknown>();
+		constructor(name: string | symbol) {
+			this.name = name;
+		}
+		get hasSubscribers() {
+			return this.#subs.size > 0 || this.#stores.size > 0;
+		}
+		subscribe(fn: (...a: any[]) => void) {
+			this.#subs.add(fn);
+		}
+		unsubscribe(fn: (...a: any[]) => void) {
+			return this.#subs.delete(fn);
+		}
+		publish(msg: unknown) {
+			for (const fn of this.#subs) fn(msg, this.name);
+		}
+		bindStore(store: any, transform?: (msg: unknown) => unknown) {
+			this.#stores.set(store, transform ?? ((m) => m));
+		}
+		unbindStore(store: any) {
+			return this.#stores.delete(store);
+		}
+		runStores<R>(context: unknown, fn: (...a: any[]) => R, thisArg?: unknown, ...args: any[]): R {
+			this.publish(context);
+			return fn.apply(thisArg, args);
+		}
+	}
+
+	const channels = new Map<string | symbol, Channel>();
+	const channel = (name: string | symbol): Channel => {
 		let ch = channels.get(name);
-		if (!ch) { ch = { name, subs: new Set() }; channels.set(name, ch); }
-		return {
-			name,
-			get hasSubscribers() { return ch!.subs.size > 0; },
-			subscribe: (fn: (...a: any[]) => void) => ch!.subs.add(fn),
-			unsubscribe: (fn: (...a: any[]) => void) => ch!.subs.delete(fn),
-			publish: (msg: unknown) => { for (const fn of ch!.subs) fn(msg, name); },
-		};
+		if (!ch) {
+			ch = new Channel(name);
+			channels.set(name, ch);
+		}
+		return ch;
 	};
-	const mod = { channel, hasSubscribers: (n: string) => (channels.get(n)?.subs.size ?? 0) > 0, default: undefined as unknown };
+
+	class TracingChannel {
+		start: Channel;
+		end: Channel;
+		asyncStart: Channel;
+		asyncEnd: Channel;
+		error: Channel;
+		constructor(nameOrChannels: string | Record<string, Channel>) {
+			if (typeof nameOrChannels === "string") {
+				this.start = channel(`tracing:${nameOrChannels}:start`);
+				this.end = channel(`tracing:${nameOrChannels}:end`);
+				this.asyncStart = channel(`tracing:${nameOrChannels}:asyncStart`);
+				this.asyncEnd = channel(`tracing:${nameOrChannels}:asyncEnd`);
+				this.error = channel(`tracing:${nameOrChannels}:error`);
+			} else {
+				this.start = nameOrChannels?.start ?? channel("tracing:start");
+				this.end = nameOrChannels?.end ?? channel("tracing:end");
+				this.asyncStart = nameOrChannels?.asyncStart ?? channel("tracing:asyncStart");
+				this.asyncEnd = nameOrChannels?.asyncEnd ?? channel("tracing:asyncEnd");
+				this.error = nameOrChannels?.error ?? channel("tracing:error");
+			}
+		}
+		get hasSubscribers() {
+			return (
+				this.start.hasSubscribers ||
+				this.end.hasSubscribers ||
+				this.asyncStart.hasSubscribers ||
+				this.asyncEnd.hasSubscribers ||
+				this.error.hasSubscribers
+			);
+		}
+		subscribe(subscribers: Partial<Record<"start" | "end" | "asyncStart" | "asyncEnd" | "error", (...a: any[]) => void>>) {
+			if (!subscribers) return;
+			if (subscribers.start) this.start.subscribe(subscribers.start);
+			if (subscribers.end) this.end.subscribe(subscribers.end);
+			if (subscribers.asyncStart) this.asyncStart.subscribe(subscribers.asyncStart);
+			if (subscribers.asyncEnd) this.asyncEnd.subscribe(subscribers.asyncEnd);
+			if (subscribers.error) this.error.subscribe(subscribers.error);
+		}
+		unsubscribe(subscribers: Partial<Record<"start" | "end" | "asyncStart" | "asyncEnd" | "error", (...a: any[]) => void>>) {
+			if (!subscribers) return false;
+			let ok = true;
+			if (subscribers.start) ok = this.start.unsubscribe(subscribers.start) && ok;
+			if (subscribers.end) ok = this.end.unsubscribe(subscribers.end) && ok;
+			if (subscribers.asyncStart) ok = this.asyncStart.unsubscribe(subscribers.asyncStart) && ok;
+			if (subscribers.asyncEnd) ok = this.asyncEnd.unsubscribe(subscribers.asyncEnd) && ok;
+			if (subscribers.error) ok = this.error.unsubscribe(subscribers.error) && ok;
+			return ok;
+		}
+		traceSync<R>(fn: (...a: any[]) => R, context: Record<string, any> = {}, thisArg?: unknown, ...args: any[]): R {
+			if (!this.hasSubscribers) return fn.apply(thisArg, args);
+			this.start.publish(context);
+			try {
+				const result = fn.apply(thisArg, args);
+				context.result = result;
+				return result;
+			} catch (err) {
+				context.error = err;
+				this.error.publish(context);
+				throw err;
+			} finally {
+				this.end.publish(context);
+			}
+		}
+		tracePromise<R>(fn: (...a: any[]) => Promise<R>, context: Record<string, any> = {}, thisArg?: unknown, ...args: any[]): Promise<R> {
+			if (!this.hasSubscribers) return fn.apply(thisArg, args);
+			this.start.publish(context);
+			let promise: Promise<R>;
+			try {
+				promise = fn.apply(thisArg, args);
+			} catch (err) {
+				context.error = err;
+				this.error.publish(context);
+				this.end.publish(context);
+				throw err;
+			}
+			this.end.publish(context);
+			return promise.then(
+				(result) => {
+					context.result = result;
+					this.asyncStart.publish(context);
+					this.asyncEnd.publish(context);
+					return result;
+				},
+				(err) => {
+					context.error = err;
+					this.error.publish(context);
+					this.asyncStart.publish(context);
+					this.asyncEnd.publish(context);
+					throw err;
+				},
+			);
+		}
+		traceCallback<R>(fn: (...a: any[]) => R, position = -1, context: Record<string, any> = {}, thisArg?: unknown, ...args: any[]): R {
+			if (!this.hasSubscribers) return fn.apply(thisArg, args);
+			const idx = position < 0 ? args.length + position : position;
+			const origCb = args[idx];
+			if (typeof origCb === "function") {
+				args[idx] = (...cbArgs: any[]) => {
+					if (cbArgs[0]) {
+						context.error = cbArgs[0];
+						this.error.publish(context);
+					} else {
+						context.result = cbArgs[1];
+					}
+					this.asyncStart.publish(context);
+					try {
+						return origCb(...cbArgs);
+					} finally {
+						this.asyncEnd.publish(context);
+					}
+				};
+			}
+			this.start.publish(context);
+			try {
+				return fn.apply(thisArg, args);
+			} catch (err) {
+				context.error = err;
+				this.error.publish(context);
+				throw err;
+			} finally {
+				this.end.publish(context);
+			}
+		}
+	}
+
+	const tracingChannel = (nameOrChannels: string | Record<string, Channel>) => new TracingChannel(nameOrChannels);
+	const subscribe = (name: string | symbol, onMessage: (...a: any[]) => void) => channel(name).subscribe(onMessage);
+	const unsubscribe = (name: string | symbol, onMessage: (...a: any[]) => void) => channel(name).unsubscribe(onMessage);
+	const hasSubscribers = (n: string | symbol) => channels.get(n)?.hasSubscribers ?? false;
+
+	const mod = {
+		Channel,
+		TracingChannel,
+		channel,
+		tracingChannel,
+		subscribe,
+		unsubscribe,
+		hasSubscribers,
+		default: undefined as unknown,
+	};
 	mod.default = mod;
 	return mod;
 }
@@ -1183,22 +1533,72 @@ export function createUndiciModule(httpMod: any, loop?: EventLoop) {
 	async function undiciFetch(input: any, init?: any, redirectDepth = 0): Promise<Response> {
 		loop?.beginAsync();
 		try {
+			const isReqObj = input && typeof input === "object" && !(input instanceof URL) && typeof input.url === "string";
 			const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
 			const isLoopback = !!(urlStr && /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(urlStr));
 			const isProxiedHttps = !!(urlStr && /^https:\/\//i.test(urlStr) && (globalThis as any).process?.env?.REKERNEL_FETCH_PROXY);
 			// Route loopback HTTP and REKERNEL_FETCH_PROXY HTTPS through guest Linux TCP stack
 			// (avoids COEP blocks on cross-origin fetches inside blob: Workers).
 			if (urlStr && (isLoopback || isProxiedHttps)) {
-				const res = await new Promise<Response>((resolve, reject) => {
-					const u = new URL(urlStr);
-					const method = (init?.method ?? "GET").toUpperCase();
-					const hdrs: Record<string, string> = {};
-					if (init?.headers) {
-						if (init.headers instanceof Headers) init.headers.forEach((v: string, k: string) => { hdrs[k] = v; });
-						else if (Array.isArray(init.headers)) { for (const [k, v] of init.headers) hdrs[k] = v; }
-						else Object.assign(hdrs, init.headers);
+				const signal: AbortSignal | undefined = init?.signal ?? (isReqObj ? input.signal : undefined);
+				if (signal?.aborted) {
+					throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+				}
+				const method = (init?.method ?? (isReqObj ? input.method : undefined) ?? "GET").toUpperCase();
+				const hdrs: Record<string, string> = {};
+				const copyHeaders = (src: any) => {
+					if (!src) return;
+					if (typeof src.forEach === "function") src.forEach((v: string, k: string) => { hdrs[k] = v; });
+					else if (Array.isArray(src)) { for (const [k, v] of src) hdrs[k] = v; }
+					else Object.assign(hdrs, src);
+				};
+				if (isReqObj && input.headers) copyHeaders(input.headers);
+				if (init?.headers) copyHeaders(init.headers);
+
+				// Materialize request body (supports string, Uint8Array, ArrayBuffer, URLSearchParams, Blob, ReadableStream, or Request)
+				let reqBody: Uint8Array | undefined;
+				const rawBody = init?.body !== undefined ? init.body : (isReqObj && method !== "GET" && method !== "HEAD" && input.body ? input : undefined);
+				if (rawBody !== undefined && rawBody !== null) {
+					if (typeof rawBody === "string") reqBody = utf8Enc.encode(rawBody);
+					else if (rawBody instanceof Uint8Array) reqBody = rawBody;
+					else if (ArrayBuffer.isView(rawBody)) reqBody = new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+					else if (rawBody instanceof ArrayBuffer) reqBody = new Uint8Array(rawBody);
+					else if (rawBody instanceof URLSearchParams) {
+						reqBody = utf8Enc.encode(rawBody.toString());
+						if (!Object.keys(hdrs).some((k) => k.toLowerCase() === "content-type")) {
+							hdrs["content-type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+						}
+					} else if (typeof rawBody.arrayBuffer === "function") {
+						reqBody = new Uint8Array(await rawBody.arrayBuffer());
+					} else if (typeof rawBody.getReader === "function") {
+						const reader = rawBody.getReader();
+						const parts: Uint8Array[] = [];
+						for (;;) {
+							const { done, value } = await reader.read();
+							if (done) break;
+							if (value) parts.push(value instanceof Uint8Array ? value : new Uint8Array(value));
+						}
+						reqBody = ShimBuffer.concat(parts);
+					} else {
+						reqBody = utf8Enc.encode(String(rawBody));
 					}
+				}
+
+				const { status, statusText, headers: respHeaders, bodyStream, req } = await new Promise<{
+					status: number;
+					statusText: string;
+					headers: Record<string, string>;
+					bodyStream: ReadableStream<Uint8Array> | null;
+					req: any;
+				}>((resolve, reject) => {
+					const u = new URL(urlStr);
 					const reqFn = isProxiedHttps ? httpMod.https.request : httpMod.request;
+					let settled = false;
+					const onAbort = () => {
+						const err = signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+						try { req.destroy(); } catch {}
+						if (!settled) { settled = true; reject(err); }
+					};
 					const req = reqFn({
 						protocol: u.protocol,
 						hostname: u.hostname === "localhost" ? "127.0.0.1" : u.hostname,
@@ -1207,39 +1607,122 @@ export function createUndiciModule(httpMod: any, loop?: EventLoop) {
 						method,
 						headers: hdrs,
 					}, (res: any) => {
-						const chunks: Uint8Array[] = [];
-						res.on("data", (c: Uint8Array) => chunks.push(c));
-						res.on("end", () => {
-							const body = ShimBuffer.concat(chunks);
-							const status = res.statusCode ?? 200;
-							const noBody = status === 204 || status === 304 || method === "HEAD";
-							const resp = new Response(noBody ? null : body, { status, statusText: res.statusMessage ?? "OK", headers: res.headers ?? {} });
-							// Fast microtask body readers so `.then(r => r.json())` resolves immediately
-							// without waiting on a browser ReadableStream macrotask.
-							const bodyBytes = noBody ? new Uint8Array(0) : new Uint8Array(body);
-							Object.defineProperties(resp, {
-								arrayBuffer: { value: () => Promise.resolve(bodyBytes.buffer.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength)) },
-								bytes: { value: () => Promise.resolve(bodyBytes.slice()) },
-								text: { value: () => Promise.resolve(new TextDecoder().decode(bodyBytes)) },
-								json: { value: () => Promise.resolve().then(() => JSON.parse(new TextDecoder().decode(bodyBytes))) },
-							});
-							resolve(resp);
+						if (settled) return;
+						settled = true;
+						signal?.removeEventListener("abort", onAbort);
+						const status = res.statusCode ?? 200;
+						const statusText = res.statusMessage ?? "OK";
+						const rh: Record<string, string> = {};
+						for (const [k, v] of Object.entries(res.headers ?? {})) {
+							if (v === undefined) continue;
+							rh[k] = Array.isArray(v) ? v.join(", ") : String(v);
+						}
+						const isRedirect = !!(rh["location"] && redirectDepth < 8 && (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) && (init?.redirect ?? "follow") !== "manual");
+						const noBody = isRedirect || status === 204 || status === 205 || status === 304 || method === "HEAD";
+						if (noBody) {
+							try { req.destroy(); } catch {}
+							resolve({ status, statusText, headers: rh, bodyStream: null, req });
+							return;
+						}
+						// Construct ReadableStream synchronously in the "response" callback so no
+						// initial chunk or "end" event emitted immediately after headers is missed.
+						let streamClosed = false;
+						let loopHeld = true;
+						loop?.beginAsync();
+						const releaseLoop = () => {
+							if (loopHeld) {
+								loopHeld = false;
+								loop?.endAsync();
+							}
+						};
+						const stream = new ReadableStream<Uint8Array>({
+							start(controller) {
+								const finishClose = () => {
+									if (streamClosed) return;
+									streamClosed = true;
+									signal?.removeEventListener("abort", onStreamAbort);
+									releaseLoop();
+									try { controller.close(); } catch {}
+								};
+								const finishError = (err: unknown) => {
+									if (streamClosed) return;
+									streamClosed = true;
+									signal?.removeEventListener("abort", onStreamAbort);
+									releaseLoop();
+									try { controller.error(err); } catch {}
+								};
+								const onStreamAbort = () => {
+									try { req.destroy(); } catch {}
+									finishError(signal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+								};
+								if (signal) {
+									if (signal.aborted) { onStreamAbort(); return; }
+									signal.addEventListener("abort", onStreamAbort, { once: true });
+								}
+								res.on("data", (chunk: Uint8Array) => {
+									if (streamClosed || !chunk || chunk.byteLength === 0) return;
+									try { controller.enqueue(new Uint8Array(chunk)); } catch {}
+								});
+								res.on("end", finishClose);
+								res.on("close", finishClose);
+								res.on("error", finishError);
+								if (res.complete) finishClose();
+							},
+							cancel() {
+								streamClosed = true;
+								releaseLoop();
+								try { req.destroy(); } catch {}
+							},
 						});
-						res.on("error", reject);
+						resolve({ status, statusText, headers: rh, bodyStream: stream, req });
 					});
-					req.on("error", reject);
-					if (init?.body !== undefined && init?.body !== null) {
-						req.write(typeof init.body === "string" || init.body instanceof Uint8Array ? init.body : String(init.body));
-					}
+					req.on("error", (err: Error) => {
+						signal?.removeEventListener("abort", onAbort);
+						if (!settled) { settled = true; reject(err); }
+					});
+					if (signal) signal.addEventListener("abort", onAbort, { once: true });
+					if (reqBody && reqBody.byteLength > 0) req.write(reqBody);
 					req.end();
 				});
-				const loc = res.headers.get("location");
-				if (loc && redirectDepth < 8 && (res.status === 301 || res.status === 302 || res.status === 303 || res.status === 307 || res.status === 308) && (init?.redirect ?? "follow") !== "manual") {
+
+				const loc = respHeaders["location"];
+				if (loc && redirectDepth < 8 && (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) && (init?.redirect ?? "follow") !== "manual") {
+					try { req.destroy(); } catch {}
 					const nextUrl = new URL(loc, urlStr).href;
-					const nextInit = res.status === 303 ? { ...init, method: "GET", body: undefined } : init;
+					const nextInit = status === 303 ? { ...init, method: "GET", body: undefined } : { ...init, body: reqBody };
 					return await undiciFetch(nextUrl, nextInit, redirectDepth + 1);
 				}
-				return res;
+
+				if (!bodyStream) {
+					const resp = new Response(null, { status, statusText, headers: respHeaders });
+					Object.defineProperty(resp, "url", { value: urlStr });
+					return resp;
+				}
+
+				const resp = new Response(bodyStream, { status, statusText, headers: respHeaders });
+				Object.defineProperty(resp, "url", { value: urlStr });
+				const readAll = async (): Promise<Uint8Array> => {
+					loop?.beginAsync();
+					try {
+						const reader = bodyStream.getReader();
+						const parts: Uint8Array[] = [];
+						for (;;) {
+							const { done, value } = await reader.read();
+							if (done) break;
+							if (value && value.byteLength) parts.push(value);
+						}
+						return ShimBuffer.concat(parts);
+					} finally {
+						loop?.endAsync();
+					}
+				};
+				Object.defineProperties(resp, {
+					arrayBuffer: { value: async () => { const b = await readAll(); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); } },
+					bytes: { value: async () => new Uint8Array(await readAll()) },
+					text: { value: async () => new TextDecoder().decode(await readAll()) },
+					json: { value: async () => JSON.parse(new TextDecoder().decode(await readAll())) },
+				});
+				return resp;
 			}
 			if (!hostFetch) throw new Error("fetch is not available in this host environment");
 			return await hostFetch(input, init);

@@ -261,6 +261,9 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 			const full = pathMod.resolve(fromDir, specifier);
 			const found = tryFile(full) ?? tryDir(full, conditions);
 			if (found) return found;
+			if (/(?:^|\/)(?:@lydell\/)?node-pty(?:-[^/]+)?(?:\/|$)/.test(full) && "node-pty" in builtins) {
+				return "node:node-pty";
+			}
 			const err = new Error(`Cannot find module '${specifier}' from '${fromDir}'`) as Error & { code: string };
 			err.code = "MODULE_NOT_FOUND";
 			throw err;
