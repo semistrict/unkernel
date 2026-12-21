@@ -462,6 +462,8 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		#sent = false;
 		#upgraded = false;
 		aborted = false;
+		socket: any = null;
+		connection: any = null;
 
 		constructor(opts: { protocol?: string; host?: string; hostname?: string; port?: number; path?: string; method?: string; headers?: Record<string, string | number | string[]> }, cb?: (res: IncomingMessage) => void) {
 			super();
@@ -551,7 +553,7 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 					connectPort = pu.port ? Number(pu.port) : 8080;
 					const hostPort = this.#port && this.#port !== 443 ? `${this.#host}:${this.#port}` : this.#host;
 					const p = this.#path.startsWith("/") ? this.#path : `/${this.#path}`;
-					reqPath = `/https/${hostPort}${p}`;
+					reqPath = `/${hostPort}${p}`;
 				} else if (typeof globalThis.fetch === "function") {
 					const hostPort = this.#port && this.#port !== 443 ? `${this.#host}:${this.#port}` : this.#host;
 					const p = this.#path.startsWith("/") ? this.#path : `/${this.#path}`;
@@ -598,6 +600,11 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 
 			const sock = netMod.createConnection({ host: connectHost, port: connectPort });
 			this.#socket = sock;
+			this.socket = sock;
+			this.connection = sock;
+			queueMicrotask(() => {
+				if (!this.destroyed) this.emit("socket", sock);
+			});
 			sock.on("error", (e: Error) => this.emit("error", e));
 			sock.on("connect", () => {
 				sock.write(head);
@@ -681,6 +688,7 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		}
 
 		abort(): void {
+			this.aborted = true;
 			this.#socket?.destroy();
 		}
 	}
@@ -728,7 +736,42 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		return req;
 	}
 
-	class Agent extends EventEmitter {}
+	class Agent extends EventEmitter {
+		options: Record<string, any>;
+		keepAlive: boolean;
+		keepAliveMsecs: number;
+		maxSockets: number;
+		maxTotalSockets: number;
+		maxFreeSockets: number;
+		maxCachedSessions: number;
+		sockets: Record<string, any[]> = Object.create(null);
+		freeSockets: Record<string, any[]> = Object.create(null);
+		requests: Record<string, any[]> = Object.create(null);
+
+		constructor(options?: Record<string, any>) {
+			super();
+			this.options = { ...(options ?? {}) };
+			this.keepAlive = Boolean(this.options.keepAlive);
+			this.keepAliveMsecs = this.options.keepAliveMsecs ?? 1000;
+			this.maxSockets = this.options.maxSockets ?? Infinity;
+			this.maxTotalSockets = this.options.maxTotalSockets ?? Infinity;
+			this.maxFreeSockets = this.options.maxFreeSockets ?? 256;
+			this.maxCachedSessions = this.options.maxCachedSessions ?? 100;
+			if (this.options.maxCachedSessions === undefined) {
+				this.options.maxCachedSessions = this.maxCachedSessions;
+			}
+		}
+
+		getName(opts: Record<string, any> = {}): string {
+			return `${opts.host ?? opts.hostname ?? "localhost"}:${opts.port ?? ""}:${opts.localAddress ?? ""}`;
+		}
+
+		createConnection(opts: Record<string, any>, cb?: () => void) {
+			return netMod.createConnection(opts, cb);
+		}
+
+		destroy(): void {}
+	}
 	const globalAgent = new Agent();
 
 	function validateHeaderName(name: string): void {

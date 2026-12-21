@@ -506,7 +506,7 @@ export function createFsModules(sys: SyscallClient, loop: EventLoop) {
 
 	function cpSync(src: string | URL, dst: string | URL, opts?: { recursive?: boolean; force?: boolean }): void {
 		const s = toPathStr(src), d = toPathStr(dst);
-		const st = lstatSync(s);
+		const st = lstatSync(s)!;
 		if (st.isDirectory()) {
 			if (!opts?.recursive) throw makeErrnoError(21, "cp", s);
 			mkdirSync(d, { recursive: true });

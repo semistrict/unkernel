@@ -803,8 +803,14 @@ int main(int argc, char **argv) {
 	if (access("/opt/w64/bin/kwbox", F_OK) == 0) {
 		(void)symlink("/opt/w64/bin/kwbox", "/usr/bin/kwbox");
 	}
+	if (access("/opt/w64/bin/kwwasi", F_OK) == 0) {
+		(void)symlink("/opt/w64/bin/kwwasi", "/usr/bin/kwwasi");
+	}
 	if (access("/opt/w64/bin/pnpm", F_OK) == 0) {
 		(void)symlink("/opt/w64/bin/pnpm", "/usr/bin/pnpm");
+	}
+	if (access("/opt/w64/bin/tsgo", F_OK) == 0) {
+		(void)symlink("/opt/w64/bin/tsgo", "/usr/bin/tsgo");
 	}
 	if (access("/opt/w64/bin/tsc", F_OK) == 0) {
 		(void)symlink("/opt/w64/bin/tsc", "/usr/bin/tsc");

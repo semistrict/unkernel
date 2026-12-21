@@ -130,8 +130,25 @@ export function createUtilModule() {
 		Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
 	}
 
+	const isBooleanObject = (v: unknown) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Boolean]";
+	const isNumberObject = (v: unknown) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Number]";
+	const isStringObject = (v: unknown) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object String]";
+	const isSymbolObject = (v: unknown) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object Symbol]";
+	const isBigIntObject = (v: unknown) => typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object BigInt]";
+
 	const types = {
 		isUint8Array: (v: unknown) => v instanceof Uint8Array,
+		isUint8ClampedArray: (v: unknown) => v instanceof Uint8ClampedArray,
+		isUint16Array: (v: unknown) => v instanceof Uint16Array,
+		isUint32Array: (v: unknown) => v instanceof Uint32Array,
+		isInt8Array: (v: unknown) => v instanceof Int8Array,
+		isInt16Array: (v: unknown) => v instanceof Int16Array,
+		isInt32Array: (v: unknown) => v instanceof Int32Array,
+		isFloat32Array: (v: unknown) => v instanceof Float32Array,
+		isFloat64Array: (v: unknown) => v instanceof Float64Array,
+		isBigInt64Array: (v: unknown) => typeof BigInt64Array !== "undefined" && v instanceof BigInt64Array,
+		isBigUint64Array: (v: unknown) => typeof BigUint64Array !== "undefined" && v instanceof BigUint64Array,
+		isDataView: (v: unknown) => v instanceof DataView,
 		isArrayBuffer: (v: unknown) => v instanceof ArrayBuffer,
 		isSharedArrayBuffer: (v: unknown) => typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer,
 		isAnyArrayBuffer: (v: unknown) => v instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer),
@@ -142,7 +159,24 @@ export function createUtilModule() {
 		isNativeError: (v: unknown) => v instanceof Error,
 		isMap: (v: unknown) => v instanceof Map,
 		isSet: (v: unknown) => v instanceof Set,
+		isWeakMap: (v: unknown) => v instanceof WeakMap,
+		isWeakSet: (v: unknown) => v instanceof WeakSet,
 		isTypedArray: (v: unknown) => ArrayBuffer.isView(v) && !(v instanceof DataView),
+		isBooleanObject,
+		isNumberObject,
+		isStringObject,
+		isSymbolObject,
+		isBigIntObject,
+		isBoxedPrimitive: (v: unknown) => isBooleanObject(v) || isNumberObject(v) || isStringObject(v) || isSymbolObject(v) || isBigIntObject(v),
+		isProxy: (_v: unknown) => false,
+		isExternal: (_v: unknown) => false,
+		isAsyncFunction: (v: unknown) => Object.prototype.toString.call(v) === "[object AsyncFunction]",
+		isGeneratorFunction: (v: unknown) => Object.prototype.toString.call(v) === "[object GeneratorFunction]",
+		isGeneratorObject: (v: unknown) => Object.prototype.toString.call(v) === "[object Generator]",
+		isArgumentsObject: (v: unknown) => Object.prototype.toString.call(v) === "[object Arguments]",
+		isMapIterator: (v: unknown) => Object.prototype.toString.call(v) === "[object Map Iterator]",
+		isSetIterator: (v: unknown) => Object.prototype.toString.call(v) === "[object Set Iterator]",
+		isModuleNamespaceObject: (v: unknown) => Object.prototype.toString.call(v) === "[object Module]",
 	};
 
 	const mod = {
@@ -1131,7 +1165,7 @@ export function createMiscNodeModules(netMod: any): { v8: Record<string, any>; v
 }
 
 // ---- undici lightweight native-host shim (fetch, WebSocket, Agent, request, buildConnector) ----
-export function createUndiciModule(httpMod: any) {
+export function createUndiciModule(httpMod: any, loop?: EventLoop) {
 	class Agent {
 		options: Record<string, unknown>;
 		constructor(options: Record<string, unknown> = {}) { this.options = options; }
@@ -1146,43 +1180,72 @@ export function createUndiciModule(httpMod: any) {
 	const hostFetch = typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined;
 	const hostWebSocket = (globalThis as any).WebSocket;
 
-	async function undiciFetch(input: any, init?: any): Promise<Response> {
-		const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
-		// Route loopback / guest-local HTTP requests directly through guest Linux TCP stack!
-		if (urlStr && /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(urlStr)) {
-			return new Promise<Response>((resolve, reject) => {
-				const u = new URL(urlStr);
-				const method = (init?.method ?? "GET").toUpperCase();
-				const hdrs: Record<string, string> = {};
-				if (init?.headers) {
-					if (init.headers instanceof Headers) init.headers.forEach((v: string, k: string) => { hdrs[k] = v; });
-					else if (Array.isArray(init.headers)) { for (const [k, v] of init.headers) hdrs[k] = v; }
-					else Object.assign(hdrs, init.headers);
-				}
-				const req = httpMod.request({
-					hostname: u.hostname === "localhost" ? "127.0.0.1" : u.hostname,
-					port: Number(u.port || 80),
-					path: u.pathname + u.search,
-					method,
-					headers: hdrs,
-				}, (res: any) => {
-					const chunks: Uint8Array[] = [];
-					res.on("data", (c: Uint8Array) => chunks.push(c));
-					res.on("end", () => {
-						const body = ShimBuffer.concat(chunks);
-						resolve(new Response(body, { status: res.statusCode ?? 200, statusText: res.statusMessage ?? "OK", headers: res.headers ?? {} }));
+	async function undiciFetch(input: any, init?: any, redirectDepth = 0): Promise<Response> {
+		loop?.beginAsync();
+		try {
+			const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
+			const isLoopback = !!(urlStr && /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:|\/|$)/i.test(urlStr));
+			const isProxiedHttps = !!(urlStr && /^https:\/\//i.test(urlStr) && (globalThis as any).process?.env?.REKERNEL_FETCH_PROXY);
+			// Route loopback HTTP and REKERNEL_FETCH_PROXY HTTPS through guest Linux TCP stack
+			// (avoids COEP blocks on cross-origin fetches inside blob: Workers).
+			if (urlStr && (isLoopback || isProxiedHttps)) {
+				const res = await new Promise<Response>((resolve, reject) => {
+					const u = new URL(urlStr);
+					const method = (init?.method ?? "GET").toUpperCase();
+					const hdrs: Record<string, string> = {};
+					if (init?.headers) {
+						if (init.headers instanceof Headers) init.headers.forEach((v: string, k: string) => { hdrs[k] = v; });
+						else if (Array.isArray(init.headers)) { for (const [k, v] of init.headers) hdrs[k] = v; }
+						else Object.assign(hdrs, init.headers);
+					}
+					const reqFn = isProxiedHttps ? httpMod.https.request : httpMod.request;
+					const req = reqFn({
+						protocol: u.protocol,
+						hostname: u.hostname === "localhost" ? "127.0.0.1" : u.hostname,
+						port: Number(u.port || (isProxiedHttps ? 443 : 80)),
+						path: u.pathname + u.search,
+						method,
+						headers: hdrs,
+					}, (res: any) => {
+						const chunks: Uint8Array[] = [];
+						res.on("data", (c: Uint8Array) => chunks.push(c));
+						res.on("end", () => {
+							const body = ShimBuffer.concat(chunks);
+							const status = res.statusCode ?? 200;
+							const noBody = status === 204 || status === 304 || method === "HEAD";
+							const resp = new Response(noBody ? null : body, { status, statusText: res.statusMessage ?? "OK", headers: res.headers ?? {} });
+							// Fast microtask body readers so `.then(r => r.json())` resolves immediately
+							// without waiting on a browser ReadableStream macrotask.
+							const bodyBytes = noBody ? new Uint8Array(0) : new Uint8Array(body);
+							Object.defineProperties(resp, {
+								arrayBuffer: { value: () => Promise.resolve(bodyBytes.buffer.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength)) },
+								bytes: { value: () => Promise.resolve(bodyBytes.slice()) },
+								text: { value: () => Promise.resolve(new TextDecoder().decode(bodyBytes)) },
+								json: { value: () => Promise.resolve().then(() => JSON.parse(new TextDecoder().decode(bodyBytes))) },
+							});
+							resolve(resp);
+						});
+						res.on("error", reject);
 					});
-					res.on("error", reject);
+					req.on("error", reject);
+					if (init?.body !== undefined && init?.body !== null) {
+						req.write(typeof init.body === "string" || init.body instanceof Uint8Array ? init.body : String(init.body));
+					}
+					req.end();
 				});
-				req.on("error", reject);
-				if (init?.body !== undefined && init?.body !== null) {
-					req.write(typeof init.body === "string" || init.body instanceof Uint8Array ? init.body : String(init.body));
+				const loc = res.headers.get("location");
+				if (loc && redirectDepth < 8 && (res.status === 301 || res.status === 302 || res.status === 303 || res.status === 307 || res.status === 308) && (init?.redirect ?? "follow") !== "manual") {
+					const nextUrl = new URL(loc, urlStr).href;
+					const nextInit = res.status === 303 ? { ...init, method: "GET", body: undefined } : init;
+					return await undiciFetch(nextUrl, nextInit, redirectDepth + 1);
 				}
-				req.end();
-			});
+				return res;
+			}
+			if (!hostFetch) throw new Error("fetch is not available in this host environment");
+			return await hostFetch(input, init);
+		} finally {
+			loop?.endAsync();
 		}
-		if (!hostFetch) throw new Error("fetch is not available in this host environment");
-		return hostFetch(input, init);
 	}
 
 	async function request(url: string | URL, opts?: Record<string, any>) {

@@ -31,6 +31,7 @@ import { createSqliteModule, registerSqliteWasmBackend } from "./node-shim/sqlit
 import { createSqliteWasmBackend } from "./node-shim/sqlite-wasm.ts";
 import { createStreamModule } from "./node-shim/stream.ts";
 import { EventLoop, SyscallClient } from "./node-shim/syscall.ts";
+import { createWasiModule } from "./node-shim/wasi.ts";
 
 interface ParsedCli {
 	version: boolean;
@@ -213,8 +214,9 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	const { readline: readlineMod, readlinePromises: readlinePromisesMod } = createReadlineModules();
 	const { streamConsumers: streamConsumersMod, streamWeb: streamWebMod } = createStreamExtraModules();
 	const { v8: v8Mod, vm: vmMod, tls: tlsMod, dgram: dgramMod, http2: http2Mod, constants: constantsMod } = createMiscNodeModules(netMod);
-	const undiciMod = createUndiciModule(httpMod);
+	const undiciMod = createUndiciModule(httpMod, loop);
 	const fffNodeMod = createFffNodeModule(fs, pathMod);
+	const wasiMod = createWasiModule(sys, proc);
 	const consoleObj = createConsole(proc, utilMod);
 
 	const inspectorMod: Record<string, unknown> = {
@@ -279,8 +281,10 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 		undici: undiciMod,
 		url: urlMod,
 		util: utilMod,
+		"util/types": utilMod.types,
 		v8: v8Mod,
 		vm: vmMod,
+		wasi: wasiMod,
 		worker_threads: workerThreadsMod,
 		zlib: zlibMod,
 	};

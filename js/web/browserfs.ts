@@ -21,7 +21,6 @@ interface ExtFileSystemFileHandle extends FileSystemFileHandle {
 }
 
 interface ExtFileSystemDirectoryHandle extends FileSystemDirectoryHandle {
-	entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
 	queryPermission?(desc: { mode?: "read" | "readwrite" }): Promise<PermissionState>;
 	requestPermission?(desc: { mode?: "read" | "readwrite" }): Promise<PermissionState>;
 	move?(parentOrName: FileSystemDirectoryHandle | string, newName?: string): Promise<void>;
@@ -80,7 +79,6 @@ class BrowserFsFile implements FsFile {
 	#writeChain: Promise<void> = Promise.resolve();
 	#dirty = false;
 	#sizeHint: number | null = null;
-	#mtimeHint: number | null = null;
 	#closed = false;
 	readonly #onClose?: () => void;
 
@@ -130,7 +128,6 @@ class BrowserFsFile implements FsFile {
 		try {
 			const f = await this.#handle.getFile();
 			this.#sizeHint = f.size;
-			this.#mtimeHint = f.lastModified;
 			if (offset >= f.size || length <= 0) return new Uint8Array(0);
 			const end = Math.min(f.size, offset + length);
 			const buf = await f.slice(offset, end).arrayBuffer();
@@ -150,7 +147,6 @@ class BrowserFsFile implements FsFile {
 			this.#dirty = true;
 			const end = offset + copy.byteLength;
 			if (this.#sizeHint === null || end > this.#sizeHint) this.#sizeHint = end;
-			this.#mtimeHint = Date.now();
 		});
 		this.#writeChain = run.catch(() => {});
 		try {
@@ -166,7 +162,6 @@ class BrowserFsFile implements FsFile {
 		try {
 			const f = await this.#handle.getFile();
 			this.#sizeHint = f.size;
-			this.#mtimeHint = f.lastModified;
 			return {
 				type: "file",
 				mode: this.#writableAllowed ? 0o644 : 0o444,
@@ -191,7 +186,6 @@ class BrowserFsFile implements FsFile {
 				await w.truncate(newSize);
 				this.#dirty = true;
 				this.#sizeHint = newSize;
-				this.#mtimeHint = Date.now();
 			});
 			this.#writeChain = run.catch(() => {});
 			try {
