@@ -666,6 +666,22 @@ function runWasm64Thread(port: W64ProgramPort, msg: Extract<W64ToWorker, { type:
 				return remoteSyscall(nr, args, [I, I, I, inBuf(a3, 16), I, I]);
 			case 22: // epoll_pwait(epfd, events, maxevents, timeout, sigmask, sigsetsize)
 				return remoteSyscall(nr, args, [I, outBuf(a1, Number(a2) * 16), I, I, inBuf(a4, Number(a5)), I]);
+			case 72: { // pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask)
+				const nfds = Math.max(0, Math.min(Number(a0), 65536));
+				const fdBytes = Math.max(8, Math.ceil(nfds / 64) * 8);
+				return remoteSyscall(
+					nr,
+					[a0, a1, a2, a3, a4, 0n],
+					[
+						I,
+						inoutBuf(a1, fdBytes),
+						inoutBuf(a2, fdBytes),
+						inoutBuf(a3, fdBytes),
+						inoutBuf(a4, 16),
+						I,
+					],
+				);
+			}
 			case 73: // ppoll(fds, nfds, tmo, sigmask, sigsetsize)
 				return remoteSyscall(nr, args, [inoutBuf(a0, Number(a1) * 8), I, inBuf(a2, 16), inBuf(a3, Number(a4)), I, I]);
 			case 29: { // ioctl(fd, req, arg)

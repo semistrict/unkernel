@@ -793,6 +793,7 @@ int main(int argc, char **argv) {
 	setenv("PYTHONHOME", "/usr", 1);
 	setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);
 	setenv("CODEX_HOME", "/data/.codex", 1);
+	setenv("REKERNEL_FETCH_PROXY", "http://10.0.3.1:8080", 1);
 	(void)chdir("/data/workspace");
 
 	fprintf(stderr, "[init] pure-wasm64 Linux 7.3 ready (ZERO kwemu) — starting T3 Code on host-JS V8...\n");
