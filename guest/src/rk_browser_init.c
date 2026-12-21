@@ -10,6 +10,7 @@
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -771,52 +772,60 @@ int main(int argc, char **argv) {
 	mkdir("/data/.codex", 0755);
 	if (access("/data/workspace/README.md", F_OK) != 0) {
 		write_file_str("/data/workspace/README.md",
-			"# Browser Workspace (Pure-Wasm64 Linux 7.3 + OPFS)\n\n"
+			"# Browser Workspace (Pure-Wasm64 GNU/Linux 7.3 + OPFS)\n\n"
 			"Running 100% pure-wasm64 Linux 7.3 (zero ARM emulator) with:\n"
-			"- Host-JS Node 22+ (kwjs) running T3 Code server\n"
-			"- Pure-wasm64 Codex CLI 0.166.0 (Rust + Tokio + rustls, zero V8)\n"
-			"- Pure-wasm64 Python 3.14.3, Git 2.49.0, BusyBox 1.37.0\n");
+			"- Host-JS Node 22+ (kwjs) running T3 Code server & OpenCode\n"
+			"- Pure-wasm64 GNU userland (coreutils 9.5, grep, sed, gawk, diffutils, patch, tar, gzip, findutils, make, jq, curl)\n"
+			"- Pure-wasm64 Bash 5.2-compatible shell (brush), Python 3.14, Git 2.49, Codex CLI\n");
 	}
 
-	/* Wire pure-wasm64 binaries into /bin and /usr/bin */
+	/* Wire BusyBox fallback applets first, then let every real pure-wasm64 distro binary
+	 * in /opt/w64/bin/ (GNU coreutils, grep, sed, gawk, diffutils, patch, tar, gzip,
+	 * findutils, make, jq, curl, bash/brush, git, python3, codex, opencode, node, etc.)
+	 * override them in both /usr/bin and /bin! */
 	if (access("/opt/w64/bin/busybox", F_OK) == 0) {
 		link_busybox_applets("/opt/w64/bin/busybox");
 	}
+	{
+		DIR *d = opendir("/opt/w64/bin");
+		if (d) {
+			struct dirent *de;
+			while ((de = readdir(d)) != NULL) {
+				if (de->d_name[0] == '.' &&
+				    (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
+					continue;
+				}
+				char src[PATH_MAX], dst[PATH_MAX];
+				snprintf(src, sizeof(src), "/opt/w64/bin/%s", de->d_name);
+				snprintf(dst, sizeof(dst), "/usr/bin/%s", de->d_name);
+				(void)unlink(dst);
+				(void)symlink(src, dst);
+				snprintf(dst, sizeof(dst), "/bin/%s", de->d_name);
+				(void)unlink(dst);
+				(void)symlink(src, dst);
+			}
+			closedir(d);
+		}
+	}
 	if (access("/opt/w64/bin/codex", F_OK) == 0) {
-		(void)symlink("/opt/w64/bin/codex", "/usr/bin/codex");
+		(void)unlink("/usr/local/bin/codex");
 		(void)symlink("/opt/w64/bin/codex", "/usr/local/bin/codex");
 	}
-	if (access("/opt/w64/bin/git", F_OK) == 0) {
-		(void)symlink("/opt/w64/bin/git", "/usr/bin/git");
-	}
 	if (access("/opt/w64/bin/python3", F_OK) == 0) {
-		(void)symlink("/opt/w64/bin/python3", "/usr/bin/python3");
+		(void)unlink("/usr/bin/python");
 		(void)symlink("/opt/w64/bin/python3", "/usr/bin/python");
 	}
 	if (access("/opt/w64/lib/python3.14", F_OK) == 0) {
 		(void)symlink("/opt/w64/lib/python3.14", "/usr/lib/python3.14");
 	}
 	if (access("/opt/w64/bin/kwjs", F_OK) == 0) {
+		(void)unlink("/usr/bin/node");
 		(void)symlink("/opt/w64/bin/kwjs", "/usr/bin/node");
-		(void)symlink("/opt/w64/bin/kwjs", "/usr/bin/kwjs");
-	}
-	if (access("/opt/w64/bin/kwbox", F_OK) == 0) {
-		(void)symlink("/opt/w64/bin/kwbox", "/usr/bin/kwbox");
-	}
-	if (access("/opt/w64/bin/kwwasi", F_OK) == 0) {
-		(void)symlink("/opt/w64/bin/kwwasi", "/usr/bin/kwwasi");
-	}
-	if (access("/opt/w64/bin/pnpm", F_OK) == 0) {
-		(void)symlink("/opt/w64/bin/pnpm", "/usr/bin/pnpm");
-	}
-	if (access("/opt/w64/bin/tsgo", F_OK) == 0) {
-		(void)symlink("/opt/w64/bin/tsgo", "/usr/bin/tsgo");
-	}
-	if (access("/opt/w64/bin/tsc", F_OK) == 0) {
-		(void)symlink("/opt/w64/bin/tsc", "/usr/bin/tsc");
+		(void)unlink("/bin/node");
+		(void)symlink("/opt/w64/bin/kwjs", "/bin/node");
 	}
 	if (access("/opt/w64/bin/opencode", F_OK) == 0) {
-		(void)symlink("/opt/w64/bin/opencode", "/usr/bin/opencode");
+		(void)unlink("/usr/bin/opencode2");
 		(void)symlink("/opt/w64/bin/opencode", "/usr/bin/opencode2");
 	}
 	if (access("/opt/w64/etc/ssl/certs/ca-certificates.crt", F_OK) == 0) {
@@ -827,7 +836,12 @@ int main(int argc, char **argv) {
 
 	setenv("HOME", "/data", 1);
 	setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/opt/w64/bin", 1);
-	setenv("SHELL", "/bin/sh", 1);
+	if (access("/bin/bash", F_OK) == 0) {
+		setenv("SHELL", "/bin/bash", 1);
+		write_file_str("/etc/passwd", "root:x:0:0:root:/data:/bin/bash\n");
+	} else {
+		setenv("SHELL", "/bin/sh", 1);
+	}
 	setenv("TERM", "xterm-256color", 1);
 	setenv("PYTHONHOME", "/usr", 1);
 	setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);

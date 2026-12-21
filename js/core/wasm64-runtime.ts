@@ -829,7 +829,35 @@ function runWasm64Thread(port: W64ProgramPort, msg: Extract<W64ToWorker, { type:
 				throw new W64Exit(0, true);
 			}
 
-			// --- Wait ---
+			// --- Wait & resource usage ---
+			case 95: { // waitid(idtype, id, infop, options, rusage)
+				if (a2 !== 0n && Number(a2) > 0 && Number(a2) + 128 <= memory.buffer.byteLength) {
+					u8().fill(0, Number(a2), Number(a2) + 128);
+				}
+				// WNOHANG (1): report no stopped/exited child waiting (si_pid == 0).
+				if ((Number(a3) & 1) !== 0) return 0n;
+				const pidArg = Number(a0) === 1 ? a1 : -1n;
+				const stPtr = alloc.allocPages(4096n);
+				if (stPtr < 0n) return stPtr;
+				const wr = remoteSyscall(260, [pidArg, stPtr, a3 & ~1n, a4, 0n, 0n], [I, outBuf(stPtr, 4), I, outBuf(a4, 144), I, I]);
+				if (wr < 0n) return wr;
+				if (wr > 0n && a2 !== 0n && Number(a2) > 0 && Number(a2) + 32 <= memory.buffer.byteLength) {
+					const st = dv().getInt32(Number(stPtr), true);
+					const off = Number(a2);
+					dv().setInt32(off + 0, 17, true); // si_signo = SIGCHLD
+					dv().setInt32(off + 8, 1, true);  // si_code = CLD_EXITED
+					dv().setInt32(off + 16, Number(wr), true); // si_pid
+					dv().setInt32(off + 24, (st >> 8) & 0xff, true); // si_status
+				}
+				return 0n;
+			}
+			case 158: // getgroups(size, list)
+				return 0n;
+			case 140: // setpriority
+			case 141: // getpriority
+				return 0n;
+			case 165: // getrusage(who, usage)
+				return remoteSyscall(nr, args, [I, outBuf(a1, 144), I, I, I, I]);
 			case 260: // wait4(pid, wstatus, options, rusage)
 				return remoteSyscall(nr, args, [I, outBuf(a1, 4), I, outBuf(a3, 144), I, I]);
 
@@ -992,7 +1020,7 @@ function runWasm64Thread(port: W64ProgramPort, msg: Extract<W64ToWorker, { type:
 	// Initialize musl libc + ctors via _rk_init(envp, argv0), then call main/__main_argc_argv, then _rk_exit(rc)
 	const rkInit = exports._rk_init;
 	const rkExit = exports._rk_exit;
-	const mainFn = exports.main ?? exports.__main_argc_argv;
+	const mainFn = exports.main ?? exports.__main_argc_argv ?? exports.__main_void;
 	const argv0Ptr = argv.length > 0 ? d.getBigUint64(Number(argvPtr), true) : 0n;
 	if (typeof rkInit === "function") {
 		(rkInit as (envp: bigint, pn: bigint) => void)(envpPtr, argv0Ptr);
