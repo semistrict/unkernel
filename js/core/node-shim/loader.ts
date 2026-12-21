@@ -7,6 +7,7 @@
 
 import { AT_FDCWD } from "../js-protocol.ts";
 import { hasStaticEsmSyntax, transformEsmSource } from "./esm-transform.ts";
+import { stripTypeScriptTypes } from "./ts-strip.ts";
 import type { SyscallClient } from "./syscall.ts";
 
 const utf8Dec = new TextDecoder();
@@ -170,9 +171,51 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		return null;
 	}
 
+	function isTsPath(p: string): boolean {
+		return p.endsWith(".ts") || p.endsWith(".mts") || p.endsWith(".cts");
+	}
+
+	function resolvePackageImports(fromDir: string, specifier: string, conditions: string[]): string | null {
+		let cur = fromDir;
+		for (;;) {
+			const pkg = readPkgJson(cur);
+			if (pkg) {
+				const importsField = pkg.imports;
+				if (importsField && typeof importsField === "object") {
+					let target: string | null = null;
+					if (specifier in importsField) {
+						target = resolveConditionTarget(importsField[specifier], conditions);
+					} else {
+						for (const [pat, val] of Object.entries(importsField)) {
+							const star = pat.indexOf("*");
+							if (star < 0) continue;
+							const pre = pat.slice(0, star), suf = pat.slice(star + 1);
+							if (specifier.startsWith(pre) && specifier.endsWith(suf) && specifier.length >= pre.length + suf.length) {
+								const matched = specifier.slice(pre.length, specifier.length - suf.length);
+								const resolved = resolveConditionTarget(val, conditions);
+								if (resolved) { target = resolved.replace("*", matched); break; }
+							}
+						}
+					}
+					if (target) {
+						if (target.startsWith("./") || target.startsWith("../") || target.startsWith("/")) {
+							const full = pathMod.resolve(cur, target);
+							return tryFile(full) ?? tryDir(full, conditions);
+						}
+						return resolveFile(target, cur, conditions);
+					}
+				}
+				return null;
+			}
+			const parent = pathMod.dirname(cur);
+			if (parent === cur) return null;
+			cur = parent;
+		}
+	}
+
 	function tryFile(base: string): string | null {
 		if (isFile(base)) return base;
-		for (const ext of [".js", ".cjs", ".mjs", ".json"]) {
+		for (const ext of [".js", ".cjs", ".mjs", ".ts", ".mts", ".cts", ".json"]) {
 			if (isFile(base + ext)) return base + ext;
 		}
 		return null;
@@ -204,6 +247,14 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 			const p = decodeURIComponent(new URL(specifier).pathname);
 			const f = tryFile(p) ?? tryDir(p, conditions);
 			if (f) return f;
+		}
+
+		if (specifier.startsWith("#")) {
+			const found = resolvePackageImports(fromDir, specifier, conditions);
+			if (found) return found;
+			const err = new Error(`Cannot find package import '${specifier}' from '${fromDir}'`) as Error & { code: string };
+			err.code = "ERR_PACKAGE_IMPORT_NOT_DEFINED";
+			throw err;
 		}
 
 		if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === ".." || specifier.startsWith("/")) {
@@ -291,12 +342,13 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		cjsCache[resolved] = mod;
 
 		try {
-			const src = readText(resolved);
+			const rawSrc = readText(resolved);
 			if (resolved.endsWith(".json")) {
-				mod.exports = JSON.parse(src);
+				mod.exports = JSON.parse(rawSrc);
 				mod.loaded = true;
 				return mod.exports;
 			}
+			const src = isTsPath(resolved) ? stripTypeScriptTypes(rawSrc) : rawSrc;
 			const dir = pathMod.dirname(resolved);
 			const localRequire = makeRequire(dir, mod);
 			const body = stripShebang(src) + `\n//# sourceURL=${resolved}`;
@@ -335,8 +387,9 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 				exportsObj.default = JSON.parse(readText(resolved));
 				return exportsObj;
 			}
-			const src = readText(resolved);
-			const isEsm = resolved.endsWith(".mjs") || (!resolved.endsWith(".cjs") && (nearestPkgType(resolved) === "module" || hasStaticEsmSyntax(src)));
+			const rawSrc = readText(resolved);
+			const src = isTsPath(resolved) ? stripTypeScriptTypes(rawSrc) : rawSrc;
+			const isEsm = resolved.endsWith(".mjs") || resolved.endsWith(".mts") || (!resolved.endsWith(".cjs") && !resolved.endsWith(".cts") && (nearestPkgType(resolved) === "module" || hasStaticEsmSyntax(src)));
 			if (!isEsm) {
 				const cjsExp = loadCjs(resolved, pathMod.dirname(resolved), null);
 				exportsObj.default = cjsExp;
@@ -415,8 +468,9 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 
 	async function runEntryFile(entryPath: string): Promise<void> {
 		const abs = pathMod.resolve(getCwd(), entryPath);
-		const src = readText(abs);
-		const isEsm = abs.endsWith(".mjs") || (!abs.endsWith(".cjs") && (nearestPkgType(abs) === "module" || hasStaticEsmSyntax(src)));
+		const rawSrc = readText(abs);
+		const src = isTsPath(abs) ? stripTypeScriptTypes(rawSrc) : rawSrc;
+		const isEsm = abs.endsWith(".mjs") || abs.endsWith(".mts") || (!abs.endsWith(".cjs") && !abs.endsWith(".cts") && (nearestPkgType(abs) === "module" || hasStaticEsmSyntax(src)));
 		if (isEsm) {
 			await loadEsm(abs, pathMod.dirname(abs), true);
 		} else {
@@ -430,6 +484,7 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 			const bare = name.startsWith("node:") ? name.slice(5) : name;
 			return bare in builtins;
 		},
+		stripTypeScriptTypes,
 		createRequire: (filename: string | URL) => {
 			let p: string;
 			if (filename instanceof URL) p = decodeURIComponent(filename.pathname);

@@ -145,6 +145,11 @@ static void *spawn_child_thread(void *arg) {
 		}
 	}
 	if (ctx->devnull > 2) close(ctx->devnull);
+	/* Close inherited O_CLOEXEC descriptors (e.g. parent pipe ends) so pipes see EOF cleanly */
+	for (int f = 3; f < 256; f++) {
+		int fl = fcntl(f, F_GETFD);
+		if (fl >= 0 && (fl & FD_CLOEXEC)) close(f);
+	}
 
 	/* Check magic bytes: \0asm -> run directly via kwwasm64; #! -> resolve interpreter */
 	char run_path[PATH_MAX];
@@ -337,9 +342,24 @@ long rk_browser_handle_w64_spawn(const uint8_t *pkt, uint32_t len) {
 	int32_t smode[3] = { -1, -1, -1 }; /* inherit current thread's 0, 1, 2 */
 	int pipes[3][2] = { { -1, -1 }, { -1, -1 }, { -1, -1 } };
 	char cwd[PATH_MAX] = { 0 };
-	(void)getcwd(cwd, sizeof(cwd));
+	int devnull = -1;
+	if ((fl & 2U) && off + 16 <= len) {
+		memcpy(smode, pkt + off, 12); off += 12;
+		uint32_t cwd_len = 0;
+		memcpy(&cwd_len, pkt + off, 4); off += 4;
+		if (cwd_len > 0 && cwd_len < PATH_MAX && off + cwd_len <= len) {
+			memcpy(cwd, pkt + off, cwd_len);
+			cwd[cwd_len] = '\0';
+			off += cwd_len;
+		}
+		if (smode[0] == -3 || smode[1] == -3 || smode[2] == -3) {
+			devnull = open("/dev/null", O_RDWR);
+		}
+	}
+	if (!cwd[0]) (void)getcwd(cwd, sizeof(cwd));
 	pid_t pid = -1;
-	int err = rk_browser_spawn(fl, smode, pipes, -1, exe, cwd, argv, envp, &pid);
+	int err = rk_browser_spawn(fl, smode, pipes, devnull, exe, cwd, argv, envp, &pid);
+	if (devnull >= 0) close(devnull);
 	free_strv(argv);
 	free_strv(envp);
 	return err ? -err : (long)pid;
@@ -687,7 +707,7 @@ static void link_busybox_applets(const char *bb) {
 		"hexdump", "strings", "env", "printenv", "id", "whoami", "uname", "date",
 		"sleep", "true", "false", "test", "[", "expr", "seq", "tee", "yes",
 		"clear", "reset", "stty", "tty", "which", "ps", "kill", "timeout",
-		"nohup", "du", "sha256sum", "sync", "unlink", "printf", "vi", NULL
+		"nohup", "du", "sha256sum", "sync", "unlink", "printf", "vi", "mount", "umount", NULL
 	};
 	for (int i = 0; applets[i]; i++) {
 		char dst[128];
@@ -780,6 +800,15 @@ int main(int argc, char **argv) {
 		(void)symlink("/opt/w64/bin/kwjs", "/usr/bin/node");
 		(void)symlink("/opt/w64/bin/kwjs", "/usr/bin/kwjs");
 	}
+	if (access("/opt/w64/bin/kwbox", F_OK) == 0) {
+		(void)symlink("/opt/w64/bin/kwbox", "/usr/bin/kwbox");
+	}
+	if (access("/opt/w64/bin/pnpm", F_OK) == 0) {
+		(void)symlink("/opt/w64/bin/pnpm", "/usr/bin/pnpm");
+	}
+	if (access("/opt/w64/bin/tsc", F_OK) == 0) {
+		(void)symlink("/opt/w64/bin/tsc", "/usr/bin/tsc");
+	}
 	if (access("/opt/w64/etc/ssl/certs/ca-certificates.crt", F_OK) == 0) {
 		mkdir("/etc/ssl", 0755);
 		mkdir("/etc/ssl/certs", 0755);
@@ -787,7 +816,7 @@ int main(int argc, char **argv) {
 	}
 
 	setenv("HOME", "/data", 1);
-	setenv("PATH", "/usr/local/bin:/usr/bin:/bin", 1);
+	setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/opt/w64/bin", 1);
 	setenv("SHELL", "/bin/sh", 1);
 	setenv("TERM", "xterm-256color", 1);
 	setenv("PYTHONHOME", "/usr", 1);

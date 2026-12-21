@@ -217,6 +217,22 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	const fffNodeMod = createFffNodeModule(fs, pathMod);
 	const consoleObj = createConsole(proc, utilMod);
 
+	const inspectorMod: Record<string, unknown> = {
+		open: () => {},
+		close: () => {},
+		url: () => undefined,
+		waitForDebugger: () => {},
+		console: consoleObj,
+		Session: class InspectorSession {
+			connect() {}
+			disconnect() {}
+			post(_m: string, _p?: unknown, cb?: (err: Error | null) => void) { cb?.(null); }
+			on() { return this; }
+			off() { return this; }
+		},
+	};
+	inspectorMod.default = inspectorMod;
+
 	const builtins: Record<string, unknown> = {
 		"@ff-labs/fff-node": fffNodeMod,
 		assert: assertMod,
@@ -236,7 +252,9 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 		"fs/promises": fsPromises,
 		http: httpMod,
 		http2: http2Mod,
-		https: httpMod,
+		https: httpMod.https,
+		inspector: inspectorMod,
+		"inspector/promises": inspectorMod,
 		net: netMod,
 		"node-pty": ptyMod,
 		os: osMod,

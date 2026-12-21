@@ -452,6 +452,7 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 
 	class ClientRequest extends Writable {
 		#socket: any;
+		#protocol: string;
 		#method: string;
 		#path: string;
 		#host: string;
@@ -460,11 +461,13 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		#bodyChunks: Uint8Array[] = [];
 		#sent = false;
 		#upgraded = false;
+		aborted = false;
 
-		constructor(opts: { host?: string; hostname?: string; port?: number; path?: string; method?: string; headers?: Record<string, string | number | string[]> }, cb?: (res: IncomingMessage) => void) {
+		constructor(opts: { protocol?: string; host?: string; hostname?: string; port?: number; path?: string; method?: string; headers?: Record<string, string | number | string[]> }, cb?: (res: IncomingMessage) => void) {
 			super();
+			this.#protocol = opts.protocol ?? (opts.port === 443 ? "https:" : "http:");
 			this.#host = opts.hostname ?? opts.host ?? "127.0.0.1";
-			this.#port = opts.port ?? 80;
+			this.#port = opts.port ?? (this.#protocol === "https:" ? 443 : 80);
 			this.#path = opts.path ?? "/";
 			this.#method = (opts.method ?? "GET").toUpperCase();
 			if (opts.headers) {
@@ -473,7 +476,8 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 				}
 			}
 			if (!this.#headers.has("host")) {
-				const hostVal = this.#port === 80 ? this.#host : `${this.#host}:${this.#port}`;
+				const defPort = this.#protocol === "https:" ? 443 : 80;
+				const hostVal = this.#port === defPort ? this.#host : `${this.#host}:${this.#port}`;
 				this.#headers.set("host", { name: "Host", value: hostVal });
 			}
 			if (!this.#headers.has("connection")) {
@@ -490,6 +494,31 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		getHeader(name: string) {
 			return this.#headers.get(name.toLowerCase())?.value;
 		}
+
+		getHeaders(): Record<string, string | number | string[]> {
+			const out: Record<string, string | number | string[]> = Object.create(null);
+			for (const [k, v] of this.#headers) out[k] = v.value;
+			return out;
+		}
+
+		removeHeader(name: string): void {
+			this.#headers.delete(name.toLowerCase());
+		}
+
+		flushHeaders(): void {}
+
+		setTimeout(ms: number, cb?: () => void): this {
+			if (cb) this.once("timeout", cb);
+			if (ms > 0) {
+				const t = setTimeout(() => { if (!this.#sent) this.emit("timeout"); }, ms);
+				this.once("response", () => clearTimeout(t));
+				this.once("error", () => clearTimeout(t));
+			}
+			return this;
+		}
+
+		setNoDelay(): this { return this; }
+		setSocketKeepAlive(): this { return this; }
 
 		override _write(chunk: unknown, enc: BufferEncoding, cb: (err?: Error | null) => void): void {
 			const buf = typeof chunk === "string" ? ShimBuffer.from(chunk, enc) : (chunk as Uint8Array);
@@ -509,14 +538,65 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 			if (body.length > 0 && !this.#headers.has("content-length")) {
 				this.#headers.set("content-length", { name: "Content-Length", value: String(body.length) });
 			}
-			let head = `${this.#method} ${this.#path} HTTP/1.1\r\n`;
+
+			let connectHost = this.#host;
+			let connectPort = this.#port;
+			let reqPath = this.#path;
+
+			if (this.#protocol === "https:") {
+				const proxyUrl = (globalThis as any).process?.env?.REKERNEL_FETCH_PROXY;
+				if (proxyUrl) {
+					const pu = new URL(proxyUrl);
+					connectHost = pu.hostname;
+					connectPort = pu.port ? Number(pu.port) : 8080;
+					const hostPort = this.#port && this.#port !== 443 ? `${this.#host}:${this.#port}` : this.#host;
+					const p = this.#path.startsWith("/") ? this.#path : `/${this.#path}`;
+					reqPath = `/https/${hostPort}${p}`;
+				} else if (typeof globalThis.fetch === "function") {
+					const hostPort = this.#port && this.#port !== 443 ? `${this.#host}:${this.#port}` : this.#host;
+					const p = this.#path.startsWith("/") ? this.#path : `/${this.#path}`;
+					const hdrs: Record<string, string> = {};
+					for (const [k, { name, value }] of this.#headers) {
+						if (k === "host" || k === "connection" || k === "content-length") continue;
+						hdrs[name] = Array.isArray(value) ? value.join(", ") : String(value);
+					}
+					globalThis.fetch(`https://${hostPort}${p}`, {
+						method: this.#method,
+						headers: hdrs,
+						body: (this.#method === "GET" || this.#method === "HEAD" || body.length === 0) ? undefined : new Uint8Array(body),
+					}).then(async (fres) => {
+						const res = new IncomingMessage(null);
+						res.statusCode = fres.status;
+						res.statusMessage = fres.statusText;
+						const rh: Record<string, string> = {};
+						const rawH: string[] = [];
+						fres.headers.forEach((v, k) => { rh[k.toLowerCase()] = v; rawH.push(k, v); });
+						res.headers = rh;
+						res.rawHeaders = rawH;
+						this.emit("response", res);
+						if (fres.body) {
+							const reader = fres.body.getReader();
+							for (;;) {
+								const { done, value } = await reader.read();
+								if (done) break;
+								if (value && value.byteLength) res.push(ShimBuffer.from(value));
+							}
+						}
+						res.complete = true;
+						res.push(null);
+					}).catch((e) => this.emit("error", e));
+					return;
+				}
+			}
+
+			let head = `${this.#method} ${reqPath} HTTP/1.1\r\n`;
 			for (const { name, value } of this.#headers.values()) {
 				if (Array.isArray(value)) for (const v of value) head += `${name}: ${v}\r\n`;
 				else head += `${name}: ${value}\r\n`;
 			}
 			head += "\r\n";
 
-			const sock = netMod.createConnection({ host: this.#host, port: this.#port });
+			const sock = netMod.createConnection({ host: connectHost, port: connectPort });
 			this.#socket = sock;
 			sock.on("error", (e: Error) => this.emit("error", e));
 			sock.on("connect", () => {
@@ -605,12 +685,13 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		}
 	}
 
-	function normalizeRequestArgs(urlOrOpts: string | URL | Record<string, any>, optsOrCb?: Record<string, any> | ((res: IncomingMessage) => void), maybeCb?: (res: IncomingMessage) => void) {
+	function normalizeRequestArgs(urlOrOpts: string | URL | Record<string, any>, optsOrCb?: Record<string, any> | ((res: IncomingMessage) => void), maybeCb?: (res: IncomingMessage) => void, defaultProtocol = "http:") {
 		let opts: Record<string, any> = {};
 		let cb: ((res: IncomingMessage) => void) | undefined;
 		if (typeof urlOrOpts === "string" || urlOrOpts instanceof URL) {
 			const u = typeof urlOrOpts === "string" ? new URL(urlOrOpts) : urlOrOpts;
 			opts = {
+				protocol: u.protocol || defaultProtocol,
 				hostname: u.hostname,
 				port: u.port ? Number(u.port) : (u.protocol === "https:" ? 443 : 80),
 				path: `${u.pathname}${u.search}`,
@@ -618,19 +699,31 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 			if (typeof optsOrCb === "function") cb = optsOrCb as (res: IncomingMessage) => void;
 			else if (optsOrCb) { opts = { ...opts, ...optsOrCb }; cb = maybeCb; }
 		} else {
-			opts = { ...urlOrOpts };
+			opts = { protocol: defaultProtocol, ...urlOrOpts };
+			if (!opts.port && opts.protocol === "https:") opts.port = 443;
 			cb = typeof optsOrCb === "function" ? (optsOrCb as (res: IncomingMessage) => void) : maybeCb;
 		}
 		return { opts, cb };
 	}
 
 	function request(urlOrOpts: string | URL | Record<string, any>, optsOrCb?: Record<string, any> | ((res: IncomingMessage) => void), maybeCb?: (res: IncomingMessage) => void): ClientRequest {
-		const { opts, cb } = normalizeRequestArgs(urlOrOpts, optsOrCb, maybeCb);
+		const { opts, cb } = normalizeRequestArgs(urlOrOpts, optsOrCb, maybeCb, "http:");
 		return new ClientRequest(opts, cb);
 	}
 
 	function get(urlOrOpts: string | URL | Record<string, any>, optsOrCb?: Record<string, any> | ((res: IncomingMessage) => void), maybeCb?: (res: IncomingMessage) => void): ClientRequest {
 		const req = request(urlOrOpts, optsOrCb, maybeCb);
+		req.end();
+		return req;
+	}
+
+	function httpsRequest(urlOrOpts: string | URL | Record<string, any>, optsOrCb?: Record<string, any> | ((res: IncomingMessage) => void), maybeCb?: (res: IncomingMessage) => void): ClientRequest {
+		const { opts, cb } = normalizeRequestArgs(urlOrOpts, optsOrCb, maybeCb, "https:");
+		return new ClientRequest(opts, cb);
+	}
+
+	function httpsGet(urlOrOpts: string | URL | Record<string, any>, optsOrCb?: Record<string, any> | ((res: IncomingMessage) => void), maybeCb?: (res: IncomingMessage) => void): ClientRequest {
+		const req = httpsRequest(urlOrOpts, optsOrCb, maybeCb);
 		req.end();
 		return req;
 	}
@@ -651,6 +744,16 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		}
 	}
 
+	const httpsMod: Record<string, unknown> = {
+		Agent,
+		globalAgent: new Agent(),
+		Server: HttpServer,
+		createServer: (optsOrListener?: any, maybeListener?: any) => new HttpServer(optsOrListener, maybeListener),
+		request: httpsRequest,
+		get: httpsGet,
+	};
+	httpsMod.default = httpsMod;
+
 	const mod = {
 		METHODS,
 		STATUS_CODES,
@@ -665,6 +768,7 @@ export function createHttpModule(netMod: Record<string, any>): Record<string, an
 		createServer: (optsOrListener?: any, maybeListener?: any) => new HttpServer(optsOrListener, maybeListener),
 		request,
 		get,
+		https: httpsMod,
 		default: undefined as unknown,
 	};
 	mod.default = mod;

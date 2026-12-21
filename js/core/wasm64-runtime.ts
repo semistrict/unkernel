@@ -570,10 +570,20 @@ function runWasm64Thread(port: W64ProgramPort, msg: Extract<W64ToWorker, { type:
 			case 439: // faccessat2(dirfd, path, mode, flags)
 			case 452: // fchmodat2
 				return remoteSyscall(nr, args, [I, inCstr(a1), I, I, I, I]);
+			case 39: // umount2(target, flags)
 			case 49: // chdir(path)
 			case 51: // chroot(path)
 			case 45: // truncate(path, len)
 				return remoteSyscall(nr, args, [inCstr(a0), I, I, I, I, I]);
+			case 40: // mount(source, target, fstype, flags, data)
+				return remoteSyscall(nr, args, [
+					a0 ? inCstr(a0) : I,
+					inCstr(a1),
+					a2 ? inCstr(a2) : I,
+					I,
+					a4 ? inCstr(a4) : I,
+					I,
+				]);
 			case 36: // symlinkat(target, newdirfd, linkpath)
 				return remoteSyscall(nr, args, [inCstr(a0), I, inCstr(a2), I, I, I]);
 			case 37: // linkat(olddirfd, oldpath, newdirfd, newpath, flags)

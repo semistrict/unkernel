@@ -26,6 +26,8 @@ export * from "./core/index.ts";
 export { DATA_DISK_FENCE, DATA_DISK_NAME, DATA_DISK_VERSION, DataDiskSpaceError, IdbStore, clearMovedDataDisk, dataDiskInfo, dataDiskStore, fenceDataDisk, importDataDisk, migrateDataDisk, openDataDisk, openDistroDisk, openHttpDisk, resetDataDisk, resetHttpDisk } from "./web/disk.ts";
 export type { ClearMovedDataDiskOptions, DataDiskBackend, DataDiskInfo, DataDiskNameOptions, HttpDiskOptions, IdbStoreOptions, MigrateDataDiskOptions, OpenDataDiskOptions } from "./web/disk.ts";
 export { OpfsUnavailableError, opfsAvailable, opfsBlocker, opfsDiskBlocker } from "./web/opfs.ts";
+export { browserDirFs, hostDirectoryPickerAvailable, pickHostDirectory } from "./web/browserfs.ts";
+export type { BrowserDirFsOptions } from "./web/browserfs.ts";
 export { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, isMobile } from "./web/memory.ts";
 export { createAudioOut } from "./web/audio.ts";
 export type { AudioOut, AudioOutOptions, AudioOutState, AudioOutStats } from "./web/audio.ts";

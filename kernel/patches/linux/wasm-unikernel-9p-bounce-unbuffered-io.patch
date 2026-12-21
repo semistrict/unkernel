@@ -1,0 +1,74 @@
+diff --git a/fs/9p/vfs_file.c b/fs/9p/vfs_file.c
+index cddfb4b7c..4a5ee87e9 100644
+--- a/fs/9p/vfs_file.c
++++ b/fs/9p/vfs_file.c
+@@ -362,8 +362,32 @@ v9fs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 	p9_debug(P9_DEBUG_VFS, "fid %d count %zu offset %lld\n",
+ 		 fid->fid, iov_iter_count(to), iocb->ki_pos);
+ 
+-	if (fid->mode & P9L_DIRECT)
++	if (fid->mode & P9L_DIRECT) {
++#ifdef CONFIG_KW_UNIKERNEL
++		if (test_thread_flag(TIF_UNIKERNEL) && user_backed_iter(to)) {
++			size_t len = iov_iter_count(to);
++			void *kbuf;
++			struct kvec kv;
++			struct iov_iter kiter;
++			ssize_t ret;
++
++			if (!len)
++				return 0;
++			kbuf = kvmalloc(len, GFP_KERNEL);
++			if (!kbuf)
++				return -ENOMEM;
++			kv.iov_base = kbuf;
++			kv.iov_len = len;
++			iov_iter_kvec(&kiter, ITER_DEST, &kv, 1, len);
++			ret = netfs_unbuffered_read_iter(iocb, &kiter);
++			if (ret > 0 && copy_to_iter(kbuf, ret, to) != (size_t)ret)
++				ret = -EFAULT;
++			kvfree(kbuf);
++			return ret;
++		}
++#endif
+ 		return netfs_unbuffered_read_iter(iocb, to);
++	}
+ 
+ 	p9_debug(P9_DEBUG_VFS, "(cached)\n");
+ 	return netfs_file_read_iter(iocb, to);
+@@ -405,8 +429,34 @@ v9fs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 
+ 	p9_debug(P9_DEBUG_VFS, "fid %d\n", fid->fid);
+ 
+-	if (fid->mode & (P9L_DIRECT | P9L_NOWRITECACHE))
++	if (fid->mode & (P9L_DIRECT | P9L_NOWRITECACHE)) {
++#ifdef CONFIG_KW_UNIKERNEL
++		if (test_thread_flag(TIF_UNIKERNEL) && user_backed_iter(from)) {
++			size_t len = iov_iter_count(from);
++			void *kbuf;
++			struct kvec kv;
++			struct iov_iter kiter;
++			ssize_t ret;
++
++			if (!len)
++				return 0;
++			kbuf = kvmalloc(len, GFP_KERNEL);
++			if (!kbuf)
++				return -ENOMEM;
++			if (!copy_from_iter_full(kbuf, len, from)) {
++				kvfree(kbuf);
++				return -EFAULT;
++			}
++			kv.iov_base = kbuf;
++			kv.iov_len = len;
++			iov_iter_kvec(&kiter, ITER_SOURCE, &kv, 1, len);
++			ret = netfs_unbuffered_write_iter(iocb, &kiter);
++			kvfree(kbuf);
++			return ret;
++		}
++#endif
+ 		return netfs_unbuffered_write_iter(iocb, from);
++	}
+ 
+ 	p9_debug(P9_DEBUG_CACHE, "(cached)\n");
+ 	return netfs_file_write_iter(iocb, from);

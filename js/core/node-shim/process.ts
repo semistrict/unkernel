@@ -298,9 +298,9 @@ export function createProcess(
 	proc.ppid = start.ppid;
 	proc.platform = "linux";
 	proc.arch = "arm64";
-	proc.version = "v22.16.0";
+	proc.version = "v22.18.0";
 	proc.versions = {
-		node: "22.16.0",
+		node: "22.18.0",
 		v8: "12.4.254.21",
 		uv: "1.49.2",
 		zlib: "1.3.1",
@@ -315,7 +315,7 @@ export function createProcess(
 	proc.stderr = stderr;
 	proc.title = "node";
 	proc.config = { variables: {} };
-	proc.features = { inspector: false, debug: false, uv: true, ipv6: true, tls_alpn: true, tls_sni: true, tls: true };
+	proc.features = { inspector: false, debug: false, uv: true, ipv6: true, tls_alpn: true, tls_sni: true, tls: true, typescript: "strip" } as any;
 
 	proc.cwd = () => {
 		const r = sys.getcwd();
