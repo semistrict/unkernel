@@ -24,7 +24,8 @@
 import { DirectBlocks, type DirectDisk, type DirectReader, type DirectReadSpec } from "./block.ts";
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
-import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
+import { ProgramHost } from "./programs.ts";
+import { ERRNO, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 /**
@@ -255,7 +256,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	let exited = false;
 	let retFromFork!: (prev: bigint, next: bigint) => Promise<unknown>;
 	const trap = (e: unknown) => {
-		if (exited || e === STACK_DROPPED) return;
+		if (exited) return;
 		exited = true;
 		port.post({ t: "trap", error: `CPU ${cpu}: ${errorText(e)}` });
 		stopCpu0();
@@ -327,11 +328,14 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		enabled: init.jit, memory: () => memory, memory64: () => init.memory64, mirror: init.jitMirror,
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
 	});
+	const programs = new ProgramHost({ memory: () => memory, log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }) });
+	const stackEnded = (e: unknown) => programs.stackEnded(e, trap);
 	const unkernel: Record<string, unknown> = {
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		wasm_cpu_count: (): number => init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs
 		...jit.imports(),
+		...programs.imports(),
 		// kwblk on this CPU: reads of F_ANY_CPU disks, served here; anything
 		// else goes back to the kernel, which hands it to CPU 0.
 		wasm_driver_block_submit: (req: bigint): number => blocks.submit(dv(), u8(), req, (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` })),
@@ -352,7 +356,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 			if (isNew) {
 				dropStack(resumers, next);
 				queueMicrotask(() => {
-					retFromFork(prev, next).then(() => trap(new Error("task returned from ret_from_fork")), trap);
+					retFromFork(prev, next).then(() => trap(new Error("task returned from ret_from_fork")), stackEnded);
 				});
 			} else {
 				const resume = resumers.get(next);
@@ -391,6 +395,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		return;
 	}
 	jit.attach(ex);
+	programs.attach(ex);
 	retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as typeof retFromFork;
 	const entry = WebAssembly.promising(ex[entryName] as (idle: bigint) => unknown);
 	let idle = init.idle;
@@ -406,5 +411,5 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		idle = new BigInt64Array(go.buffer)[1]!;
 	}
 	port.post({ t: "running" });
-	entry(idle).then(() => trap(new Error(`${entryName} returned`)), trap);
+	entry(idle).then(() => trap(new Error(`${entryName} returned`)), stackEnded);
 }

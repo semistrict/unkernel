@@ -489,31 +489,27 @@ static int connect_host(int min_fd)
 		.svm_cid = VMADDR_CID_HOST,
 		.svm_port = KWJS_PORT,
 	};
-#ifdef RK_BROWSER_WASM64
-	for (int tries = 0; tries < 500; tries++) {
-#endif
+	/* An init that starts us along with the host may ask us to wait until that serves the port. */
+	int tries = getenv("KWJS_WAIT_FOR_HOST") ? 500 : 1;
+
+	for (;;) {
 		int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		int e;
 
 		if (s < 0)
 			return -1;
-		if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+		if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+			unsetenv("KWJS_WAIT_FOR_HOST");
 			return high_fd(s, min_fd);
-		int e = errno;
-
-		close(s);
-#ifdef RK_BROWSER_WASM64
-		if ((e == ECONNREFUSED || e == ECONNRESET || e == ETIMEDOUT || e == ENODEV) && tries + 1 < 500) {
-			usleep(20000);
-			continue;
 		}
-#endif
-		errno = e;
-		return -1;
-#ifdef RK_BROWSER_WASM64
+		e = errno;
+		close(s);
+		if (!--tries || (e != ECONNREFUSED && e != ECONNRESET && e != ETIMEDOUT && e != ENODEV)) {
+			errno = e;
+			return -1;
+		}
+		usleep(20000);
 	}
-	errno = ECONNREFUSED;
-	return -1;
-#endif
 }
 
 enum { KIND_UNKNOWN, KIND_NEVER, KIND_MAY, KIND_SOCK };
@@ -616,18 +612,6 @@ static void on_caught_signal(int sig)
 	}
 	errno = saved;
 }
-
-#ifdef RK_BROWSER_WASM64
-void kwjs_notify_sigchld(void)
-{
-	on_caught_signal(SIGCHLD);
-}
-extern int rk_browser_spawn(uint32_t fl, const int32_t smode[3], int pipes[3][2], int devnull,
-			    const char *exe, const char *cwd, char *const argv[], char *const envp[],
-			    pid_t *pid_out);
-extern pid_t rk_browser_waitpid(pid_t pid, int *status, int options);
-extern int rk_browser_kill(pid_t pid, int sig);
-#endif
 
 static void install_signal_hook(int sig, int catch_it)
 {
@@ -1018,6 +1002,56 @@ static int map_sockopt(uint32_t wlevel, uint32_t wopt, int *level, int *opt)
 }
 
 /* ---- Syscall dispatcher ---- */
+
+/*
+ * Start the child of an R_PROC_SPAWN request. Our descriptors are all
+ * O_CLOEXEC, so it gets only the three of @smode.
+ */
+static int spawn_child(pid_t *pid, uint32_t fl, const int32_t smode[3], int pipes[3][2],
+		       const char *exe, const char *cwd, char **cargv, char **cenvp)
+{
+	posix_spawn_file_actions_t fa;
+	posix_spawnattr_t attr;
+	short flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
+	sigset_t set;
+	int e = 0;
+
+	posix_spawn_file_actions_init(&fa);
+	posix_spawnattr_init(&attr);
+	/* Not our ignored SIGPIPE, nor a mask. */
+	sigfillset(&set);
+	posix_spawnattr_setsigdefault(&attr, &set);
+	sigemptyset(&set);
+	posix_spawnattr_setsigmask(&attr, &set);
+
+	if ((fl & 8) && smode[0] >= 0) {
+		char tty[64];
+
+		/* The first terminal that a session leader opens becomes its controlling one. */
+		flags |= POSIX_SPAWN_SETSID;
+		e = ttyname_r(smode[0], tty, sizeof(tty));
+		if (!e)
+			e = posix_spawn_file_actions_addopen(&fa, INTERNAL_FD_MIN - 1, tty, O_RDWR, 0);
+		if (!e)
+			e = posix_spawn_file_actions_addclose(&fa, INTERNAL_FD_MIN - 1);
+	}
+	for (int i = 0; i < 3 && !e; i++) {
+		if (smode[i] == -2)
+			e = posix_spawn_file_actions_adddup2(&fa, pipes[i][i ? 1 : 0], i);
+		else if (smode[i] == -3)
+			e = posix_spawn_file_actions_addopen(&fa, i, "/dev/null", O_RDWR, 0);
+		else if (smode[i] >= 0)
+			e = posix_spawn_file_actions_adddup2(&fa, smode[i], i);
+	}
+	if (cwd[0] && !e)
+		e = posix_spawn_file_actions_addchdir_np(&fa, cwd);
+	posix_spawnattr_setflags(&attr, flags);
+	if (!e)
+		e = (fl & 1 ? posix_spawnp : posix_spawn)(pid, exe, &fa, &attr, cargv, cenvp);
+	posix_spawnattr_destroy(&attr);
+	posix_spawn_file_actions_destroy(&fa);
+	return e;
+}
 
 static int serve(uint32_t op, struct req *r, struct buf *out)
 {
@@ -1817,7 +1851,8 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 	case R_PROC_SPAWN: {
 		/*
 		 * Request layout:
-		 *   u32 flags (bit 0: search_path, bit 1: inherit_env, bit 2: nonblock_pipes)
+		 *   u32 flags (bit 0: search_path, bit 1: inherit_env, bit 2: nonblock_pipes,
+		 *              bit 3: a session of its own, on the terminal stdio_mode[0])
 		 *   i32 stdio_mode[3] (-1 inherit, -2 pipe, -3 ignore /dev/null, >=0 dup2 fd)
 		 *   str exe, str cwd
 		 *   u32 argc, argc * str
@@ -1836,10 +1871,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		uint32_t envc = 0;
 		extern char **environ;
 		int pipes[3][2] = { { -1, -1 }, { -1, -1 }, { -1, -1 } };
-		int devnull = -1;
 		pid_t pid = -1;
-		char saved_cwd[PATH_MAX];
-		int chd = 0;
 
 		if (r->bad || !exe || !cwd || argc == 0 || argc > 4096) {
 			free(exe); free(cwd);
@@ -1868,101 +1900,14 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		for (int i = 0; i < 3; i++) {
 			if (smode[i] == -2) {
 				if (pipe2(pipes[i], O_CLOEXEC) < 0) { e = errno; goto spawn_done; }
-			} else if (smode[i] == -3 && devnull < 0) {
-				devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
-				if (devnull < 0) { e = errno; goto spawn_done; }
-			}
-		}
-
-		posix_spawn_file_actions_t fa;
-		posix_spawn_file_actions_init(&fa);
-		for (int i = 0; i < 3; i++) {
-			if (smode[i] == -2) {
-				int child_end = (i == 0) ? pipes[i][0] : pipes[i][1];
-				posix_spawn_file_actions_adddup2(&fa, child_end, i);
-				posix_spawn_file_actions_addclose(&fa, pipes[i][0]);
-				posix_spawn_file_actions_addclose(&fa, pipes[i][1]);
-			} else if (smode[i] == -3) {
-				posix_spawn_file_actions_adddup2(&fa, devnull, i);
-			} else if (smode[i] >= 0) {
-				if (smode[i] >= INTERNAL_FD_MIN) {
-					e = EBADF;
-					posix_spawn_file_actions_destroy(&fa);
-					goto spawn_done;
-				}
-				posix_spawn_file_actions_adddup2(&fa, smode[i], i);
-			}
-		}
-
-		if (cwd[0]) {
-			if (getcwd(saved_cwd, sizeof(saved_cwd)) && chdir(cwd) == 0) {
-				chd = 1;
-			} else {
-				e = errno;
-				posix_spawn_file_actions_destroy(&fa);
+			} else if (smode[i] >= INTERNAL_FD_MIN) {
+				e = EBADF;
 				goto spawn_done;
 			}
 		}
 
 		char **use_env = (fl & 2) ? environ : (cenvp ? cenvp : (char *[]){ NULL });
-#ifdef RK_BROWSER_WASM64
-		posix_spawn_file_actions_destroy(&fa);
-		e = rk_browser_spawn(fl, smode, pipes, devnull, exe, cwd, cargv, use_env, &pid);
-#else
-		if (fl & 8) {
-			/* PTY / new-session spawn: fork + setsid + TIOCSCTTY on stdio_mode[0] if >= 0 */
-			posix_spawn_file_actions_destroy(&fa);
-			pid = fork();
-			if (pid < 0) {
-				e = errno;
-			} else if (pid == 0) {
-				setsid();
-				if (smode[0] >= 0)
-					(void)ioctl(smode[0], TIOCSCTTY, 0);
-				for (int i = 0; i < 3; i++) {
-					if (smode[i] == -2) {
-						int child_end = (i == 0) ? pipes[i][0] : pipes[i][1];
-						dup2(child_end, i);
-					} else if (smode[i] == -3) {
-						dup2(devnull, i);
-					} else if (smode[i] >= 0) {
-						dup2(smode[i], i);
-					}
-				}
-				/* Close any extra descriptors > 2 */
-				for (int fd = 3; fd < 1024; fd++)
-					close(fd);
-				sigset_t empty_mask;
-				sigemptyset(&empty_mask);
-				sigprocmask(SIG_SETMASK, &empty_mask, NULL);
-				signal(SIGHUP, SIG_DFL);
-				signal(SIGINT, SIG_DFL);
-				signal(SIGQUIT, SIG_DFL);
-				signal(SIGPIPE, SIG_DFL);
-				signal(SIGTERM, SIG_DFL);
-				signal(SIGCHLD, SIG_DFL);
-				signal(SIGTSTP, SIG_DFL);
-				signal(SIGTTIN, SIG_DFL);
-				signal(SIGTTOU, SIG_DFL);
-				signal(SIGWINCH, SIG_DFL);
-				if (fl & 1) {
-					environ = use_env;
-					execvp(exe, cargv);
-				} else {
-					execve(exe, cargv, use_env);
-				}
-				_exit(127);
-			} else {
-				e = 0;
-			}
-		} else {
-			e = (fl & 1) ? posix_spawnp(&pid, exe, &fa, NULL, cargv, use_env)
-				     : posix_spawn(&pid, exe, &fa, NULL, cargv, use_env);
-			posix_spawn_file_actions_destroy(&fa);
-		}
-#endif
-		if (chd)
-			(void)chdir(saved_cwd);
+		e = spawn_child(&pid, fl, smode, pipes, exe, cwd, cargv, use_env);
 
 		if (!e) {
 			int ret_fd[3] = { -1, -1, -1 };
@@ -1990,7 +1935,6 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 			if (pipes[i][0] >= 0) close(pipes[i][0]);
 			if (pipes[i][1] >= 0) close(pipes[i][1]);
 		}
-		if (devnull >= 0) close(devnull);
 		free(exe);
 		free(cwd);
 		if (cargv) { for (uint32_t i = 0; i < argc; i++) free(cargv[i]); free(cargv); }
@@ -2003,13 +1947,9 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		int st = 0;
 		pid_t got;
 
-#ifdef RK_BROWSER_WASM64
-		got = rk_browser_waitpid(pid, &st, fl);
-#else
 		do
 			got = waitpid(pid, &st, fl);
 		while (got < 0 && errno == EINTR);
-#endif
 		if (got < 0) {
 			e = errno;
 		} else {
@@ -2022,11 +1962,7 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
 		pid_t pid = (pid_t)(int32_t)ru32(r);
 		int sig = (int32_t)ru32(r);
 
-#ifdef RK_BROWSER_WASM64
-		if (rk_browser_kill(pid, sig) < 0) e = errno;
-#else
 		SYS(kill(pid, sig));
-#endif
 		break;
 	}
 
@@ -2251,11 +2187,7 @@ static _Noreturn void serve_loop(void)
 	}
 }
 
-#ifdef RK_BROWSER_WASM64
-int kwjs_main(int argc, char **argv)
-#else
 int main(int argc, char **argv)
-#endif
 {
 	struct buf start = { 0 };
 	extern char **environ;

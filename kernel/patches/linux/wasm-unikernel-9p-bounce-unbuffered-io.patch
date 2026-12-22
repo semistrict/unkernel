@@ -1,5 +1,14 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Mon, 21 Dec 2026 08:18:56 +0200
+Subject: [PATCH] wasm: unikernel: 9p bounce unbuffered io
+
+The buffers of a unikernel task are kernel addresses, which have no user
+pages for netfs to pin. Do unbuffered reads and writes through a kernel
+buffer.
+---
+
 diff --git a/fs/9p/vfs_file.c b/fs/9p/vfs_file.c
-index cddfb4b7c..4a5ee87e9 100644
 --- a/fs/9p/vfs_file.c
 +++ b/fs/9p/vfs_file.c
 @@ -362,8 +362,32 @@ v9fs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)

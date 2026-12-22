@@ -51,7 +51,8 @@ import { SMP_PATCH_SECTION } from "./kpatch.ts";
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
-import { STACK_DROPPED, WasiHost, dropStack, stackDropped } from "./wasi.ts";
+import { ProgramHost } from "./programs.ts";
+import { WasiHost, dropStack, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 const IRQ_CONSOLE = 1;
@@ -484,6 +485,8 @@ export class Kernel {
 	dax: DaxHost;
 	/** kwemu's JIT host (kw_host_jit_* imports); counters in jit.stats. */
 	jit: JitHost;
+	/** Native wasm64 programs that this CPU runs (wasm_program_* imports). */
+	programs: ProgramHost;
 	netRx: Uint8Array[];
 	/** kwfb's host side: where the guest's pixels are, if anywhere. */
 	display: DisplayHost;
@@ -648,6 +651,7 @@ export class Kernel {
 		// Memory and its type are read at call time: boot() may retry with
 		// the other memory type. Another CPU's host has a JitHost of its own
 		// (cpu.ts), which mirrors its counters (jitMirrors).
+		this.programs = new ProgramHost({ memory: () => this.memory, log: this.log });
 		this.jit = new JitHost({ enabled: opts.jit, memory: () => this.memory, memory64: () => this.memory64, log: this.log });
 		this.netRx = [];
 		this.display = new DisplayHost({ enabled: opts.display, memory: () => this.memory, onChange: opts.onDisplay, log: this.log });
@@ -1498,7 +1502,7 @@ export class Kernel {
 					queueMicrotask(() => {
 						k.retFromFork(prev, next).then(
 							() => k.fatal("task returned from ret_from_fork"),
-							(e) => k.onTrap(e));
+							(e) => k.stackEnded(e));
 					});
 				} else {
 					const resume = k.resumers.get(next);
@@ -1527,6 +1531,7 @@ export class Kernel {
 		Object.assign(unkernel, this.bluetooth.imports());
 		Object.assign(unkernel, this.usb.imports());
 		Object.assign(unkernel, this.jit.imports());
+		Object.assign(unkernel, this.programs.imports());
 
 		const imports: Record<string, Record<string, unknown>> = {
 			env: { memory: this.memory },
@@ -1551,8 +1556,12 @@ export class Kernel {
 		return imports as WebAssembly.Imports;
 	}
 
+	/** A stack of CPU 0 ended: a program's trap ends its process, any other the session. */
+	stackEnded(e: unknown): void {
+		this.programs.stackEnded(e, (error) => this.onTrap(error));
+	}
+
 	onTrap(e: unknown): void {
-		if (e === STACK_DROPPED) return; // a dropped stack unwound (wasi.ts, stackDropped)
 		this.log(`[host] wasm trap: ${errorText(e)}`);
 		this.exit({ code: 254, reason: String(e), kind: "trap", error: e });
 	}
@@ -1721,6 +1730,7 @@ export class Kernel {
 		// kwemu asks for the JIT in kw_cpu_init, early in _start (and in
 		// kw_host_reset after a restore).
 		this.jit.attach(ex);
+		this.programs.attach(ex);
 		if (this.dax.enabled) {
 			this.dax.attach(this.memory, this.ramBytes);
 			if (restore) {
@@ -1763,7 +1773,7 @@ export class Kernel {
 		const start = WebAssembly.promising(ex[entry] as () => unknown);
 		this.bootTime = performance.now();
 		this.onStage("start");
-		start().then(() => this.fatal(`${entry} returned`), (e) => this.onTrap(e));
+		start().then(() => this.fatal(`${entry} returned`), (e) => this.stackEnded(e));
 		if (restore?.input.length) this.sendInput(restore.input.slice());
 		return this.exited;
 	}

@@ -109,6 +109,34 @@ Use `pkgsUk.wrapUnikernel` (or `node unikernel/tools/wrap.ts`) to attach a
 generate standalone Node 26+ (`.mjs`) or browser (`.html`) runners around any
 cross-built binary.
 
+### Programs from files
+
+The kernel also runs `wasm64` programs from its file systems, if they are
+position-independent (`wasm-ld -pie`, so they start with a `dylink.0` section;
+rekernel's toolchain links them with `REKERNEL_LINK_MODE=pic`). `exec`
+(`arch/wasm/kernel/uk_exec.c`) gives such a program zeroed memory for its data
+and its stack, and the host (`js/core/programs.ts`) instantiates it there, on the
+kernel's memory, function table and `kw_sys_*` exports. A system call is a Wasm
+call. `musl/build-sysroot.sh` with `PIC=1` builds their sysroot, and
+`crt/crt0_pic.c` is where they start.
+
+- They are processes, with threads, signals, `posix_spawn()` and `execve()`.
+  `fork()` and `vfork()` fail with `ENOSYS`: a Wasm stack cannot be copied, nor
+  returned to twice. `vfork_call()` (`<vfork_call.h>`) runs a function as the
+  child of a `vfork()` instead, for what `posix_spawn()` cannot express.
+- All of a program's threads run on the CPU that loaded it.
+- They share the kernel's memory, so there is **no protection** between them,
+  or of the kernel from them. `memoryMiB` has to hold all of them.
+- One that traps gets the signal of the trap (`SIGSEGV`, `SIGILL`, ...) and ends
+  alone, and one that loops without a system call is preempted: the
+  toolchain puts calls of `kw_uk_preempt()` in its loops.
+- `syscall()`, `prctl()`, `fcntl()` and `ioctl()` are variadic, and on Wasm an
+  `int` argument takes 4 bytes there, where musl reads a `long`. The sysroot's
+  headers and functions handle that. Code that declares them itself (Rust's
+  `libc`) has to pass longs.
+
+`test/programs.test.ts` tests all of this.
+
 ### Declarative manifest (`unikernel.json`)
 
 ```json

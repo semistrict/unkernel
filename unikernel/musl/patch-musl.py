@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 unkernel contributors
+"""Patch an extracted musl source tree for wasm64 (build-sysroot.sh). Safe to run again."""
+
+import pathlib
+import sys
+
+src = pathlib.Path(sys.argv[1])
+
+
+def patch(path, marker, *replacements):
+    f = src / path
+    s = f.read_text()
+    if marker in s:
+        return
+    for old, new in replacements:
+        if old not in s:
+            sys.exit(f"{path}: could not find {old!r}")
+        s = s.replace(old, new, 1)
+    f.write_text(s)
+
+
+# configure recognises wasm64* targets.
+aarch64 = "aarch64*) ARCH=aarch64 ;;"
+patch("configure", "wasm64*)", (aarch64, aarch64 + "\nwasm64*) ARCH=wasm64 ;;"))
+
+# Cancellation points call kw_sys_<name> directly, as other system calls do, instead of
+# kw_uk_syscall() by number (arch/wasm64/syscall_arch.h, __KW_CP_CALL).
+old = ["#define __syscall_cp0(n) (__syscall_cp)(n,0,0,0,0,0,0)"]
+new = ["#ifdef __KW_DIRECT_SYSCALL_CP", "#define __syscall_cp0(n) __KW_CP_CALL((n), __syscall0((n)))"]
+for n in range(1, 7):
+    names = "abcdef"[:n]
+    params = ",".join(names)
+    scc = ",".join([f"__scc({a})" for a in names] + ["0"] * (6 - n))
+    old.append(f"#define __syscall_cp{n}(n,{params}) (__syscall_cp)(n,{scc})")
+    args = ", ".join(f"({a})" for a in names)
+    new.append(f"#define __syscall_cp{n}(n,{params}) __KW_CP_CALL((n), __syscall{n}((n), {args}))")
+patch(
+    "src/internal/syscall.h",
+    "__KW_DIRECT_SYSCALL_CP",
+    ("\n".join(old), "\n".join(new + ["#else"] + old + ["#endif"])),
+)
+
+# sigsetjmp() is a macro, so that LLVM lowers the setjmp() in it into a Wasm EH try_table in
+# the caller's frame.
+decl = "int sigsetjmp (sigjmp_buf, int) __setjmp_attr;"
+patch(
+    "include/setjmp.h",
+    "__sigsetjmp_save",
+    (
+        decl,
+        decl
+        + "\nvoid __sigsetjmp_save(sigjmp_buf, int);\n"
+        + "#define sigsetjmp(buf, save) (__sigsetjmp_save((buf), (save)), setjmp((buf)))",
+    ),
+)
+
+# Variadic arguments have the size of their type on wasm64, not of a register, so what the caller
+# passes as an int cannot be read as a long. Where the command tells which it is, read that.
+ints = {
+    "fcntl": ["F_DUPFD", "F_DUPFD_CLOEXEC", "F_SETFD", "F_SETFL", "F_SETOWN", "F_SETSIG", "F_SETLEASE",
+              "F_NOTIFY", "F_SETPIPE_SZ", "F_ADD_SEALS"],
+    "ioctl": ["TCSBRK", "TCSBRKP", "TCXONC", "TCFLSH", "TIOCSCTTY", "TIOCGPTPEER", "TIOCMIWAIT"],
+}
+for path, command, type_ in ("src/fcntl/fcntl.c", "cmd", "unsigned long"), ("src/misc/ioctl.c", "req", "void *"):
+    read = f"\targ = va_arg(ap, {type_});\n"
+    cases = "".join(f"\tcase {name}:\n" for name in ints[pathlib.Path(path).stem])
+    patch(path, "va_arg(ap, int)", (
+        read,
+        f"\tswitch ({command}) {{\n{cases}\t\targ = ({type_})(long)va_arg(ap, int);\n\t\tbreak;\n"
+        f"\tdefault:\n\t{read}\t}}\n",
+    ))
+
+# syscall() and prctl() can only be told by their caller: the headers convert each argument and call
+# functions that take longs. (The Rust libc crate's patch in rekernel calls these too.)
+patch("src/misc/syscall.c", "__syscall_longs", (
+    "long syscall(long n, ...)",
+    "long __syscall_longs(long n, long a, long b, long c, long d, long e, long f)\n"
+    "{\n\treturn __syscall_ret(__syscall(n,a,b,c,d,e,f));\n}\n\n"
+    "long syscall(long n, ...)",
+))
+patch("src/linux/prctl.c", "__prctl_longs", (
+    "int prctl(int op, ...)",
+    "int __prctl_longs(int op, long a, long b, long c, long d)\n"
+    "{\n\treturn syscall(SYS_prctl, op, a, b, c, d);\n}\n\n"
+    "int (prctl)(int op, ...)",
+))
+
+
+def takes_longs(path, name, result, first, count, space=""):
+    """Have `name` in the header `path` call __`name`_longs, which takes `count` longs after `first`."""
+    decl = f"{result} {name}{space}({first}, ...);\n"
+    longs = ", ".join(["long"] * count)
+    params = [f"a{i}" for i in range(count)]
+    zeros = ", ".join(["0"] * (count + 1))
+    patch(path, f"__{name}_longs", (
+        decl,
+        decl + f"""{result} __{name}_longs({first}, {longs});
+#ifdef __cplusplus
+extern "C++" {{
+template <class... A> inline {result} {name}({first} n, A... a) {{
+	const long v[{count + 1}] = {{ (long)a... }};
+	return __{name}_longs(n, {", ".join(f"v[{i}]" for i in range(count))});
+}}
+}}
+#elif !defined({name})
+#define {name}(...) __{name}_args(__VA_ARGS__, {zeros})
+#define __{name}_args(n, {", ".join(params)}, ...) __{name}_longs((n), {", ".join(f"(long)({p})" for p in params)})
+#endif
+""",
+    ))
+
+
+takes_longs("include/unistd.h", "syscall", "long", "long", 6)
+takes_longs("include/sys/prctl.h", "prctl", "int", "int", 4, space=" ")
+# musl's own, which converts them too.
+patch("src/internal/syscall.h", "#undef syscall", (
+    "#define syscall(...)", "#undef syscall\n#define syscall(...)"))

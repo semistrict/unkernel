@@ -1,5 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 20 Dec 2026 13:09:00 +0200
+Subject: [PATCH] wasm: unikernel: direct per-syscall abi
+
+Give every system call an entry point of its own, kw_sys_<name>(), with the
+arity it has, for programs linked into the kernel image. The calls that need
+no kernel stack run on the caller's; the others switch to the task's kernel
+stack in uk_syscalls.S and call __se_sys_<name>() there. What is due at the
+end of a system call (task work, signals, a restart) is out of line.
+
+kw_uk_syscall(), for a number known only at run time, and sys_call_table are
+in objects of their own, linked only if something uses them.
+---
+
 diff --git a/arch/wasm/include/asm/syscall_wrapper.h b/arch/wasm/include/asm/syscall_wrapper.h
-index 70d2ae0ba..38ea9e62c 100644
 --- a/arch/wasm/include/asm/syscall_wrapper.h
 +++ b/arch/wasm/include/asm/syscall_wrapper.h
 @@ -13,9 +13,15 @@
@@ -45,7 +59,6 @@ index 70d2ae0ba..38ea9e62c 100644
  	asmlinkage long __weak __wasm_sys_##name(const struct pt_regs *regs);	\
 diff --git a/arch/wasm/include/asm/uk_syscalls_se.h b/arch/wasm/include/asm/uk_syscalls_se.h
 new file mode 100644
-index 000000000..bb7e0b9d3
 --- /dev/null
 +++ b/arch/wasm/include/asm/uk_syscalls_se.h
 @@ -0,0 +1,72 @@
@@ -123,7 +136,6 @@ index 000000000..bb7e0b9d3
 +#endif /* _ASM_WASM_UK_SYSCALLS_SE_H */
 diff --git a/arch/wasm/include/asm/uk_syscalls_tbl.h b/arch/wasm/include/asm/uk_syscalls_tbl.h
 new file mode 100644
-index 000000000..b216f5fbb
 --- /dev/null
 +++ b/arch/wasm/include/asm/uk_syscalls_tbl.h
 @@ -0,0 +1,348 @@
@@ -476,7 +488,6 @@ index 000000000..b216f5fbb
 +#undef UK_SYS_CUSTOM
 +#undef UK_SYS_DIRECT
 diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
-index 0394fa728..0d996fb1d 100644
 --- a/arch/wasm/kernel/Makefile
 +++ b/arch/wasm/kernel/Makefile
 @@ -18,11 +18,14 @@ obj-$(CONFIG_SMP) += smp.o wait.o
@@ -496,7 +507,6 @@ index 0394fa728..0d996fb1d 100644
  # The kwemu guest CPU: linked from the unkernel Zig build when KWEMU= is
  # given (path to libkwemu.a or kwemu.o), otherwise a stub that cannot run
 diff --git a/arch/wasm/kernel/asm-offsets.c b/arch/wasm/kernel/asm-offsets.c
-index d16626b6a..33f2b92f8 100644
 --- a/arch/wasm/kernel/asm-offsets.c
 +++ b/arch/wasm/kernel/asm-offsets.c
 @@ -17,4 +17,5 @@ void asm_offsets(void)
@@ -506,7 +516,6 @@ index d16626b6a..33f2b92f8 100644
 +	DEFINE(UK_THREAD_SIZE, THREAD_SIZE);
  }
 diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
-index 61689c099..b500de960 100644
 --- a/arch/wasm/kernel/irq.c
 +++ b/arch/wasm/kernel/irq.c
 @@ -270,7 +270,7 @@ static noinline void kw_resched_take_irqs(void)
@@ -519,7 +528,6 @@ index 61689c099..b500de960 100644
  void kw_poll_now(void)
  {
 diff --git a/arch/wasm/kernel/syscall_table.c b/arch/wasm/kernel/syscall_table.c
-index ae0e91d32..e7232ec1b 100644
 --- a/arch/wasm/kernel/syscall_table.c
 +++ b/arch/wasm/kernel/syscall_table.c
 @@ -18,7 +18,7 @@
@@ -532,7 +540,6 @@ index ae0e91d32..e7232ec1b 100644
  #include <asm/syscall_table_64.h>
  };
 diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
-index 255352f4a..96ba1c679 100644
 --- a/arch/wasm/kernel/traps.c
 +++ b/arch/wasm/kernel/traps.c
 @@ -64,6 +64,9 @@ static void do_syscall(struct pt_regs *regs)
@@ -555,7 +562,6 @@ index 255352f4a..96ba1c679 100644
  }
 diff --git a/arch/wasm/kernel/uk_dyn_syscall.c b/arch/wasm/kernel/uk_dyn_syscall.c
 new file mode 100644
-index 000000000..326f1be3e
 --- /dev/null
 +++ b/arch/wasm/kernel/uk_dyn_syscall.c
 @@ -0,0 +1,175 @@
@@ -736,7 +742,6 @@ index 000000000..326f1be3e
 +}
 diff --git a/arch/wasm/kernel/uk_syscalls.S b/arch/wasm/kernel/uk_syscalls.S
 new file mode 100644
-index 000000000..d091a6ef0
 --- /dev/null
 +++ b/arch/wasm/kernel/uk_syscalls.S
 @@ -0,0 +1,555 @@
@@ -1297,7 +1302,6 @@ index 000000000..d091a6ef0
 +UK_KSTACK_WRAP2 kw_sys_fchroot, __uk_kstack_fchroot
 diff --git a/arch/wasm/kernel/uk_syscalls_gen.c b/arch/wasm/kernel/uk_syscalls_gen.c
 new file mode 100644
-index 000000000..87635a8ca
 --- /dev/null
 +++ b/arch/wasm/kernel/uk_syscalls_gen.c
 @@ -0,0 +1,44 @@
@@ -1346,7 +1350,6 @@ index 000000000..87635a8ca
 +	}
 +#include <asm/uk_syscalls_tbl.h>
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
-index 38e0c416a..2e10b878e 100644
 --- a/arch/wasm/kernel/unikernel.c
 +++ b/arch/wasm/kernel/unikernel.c
 @@ -4,6 +4,7 @@

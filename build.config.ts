@@ -102,8 +102,6 @@ const WORKERS: WorkerSpec[] = [
 	{ name: "webwasi", starter: "js/web/wasi.ts", entry: "js/web/web-wasi-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasiUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "js", starter: "js/node/js.ts", entry: "js/node/js-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
 	{ name: "webjs", starter: "js/web/js.ts", entry: "js/web/web-js-entry.ts", platform: "browser", wrap: (s: string) => `inlineJsUrl(${s})`, entries: ["web.mjs"] },
-	{ name: "wasm64", starter: "js/node/wasm64.ts", entry: "js/node/wasm64-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
-	{ name: "webwasm64", starter: "js/web/wasm64.ts", entry: "js/web/web-wasm64-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasm64Url(${s})`, entries: ["web.mjs"] },
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },
 ];
