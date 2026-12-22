@@ -116,3 +116,10 @@ takes_longs("include/sys/prctl.h", "prctl", "int", "int", 4, space=" ")
 # musl's own, which converts them too.
 patch("src/internal/syscall.h", "#undef syscall", (
     "#define syscall(...)", "#undef syscall\n#define syscall(...)"))
+
+# fork() is a function of the program's, where it is one that unwinds the call stack for it (crt/crt0_fork.c).
+patch("src/process/_Fork.c", "__uk_fork", (
+    "pid_t _Fork(void)", "long __uk_fork(void);\n\npid_t _Fork(void)"), (
+    "ret = __syscall(SYS_clone, SIGCHLD, 0);", "ret = __uk_fork();"))
+patch("src/process/vfork.c", "_Fork", (
+    "return syscall(SYS_clone, SIGCHLD, 0);", "return _Fork();"))

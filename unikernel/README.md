@@ -121,9 +121,10 @@ call. `musl/build-sysroot.sh` with `PIC=1` builds their sysroot, and
 `crt/crt0_pic.c` is where they start.
 
 - They are processes, with threads, signals, `posix_spawn()` and `execve()`.
-  `fork()` and `vfork()` fail with `ENOSYS`: a Wasm stack cannot be copied, nor
-  returned to twice. `vfork_call()` (`<vfork_call.h>`) runs a function as the
-  child of a `vfork()` instead, for what `posix_spawn()` cannot express.
+  `fork()` and `vfork()` fail with `ENOSYS`, as a Wasm stack cannot be copied,
+  nor returned to twice, but for programs that are linked for it (see below).
+  `vfork_call()` (`<vfork_call.h>`) runs a function as the child of a `vfork()`
+  instead, for what `posix_spawn()` cannot express.
 - All of a program's threads run on the CPU that loaded it.
 - They share the kernel's memory, so there is **no protection** between them,
   or of the kernel from them. `memoryMiB` has to hold all of them.
@@ -134,6 +135,21 @@ call. `musl/build-sysroot.sh` with `PIC=1` builds their sysroot, and
   `int` argument takes 4 bytes there, where musl reads a `long`. The sysroot's
   headers and functions handle that. Code that declares them itself (Rust's
   `libc`) has to pass longs.
+
+A program that uses `fork()` starts in `crt/crt0_fork.c` and goes through
+Binaryen's Asyncify (`REKERNEL_LINK_MODE=pic-fork`). `fork()` unwinds its call
+stack into memory, has the kernel clone the process, and winds the stack up
+again in both. Parent and child have the same addresses, so they take turns:
+the kernel (`arch/wasm/kernel/uk_fork.c`) copies all private memory at `fork()`
+and exchanges it when it switches between the two, which run on one CPU, until
+the child calls `execve()` or exits.
+
+- `fork()` takes 0.15 ms for a small program, and longer the more memory it has.
+- It fails with `ENOSYS` in a signal handler, in a thread other than the first,
+  and in the child of a `vfork_call()`: the call stack has kernel frames there.
+- A child has the thread that called `fork()` only, as always, and shares
+  `MAP_SHARED` memory with its parent. A mapping is shared or private as a
+  whole: a `MAP_FIXED` mapping in a part of one is treated as that one is.
 
 `test/programs.test.ts` tests all of this.
 

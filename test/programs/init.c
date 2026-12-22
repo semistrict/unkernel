@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 unkernel contributors
-// PID 1 of the kernel that test/programs.test.ts boots: runs /bin/prog with the arguments that the
-// kernel's command line ends with, after "prog=", and reports how it ended.
+// PID 1 of the kernel that test/programs.test.ts boots: runs the program of /bin, with its arguments,
+// that the kernel's command line ends with, after "run=", and reports how it ended.
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,8 +17,8 @@
 int main(void)
 {
 	char *env[] = { "PATH=/bin", "HOME=/", NULL };
-	char cmdline[2048] = "", *args, *argv[16] = { "prog" };
-	int argc = 1, status = 0, error, fd;
+	char cmdline[2048] = "", path[64], *args, *argv[16] = { NULL };
+	int argc = 0, status = 0, error, fd;
 	pid_t pid, got;
 
 	mkdir("/proc", 0755);
@@ -32,12 +32,13 @@ int main(void)
 	if (read(fd, cmdline, sizeof(cmdline) - 1) < 0)
 		perror("init: /proc/cmdline");
 	close(fd);
-	args = strstr(cmdline, "prog=");
-	for (char *a = strtok(args ? args + 5 : cmdline + strlen(cmdline), " \n"); a && argc < 15; a = strtok(NULL, " \n"))
+	args = strstr(cmdline, "run=");
+	for (char *a = strtok(args ? args + 4 : cmdline + strlen(cmdline), " \n"); a && argc < 15; a = strtok(NULL, " \n"))
 		argv[argc++] = a;
-	error = posix_spawn(&pid, "/bin/prog", NULL, NULL, argv, env);
+	snprintf(path, sizeof(path), "/bin/%s", argv[0] ? argv[0] : "");
+	error = posix_spawn(&pid, path, NULL, NULL, argv, env);
 	if (error) {
-		printf("init: cannot spawn: %s\n", strerror(error));
+		printf("init: cannot spawn %s: %s\n", path, strerror(error));
 	} else {
 		/* It also reaps the orphans of the tests. */
 		while ((got = wait(&status)) != pid)

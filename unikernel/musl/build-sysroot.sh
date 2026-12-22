@@ -9,8 +9,9 @@
 #   ZIG                 also build libcompiler_rt.a, from its library
 #   PIC=1               position-independent code, for programs that the kernel
 #                       runs from files (wasm-ld -pie); crt0.o is theirs then
-#                       (crt/crt0_pic.c). Without it: for programs linked into
-#                       the kernel (crt/crt0.c).
+#                       (crt/crt0_pic.c), and crt0_fork.o that of those which
+#                       use fork(). Without it: for programs linked into the
+#                       kernel (crt/crt0.c).
 #
 # Output: $SYSROOT/{include,lib/libc.a,lib/crt0.o,lib/libcompiler_rt.a}
 set -euo pipefail
@@ -76,11 +77,18 @@ crt_cc() {
 		-isystem "$clang_include" -c "$1" -o "$2"
 }
 crt_cc "$crt0" "$SYSROOT/lib/crt0.o"
+crt_objects=()
+if [ "${PIC:-0}" = 1 ]; then
+	crt_cc "$uk/crt/crt0_fork.c" "$SYSROOT/lib/crt0_fork.o"
+	crt_cc "$uk/crt/run_program.c" "$OBJ/run_program.o"
+	crt_objects=("$OBJ/run_program.o")
+fi
 crt_cc "$uk/crt/main_void.c" "$OBJ/main_void.o"
 crt_cc "$uk/crt/main_envp.c" "$OBJ/main_envp.o"
 "$clang" "${target[@]}" "${eh[@]}" -c "$here/src/setjmp/wasm64/wasm_throw_longjmp.S" \
 	-o "$OBJ/wasm_throw_longjmp.o"
-"$ar" rcs "$SYSROOT/lib/libc.a" "$OBJ/main_void.o" "$OBJ/main_envp.o" "$OBJ/wasm_throw_longjmp.o"
+"$ar" rcs "$SYSROOT/lib/libc.a" "$OBJ/main_void.o" "$OBJ/main_envp.o" "$OBJ/wasm_throw_longjmp.o" \
+	${crt_objects[@]+"${crt_objects[@]}"}
 
 # compiler-rt: the 128-bit helpers of printf() and libm.
 if [ -n "${ZIG:-}" ]; then

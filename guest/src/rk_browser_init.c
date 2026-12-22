@@ -175,6 +175,11 @@ int main(void) {
 	(void)mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777");
 	(void)mount("devpts", "/dev/pts", "devpts", 0, "mode=0620,ptmxmode=0666");
 	if (access("/dev/ptmx", F_OK) != 0) (void)symlink("/dev/pts/ptmx", "/dev/ptmx");
+	/* What a program has open, by name: bash's <(...) and /dev/stdin. */
+	(void)symlink("/proc/self/fd", "/dev/fd");
+	(void)symlink("/proc/self/fd/0", "/dev/stdin");
+	(void)symlink("/proc/self/fd/1", "/dev/stdout");
+	(void)symlink("/proc/self/fd/2", "/dev/stderr");
 	setup_net();
 
 	/* Mount OPFS writable data disk (/dev/wda -> /data), T3 server (/dev/wdb -> /t3),
@@ -199,7 +204,7 @@ int main(void) {
 			"Running 100% pure-wasm64 Linux 7.3 (zero ARM emulator) with:\n"
 			"- Host-JS Node 22+ (kwjs) running T3 Code server & OpenCode\n"
 			"- Pure-wasm64 GNU userland (coreutils, grep, sed, gawk, diffutils, patch, tar, gzip, findutils, make, jq, curl)\n"
-			"- Pure-wasm64 Bash-compatible shell (brush), Python 3.14, Git, Codex CLI\n");
+			"- Pure-wasm64 GNU Bash, Python 3.14, Git, Codex CLI\n");
 	}
 
 	/* What the tools disk has is where programs look for it. */
