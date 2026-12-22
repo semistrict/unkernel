@@ -137,7 +137,7 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 				this.#exited = true;
 				drain();
 				closeMaster();
-				const exitCode = (status & 0x7f) === 0 ? ((status >> 8) & 0xff) : 128 + (status & 0x7f);
+				const exitCode = (status & 0x7f) !== 0 ? 0 : (status >> 8) & 0xff; // node-pty's: 0 if a signal ended it
 				const signal = (status & 0x7f) !== 0 ? (status & 0x7f) : 0;
 				this.emit("exit", { exitCode, signal });
 			});
