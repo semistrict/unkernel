@@ -24,6 +24,8 @@ int main(void)
 	mkdir("/proc", 0755);
 	mkdir("/tmp", 01777);
 	mount("proc", "/proc", "proc", 0, NULL);
+	mkdir("/dev", 0755);
+	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 	mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
 
 	fd = open("/proc/cmdline", O_RDONLY);

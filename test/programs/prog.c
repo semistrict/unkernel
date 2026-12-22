@@ -213,6 +213,12 @@ static int return_code(void *arg)
 	return *(int *)arg;
 }
 
+static int other_user(void *arg)
+{
+	(void)arg;
+	return setgid(100) || setuid(100) || getuid() != 100 || getgid() != 100;
+}
+
 static int test_vfork_call(void)
 {
 	char buf[64] = "", before[256], after[256];
@@ -451,6 +457,10 @@ static int test_cancel(void)
 
 	CHECK(!pthread_create(&t, NULL, cancel_thread, &cleaned));
 	usleep(20000);
+	/* With threads, whose IDs change with those of the process, but not for a child. */
+	pid_t pid = vfork_call(other_user, NULL);
+	int status;
+	CHECK(waitpid(pid, &status, 0) == pid && status == 0 && getuid() == 0 && getgid() == 0);
 	CHECK(!pthread_cancel(t));
 	CHECK(!pthread_join(t, &ret) && ret == PTHREAD_CANCELED && cleaned);
 	return 0;
@@ -505,6 +515,98 @@ static void info_handler(int sig, siginfo_t *info, void *context)
 	seen = sig;
 	seen_value = info->si_code;
 	seen_pid = info->si_pid;
+}
+
+/* A handler that makes system calls, which must not disturb the one it interrupted. */
+static int calls_pipe[2];
+
+static void calling_handler(int sig)
+{
+	int saved = errno;
+	struct stat st;
+	char byte = (char)sig;
+
+	seen++;
+	if (sig == SIGUSR1)
+		raise(SIGUSR2);
+	while (waitpid(-1, NULL, WNOHANG) > 0)
+		;
+	stat("/proc/self/status", &st);
+	if (write(calls_pipe[1], &byte, 1) != 1)
+		seen = -1000;
+	errno = saved;
+}
+
+static sigjmp_buf outside, inside;
+
+static void leaving_handler(int sig)
+{
+	struct stat st;
+
+	seen++;
+	if (sig == SIGUSR2)
+		siglongjmp(inside, 1);
+	if (!sigsetjmp(inside, 1))
+		raise(SIGUSR2);
+	stat("/", &st);
+	siglongjmp(outside, 1);
+}
+
+/* So that the system calls after a jump start as deep in the stack as those before it. */
+static __attribute__((noinline)) int raise_deep(int depth)
+{
+	volatile char frame[256];
+
+	frame[depth] = (char)depth;
+	return depth ? raise_deep(depth - 1) + frame[depth] - depth : raise(SIGUSR1);
+}
+
+static int test_handlers(void)
+{
+	struct sigaction sa = { .sa_handler = calling_handler, .sa_flags = SA_RESTART };
+	struct itimerval timer = { .it_value.tv_usec = 20000 };
+	static char buf[8192];
+	int data[2], status;
+
+	CHECK(!pipe(calls_pipe) && !pipe(data));
+	CHECK(!sigaction(SIGUSR1, &sa, NULL) && !sigaction(SIGUSR2, &sa, NULL));
+	CHECK(!sigaction(SIGALRM, &sa, NULL) && !sigaction(SIGCHLD, &sa, NULL));
+
+	/* What the interrupted call returns stays, and one handler interrupts another. */
+	seen = 0;
+	for (int i = 1; i <= 100; i++)
+		CHECK(raise(SIGUSR1) == 0 && seen == 2 * i);
+	CHECK(syscall(SYS_kill, getpid(), SIGUSR2) == 0 && seen == 201);
+	CHECK(read(calls_pipe[0], buf, sizeof(buf)) == 201);
+
+	/* A read that waits goes on after the handler, with the arguments it had. */
+	seen = 0;
+	pid_t pid = start(NULL, ARGS("late-write", (char[4]){ (char)('0' + data[1] / 10), (char)('0' + data[1] % 10) }));
+	CHECK(pid > 0 && !setitimer(ITIMER_REAL, &timer, NULL));
+	CHECK(read(data[0], buf, sizeof(buf)) == 5 && !memcmp(buf, "late\n", 5) && seen >= 1);
+	while (waitpid(pid, &status, 0) > 0)
+		;
+	signal(SIGCHLD, SIG_DFL);
+
+	/* Without SA_RESTART it ends. */
+	sa.sa_flags = 0;
+	CHECK(!sigaction(SIGALRM, &sa, NULL) && !setitimer(ITIMER_REAL, &timer, NULL));
+	CHECK(read(data[0], buf, sizeof(buf)) == -1 && errno == EINTR);
+
+	/* Handlers that never return, more often than the kernel's stack could bear if it kept them. */
+	sa.sa_handler = leaving_handler;
+	CHECK(!sigaction(SIGUSR1, &sa, NULL) && !sigaction(SIGUSR2, &sa, NULL));
+	seen = 0;
+	sigsetjmp(outside, 1);
+	if (seen < 2000)
+		raise_deep(3);
+	CHECK(seen == 2000);
+	signal(SIGUSR1, SIG_DFL);
+	signal(SIGUSR2, SIG_DFL);
+	signal(SIGALRM, SIG_DFL);
+	close(data[0]);
+	close(data[1]);
+	return 0;
 }
 
 static int test_signals(void)
@@ -680,6 +782,7 @@ static const struct {
 	{ "thread-exits", test_thread_exits },
 	{ "longjmp", test_longjmp },
 	{ "signals", test_signals },
+	{ "handlers", test_handlers },
 	{ "groups", test_groups },
 	{ "faults", test_faults },
 	{ "recursion", test_recursion },
@@ -804,6 +907,27 @@ int main(int argc, char **argv)
 	if (!strcmp(mode, "sleep"))
 		for (;;)
 			pause();
+	if (!strcmp(mode, "late-write")) {
+		usleep(60000);
+		return write(atoi(argv[2]), "late\n", 5) != 5;
+	}
+	/* Leave a program behind that wrote to a file it maps, and only there. */
+	if (!strcmp(mode, "leave-mapped")) {
+		int out;
+
+		return start(&out, ARGS("map", argv[2])) < 0 || read(out, buf, 1) != 1;
+	}
+	if (!strcmp(mode, "map")) {
+		char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, open(argv[2], O_RDWR), 0);
+
+		if (p == MAP_FAILED)
+			return 1;
+		strcpy(p + 4096, "written through a mapping");
+		if (write(1, "", 1) != 1)
+			return 1;
+		for (;;)
+			pause();
+	}
 	if (!strcmp(mode, "exec")) {
 		char pid[16];
 

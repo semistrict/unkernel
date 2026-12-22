@@ -10,21 +10,23 @@
 // the program is in its initramfs.
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { createKernel } from "../js/node.ts";
+import { createKernel, FileDisk } from "../js/node.ts";
 
 const kernel = path.resolve(process.env.UNKERNEL_TEST_PROGRAMS_KERNEL ?? "vendor/build/programs.wasm");
 const skip = !existsSync(kernel) && `no ${kernel}`;
 
-/** Boot, run `prog ...args` and return the console's output. */
-async function boot(args: string, cpus: number, worker: boolean): Promise<string> {
+/** Boot, run `prog ...args` and return the console's output. `disk` is a file that is /dev/wda. */
+async function boot(args: string, cpus: number, worker: boolean, disk?: string): Promise<string> {
 	const decoder = new TextDecoder();
 	const logs: string[] = [];
 	let output = "";
 	const vm = await createKernel({
 		kernel, cpus, worker, memoryMiB: 256,
+		disks: disk ? [worker ? { kind: "file", path: disk } : new FileDisk(disk)] : [],
 		cmdline: `console=hvc0 quiet prog=${args}`,
 		log: (m) => logs.push(m),
 		onOutput: (bytes) => { output += decoder.decode(bytes, { stream: true }); },
@@ -45,8 +47,16 @@ describe("native wasm64 programs", { skip, concurrency: true }, () => {
 			const output = await boot("suite", cpus, worker);
 			const lines = output.split("\n");
 			assert.deepEqual(lines.filter((l) => l.startsWith("not ok")), [], output);
-			assert.ok(lines.filter((l) => l.startsWith("ok ")).length >= 22, output);
+			assert.ok(lines.filter((l) => l.startsWith("ok ")).length >= 23, output);
 			assert.match(output, /^init: status 0 signal 0$/m);
+		});
+		it(`keep what a running one wrote to a mapped file when the machine halts (${name})`, async (t) => {
+			const dir = mkdtempSync(path.join(tmpdir(), "programs-"));
+			t.after(() => rmSync(dir, { recursive: true }));
+			const disk = path.join(dir, "disk.img");
+			writeFileSync(disk, new Uint8Array(1 << 20));
+			assert.match(await boot("leave-mapped /dev/wda", cpus, worker, disk), /^init: status 0 signal 0$/m);
+			assert.equal(readFileSync(disk).subarray(4096, 4121).toString(), "written through a mapping");
 		});
 	}
 });
