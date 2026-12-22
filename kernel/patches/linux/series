@@ -67,3 +67,4 @@ wasm-unikernel-pin-threads-under-cow-fork.patch
 wasm-unikernel-direct-per-syscall-abi.patch
 wasm-unikernel-9p-bounce-unbuffered-io.patch
 wasm-unikernel-run-position-independent-programs-fro.patch
+wasm-unikernel-mount-directories-of-the-host.patch

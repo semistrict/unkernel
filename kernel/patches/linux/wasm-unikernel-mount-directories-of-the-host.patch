@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Tue, 22 Dec 2026 03:03:59 +0200
+Subject: [PATCH] wasm: unikernel: mount directories of the host
+
+The hosts serve them with 9P over vsock (vm.mount()), as for kw_defconfig.
+---
+ arch/wasm/configs/kw_unikernel_smp_defconfig | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/wasm/configs/kw_unikernel_smp_defconfig b/arch/wasm/configs/kw_unikernel_smp_defconfig
+index 104999d..6ab0940 100644
+--- a/arch/wasm/configs/kw_unikernel_smp_defconfig
++++ b/arch/wasm/configs/kw_unikernel_smp_defconfig
+@@ -47,6 +47,8 @@ CONFIG_NETDEVICES=y
+ CONFIG_KWNET=y
+ CONFIG_VSOCKETS=y
+ CONFIG_KWVSOCK=y
++CONFIG_NET_9P=y
++CONFIG_NET_9P_FD=y
+ CONFIG_BLOCK=y
+ CONFIG_BLK_DEV=y
+ CONFIG_BLK_DEV_KWBLK=y
+@@ -54,6 +56,7 @@ CONFIG_BLK_DEV_KWDAX=y
+ CONFIG_EXT4_FS=y
+ CONFIG_XFS_FS=y
+ CONFIG_XFS_POSIX_ACL=y
++CONFIG_9P_FS=y
+ CONFIG_KWSHM=y
+ CONFIG_TTY=y
+ # CONFIG_VT is not set
