@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Tue, 22 Dec 2026 09:28:48 +0200
+Subject: [PATCH] wasm: unikernel: memory for programs when it is fragmented
+
+exec failed with ENOMEM while most memory was free or held caches: the stack
+of a program was 1 MiB and its arguments, which takes a free block of 2 MiB,
+and the allocator does not try hard for blocks of that size. Take the
+arguments from the 1 MiB, unless they are long, and have the allocator drop
+caches and compact memory before it gives up.
+---
+ arch/wasm/kernel/uk_exec.c   | 12 +++++++++---
+ arch/wasm/kernel/unikernel.c |  4 +++-
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
+index 46cdebc..34f13ca 100644
+--- a/arch/wasm/kernel/uk_exec.c
++++ b/arch/wasm/kernel/uk_exec.c
+@@ -35,8 +35,13 @@
+ #include <asm/unikernel.h>
+ #include <asm/wasm.h>
+ 
+-/* Below the arguments. Wasm keeps return addresses and most locals elsewhere. */
++/*
++ * With the arguments, below which there is always UK_STACK_MIN. Wasm keeps
++ * return addresses and most locals elsewhere. It is one piece of memory, so a
++ * page more than a power of two would be much harder to get.
++ */
+ #define UK_STACK_SIZE	SZ_1M
++#define UK_STACK_MIN	SZ_512K
+ 
+ #define UK_LOAD_CHUNK	SZ_256K
+ 
+@@ -173,8 +178,9 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
+ 	data = uk_space_alloc(&prog->space, max_t(size_t, info.mem_size, 1));
+ 	if (!data)
+ 		goto free_space;
+-	prog->stack_size = PAGE_ALIGN(UK_STACK_SIZE + uk_strings_len(bprm) +
+-				      uk_nr_words(bprm) * sizeof(long));
++	prog->stack_size = max_t(size_t, UK_STACK_SIZE,
++				 PAGE_ALIGN(UK_STACK_MIN + uk_strings_len(bprm) +
++					    uk_nr_words(bprm) * sizeof(long)));
+ 	stack = uk_space_alloc(&prog->space, prog->stack_size);
+ 	if (!stack)
+ 		goto free_space;
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+index fd42841..eb8e1f9 100644
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -260,7 +260,9 @@ static void *uk_alloc_pages_raw(size_t size, bool *exact_out)
+ 	size_t max_exact = (size_t)PAGE_SIZE << MAX_PAGE_ORDER;
+ 
+ 	if (size <= max_exact) {
+-		void *p = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
++		/* No page tables here to make one of small pieces: rather drop caches and move pages. */
++		void *p = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN |
++					    __GFP_RETRY_MAYFAIL);
+ 		if (p) {
+ 			*exact_out = true;
+ 			return p;
