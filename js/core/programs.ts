@@ -49,6 +49,7 @@ const ENTRY = "_rk_start";
 const RELOCATE = "__wasm_apply_data_relocs";
 /** Software-MMU program marker and deferred init / private-table trampolines (rekernel's wasm_mmu.zig). */
 const MMU_SECTION = "rekernel.mmu";
+const MMU_ABI_VERSION = 2;
 const MMU_INIT_DATA = "__rk_init_data";
 const MMU_CALL_CLONE = "_rk_call_clone";
 const MMU_CALL_SIGHANDLER = "_rk_call_sighandler";
@@ -453,7 +454,14 @@ export class ProgramHost {
 			const section = WebAssembly.Module.customSections(module, "dylink.0")[0];
 			const layout = section && parseDylink(new Uint8Array(section));
 			if (!layout) throw new Error("it is not position-independent");
-			const mmu = WebAssembly.Module.customSections(module, MMU_SECTION).length > 0;
+			const mmuSecs = WebAssembly.Module.customSections(module, MMU_SECTION);
+			const mmu = mmuSecs.length > 0;
+			if (mmu) {
+				const ver = new Uint8Array(mmuSecs[0]!)[0] ?? 0;
+				if (ver !== MMU_ABI_VERSION) {
+					throw new Error(`unsupported MMU ABI version ${ver} (expected ${MMU_ABI_VERSION})`);
+				}
+			}
 			const missing = missingSymbols(module, layout, (name) => name in this.#env! || name === "__memory_base" || name === "__table_base" || (mmu && name === "pt"));
 			const exports = WebAssembly.Module.exports(module);
 			if (!exports.some((x) => x.name === ENTRY)) throw new Error(`it has no ${ENTRY}`);

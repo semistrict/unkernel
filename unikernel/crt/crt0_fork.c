@@ -36,17 +36,27 @@ ASYNCIFY("stop_rewind") extern void asyncify_stop_rewind(void);
 extern long kw_uk_fork_stack(void);
 extern long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
 			int *ptid, void *tls, int *ctid);
+extern long kw_sys_sched_yield(void);
 extern void __uk_run_program(long *sp);
 
 /* Of the stack: at least so much for the saved locals, and so much between them and what is in use. */
-#define MIN_SAVED	65536
+#define MIN_SAVED	16384
 #define GAP		4096
 
+struct thread_ctx {
+	int (*fn)(void *);
+	void *arg;
+};
+
+static volatile int fork_lock;
+static void *fork_owner_sp;
 static struct call_stack saved;
+static bool unwinding;
 static bool rewinding;
 static long pid;
 
 static int resume(void *);
+static int thread_resume(void *);
 
 __asm__(".globaltype __stack_pointer, i64");
 
@@ -61,11 +71,12 @@ static inline void *stack_pointer(void)
 /* The program unwound to its caller here. */
 static inline void clone_program(void)
 {
+	unwinding = false;
 	asyncify_stop_unwind();
 	pid = kw_uk_clone(resume, stack_pointer(), SIGCHLD, NULL, NULL, NULL, NULL);
 }
 
-static void go_on(void)
+static inline __attribute__((always_inline)) void go_on(void)
 {
 	for (;;) {
 		rewinding = true;
@@ -75,7 +86,7 @@ static void go_on(void)
 	}
 }
 
-/* The child begins here. */
+/* The child begins here (main thread fork). */
 static int resume(void *unused)
 {
 	(void)unused;
@@ -93,23 +104,86 @@ long _rk_start(long *sp)
 	return 0;
 }
 
+static inline __attribute__((always_inline)) int thread_go_on(struct thread_ctx *tctx)
+{
+	int r;
+
+	for (;;) {
+		rewinding = true;
+		asyncify_start_rewind(&saved);
+		r = tctx->fn(tctx->arg);
+		if (!unwinding)
+			return r;
+		unwinding = false;
+		asyncify_stop_unwind();
+		pid = kw_uk_clone(thread_resume, stack_pointer(), SIGCHLD, tctx, NULL, NULL, NULL);
+	}
+}
+
+/* The child begins here (pthread fork). */
+static int thread_resume(void *p)
+{
+	pid = 0;
+	return thread_go_on((struct thread_ctx *)p);
+}
+
+/* Entry trampoline for CLONE_THREAD threads so pthreads can call fork(). */
+static int thread_start(void *p)
+{
+	struct thread_ctx *tctx = (struct thread_ctx *)p;
+	int r;
+
+	r = tctx->fn(tctx->arg);
+	if (!unwinding)
+		return r;
+	unwinding = false;
+	asyncify_stop_unwind();
+	pid = kw_uk_clone(thread_resume, stack_pointer(), SIGCHLD, tctx, NULL, NULL, NULL);
+	return thread_go_on(tctx);
+}
+
+/* Called from musl's __clone() (weak hook) for CLONE_THREAD threads. */
+int __uk_clone_fork_wrap(int (*fn)(void *), void *stack, int flags, void *arg,
+			 int *ptid, void *tls, int *ctid)
+{
+	unsigned long top = ((unsigned long)stack - sizeof(struct thread_ctx)) & ~15UL;
+	struct thread_ctx *tctx = (struct thread_ctx *)top;
+
+	tctx->fn = fn;
+	tctx->arg = arg;
+	return (int)kw_uk_clone(thread_start, (void *)top, flags, tctx, ptid, tls, ctid);
+}
+
 /* What _Fork() calls, with all signals blocked, in the place of libc.a's. */
 long __uk_fork(void)
 {
+	void *sp = stack_pointer();
 	long stack;
 
-	if (rewinding) {
+	if (rewinding && sp == fork_owner_sp) {
+		long ret = pid;
+
 		rewinding = false;
+		fork_owner_sp = NULL;
 		asyncify_stop_rewind();
-		return pid;
+		__sync_lock_release(&fork_lock);
+		return ret;
 	}
+	while (__sync_lock_test_and_set(&fork_lock, 1))
+		kw_sys_sched_yield();
 	stack = kw_uk_fork_stack();
-	if (stack < 0)
+	if (stack < 0) {
+		__sync_lock_release(&fork_lock);
 		return stack;
+	}
 	saved.pos = (char *)stack;
-	saved.end = (char *)stack_pointer() - GAP;
-	if (saved.end - saved.pos < MIN_SAVED)
+	saved.end = (char *)sp - GAP;
+	if (saved.end - saved.pos < MIN_SAVED) {
+		__sync_lock_release(&fork_lock);
 		return -ENOMEM;
+	}
+	fork_owner_sp = sp;
+	unwinding = true;
 	asyncify_start_unwind(&saved);
 	return 0;
 }

@@ -604,6 +604,134 @@ static int test_restart_then_trap(void)
 	return 0;
 }
 
+/* 13. True SMP fork(): children spread across online CPUs and grandchildren work from secondary CPUs. */
+static int test_smp_fork(void)
+{
+	long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+	const int nchildren = 8;
+	int pipes[8][2];
+	pid_t pids[8];
+
+	for (int i = 0; i < nchildren; i++)
+		CHECK(!pipe(pipes[i]));
+
+	for (int i = 0; i < nchildren; i++) {
+		pids[i] = fork();
+		CHECK(pids[i] >= 0);
+		if (!pids[i]) {
+			unsigned int cpu = 0, node = 0;
+			int gc_cpu = -1;
+
+			/* Burn a little CPU so multiple children run concurrently across vCPUs. */
+			volatile unsigned long acc = 0;
+			for (unsigned long k = 0; k < 200000; k++)
+				acc += k ^ (unsigned long)i;
+			CHILD_CHECK(syscall(SYS_getcpu, &cpu, &node, NULL) == 0);
+
+			/* Fork a grandchild from this child (which may be on a secondary CPU!). */
+			int gp[2];
+			CHILD_CHECK(!pipe(gp));
+			pid_t gc = fork();
+			CHILD_CHECK(gc >= 0);
+			if (!gc) {
+				unsigned int gcpu = 0;
+				CHILD_CHECK(syscall(SYS_getcpu, &gcpu, NULL, NULL) == 0);
+				int v = (int)gcpu;
+				CHILD_CHECK(write(gp[1], &v, sizeof(v)) == (ssize_t)sizeof(v));
+				_exit(0);
+			}
+			CHILD_CHECK(read(gp[0], &gc_cpu, sizeof(gc_cpu)) == (ssize_t)sizeof(gc_cpu));
+			CHILD_CHECK(status_of(gc) == 0 && gc_cpu >= 0);
+			close(gp[0]);
+			close(gp[1]);
+
+			int out[2] = { (int)cpu, gc_cpu };
+			CHILD_CHECK(write(pipes[i][1], out, sizeof(out)) == (ssize_t)sizeof(out));
+			_exit((int)(acc & 0));
+		}
+	}
+
+	unsigned int cpu_mask = 0;
+	for (int i = 0; i < nchildren; i++) {
+		int out[2] = { -1, -1 };
+		CHECK(read(pipes[i][0], out, sizeof(out)) == (ssize_t)sizeof(out));
+		CHECK(status_of(pids[i]) == 0);
+		CHECK(out[0] >= 0 && out[0] < 32 && out[1] >= 0 && out[1] < 32);
+		cpu_mask |= (1U << out[0]) | (1U << out[1]);
+		close(pipes[i][0]);
+		close(pipes[i][1]);
+	}
+	int distinct = __builtin_popcount(cpu_mask);
+	if (ncpus >= 2)
+		CHECK(distinct >= 2);
+	return 0;
+}
+
+/* 14. fork() from pthreads (including concurrent pthread fork() and child re-forking). */
+static void *pthread_fork_worker(void *arg)
+{
+	int id = (int)(intptr_t)arg;
+	volatile int local_val = 700 + id;
+	int p[2];
+
+	if (pipe(p) != 0)
+		return (void *)(intptr_t)-1;
+	tls_var = 5000 + id;
+
+	pid_t pid = fork();
+	if (pid < 0)
+		return (void *)(intptr_t)-2;
+	if (!pid) {
+		/* Verify thread-local and stack isolation in forked child. */
+		if (local_val != 700 + id || tls_var != 5000 + id)
+			_exit(11);
+		local_val = 9999;
+		/* Fork a second time from the child that was forked from a pthread! */
+		pid_t gc = fork();
+		if (gc < 0)
+			_exit(12);
+		if (!gc) {
+			if (local_val != 9999)
+				_exit(13);
+			_exit(30 + id);
+		}
+		int gst = status_of(gc);
+		if (gst != ((30 + id) << 8))
+			_exit(14);
+		int msg = 400 + id;
+		if (write(p[1], &msg, sizeof(msg)) != (ssize_t)sizeof(msg))
+			_exit(15);
+		_exit(20 + id);
+	}
+
+	int got = 0;
+	if (read(p[0], &got, sizeof(got)) != (ssize_t)sizeof(got))
+		return (void *)(intptr_t)-3;
+	int st = status_of(pid);
+	close(p[0]);
+	close(p[1]);
+	if (st != ((20 + id) << 8) || got != 400 + id)
+		return (void *)(intptr_t)-4;
+	if (local_val != 700 + id || tls_var != 5000 + id)
+		return (void *)(intptr_t)-5;
+	return (void *)(intptr_t)(100 + id);
+}
+
+static int test_pthread_fork(void)
+{
+	pthread_t th[2];
+	void *ret;
+
+	for (int i = 0; i < 2; i++)
+		CHECK(pthread_create(&th[i], NULL, pthread_fork_worker, (void *)(intptr_t)(i + 1)) == 0);
+	for (int i = 0; i < 2; i++) {
+		CHECK(pthread_join(th[i], &ret) == 0);
+		CHECK((intptr_t)ret == 100 + i + 1);
+	}
+	CHECK(tls_var == 77);
+	return 0;
+}
+
 static const struct {
 	const char *name;
 	int (*fn)(void);
@@ -620,6 +748,8 @@ static const struct {
 	{ "restart_then_trap", test_restart_then_trap },
 	{ "threads", test_threads },
 	{ "generations_and_orphan", test_generations_and_orphan },
+	{ "smp_fork", test_smp_fork },
+	{ "pthread_fork", test_pthread_fork },
 };
 
 int main(int argc, char **argv)
