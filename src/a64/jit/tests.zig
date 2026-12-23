@@ -33,8 +33,19 @@ pub const Hook = struct {
     /// Called after every compile (after the above), with the compile's
     /// number (1, 2, ...): a family test's own stand-in for another CPU.
     call: ?*const fn (n: u32) void = null,
+    /// The host refuses this compile request (1, 2, ...; 0: none), as
+    /// js/core/jit.ts does while too many freed modules are uncollected.
+    refuse: u32 = 0,
+    requests: u32 = 0,
 };
 pub var hook: Hook = .{};
+
+/// The JIT host calls `kwemu_test_compile_refuse` before every compile:
+/// whether to refuse it.
+pub fn compileRefuse() bool {
+    hook.requests += 1;
+    return hook.requests == hook.refuse;
+}
 
 pub fn compileHook() void {
     hook.compiles += 1;
@@ -152,6 +163,609 @@ test "a64 jit: double FMLA and FMLS fuse with IXC set without host FMA" {
             }
         }
     }
+}
+
+/// FP ops behind a member's FP entry check (emit.zig `fpEntry`), double and
+/// single (S registers read the low halves of D1..D4).
+const fp_checked_words = [_]u32{
+    0x1e62_2820, // fadd d0, d1, d2
+    0x1e64_0803, // fmul d3, d0, d4
+    0x1e66_1865, // fdiv d5, d3, d6
+    0x1e61_c0a7, // fsqrt d7, d5
+    0x1e62_8828, // fnmul d8, d1, d2
+    0x1f42_0c29, // fmadd d9, d1, d2, d3
+    0x4e6c_d56a, // fadd v10.2d, v11.2d, v12.2d
+    0x6e6c_dd6d, // fmul v13.2d, v11.2d, v12.2d
+    0x1e62_3833, // fsub d19, d1, d2
+    0x1e22_2834, // fadd s20, s1, s2
+    0x1e24_0836, // fmul s22, s1, s4
+    0x1f62_8c35, // fnmsub d21, d1, d2, d3
+    0x1f02_8c37, // fmsub s23, s1, s2, s3
+    0x4eec_d578, // fsub v24.2d, v11.2d, v12.2d
+    0x6e6c_fd79, // fdiv v25.2d, v11.2d, v12.2d
+    svc,
+};
+
+fn fpCase(m: *Machine, fpsr: u32, in: [4]f64, v11: [2]f64, v12: [2]f64) void {
+    m.regs.pc = 0x10000;
+    m.regs.fpcr = 0;
+    m.regs.fpsr = fpsr;
+    for ([_]u5{ 1, 2, 4, 6 }, in) |r, x| m.regs.v[r] = @as(u64, @bitCast(x));
+    m.regs.v[11] = @bitCast(v11);
+    m.regs.v[12] = @bitCast(v12);
+}
+
+test "a64 jit: FP entry checks at levels 0, 1 and 2 match the interpreter; failing modules fall back" {
+    const nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_1234));
+    const inputs = [_]struct { in: [4]f64, v11: [2]f64, v12: [2]f64 }{
+        .{ .in = .{ 1.5, 2.25, 3.0, 0.75 }, .v11 = .{ 1.5, -2.0 }, .v12 = .{ 0.25, 8.0 } }, // in range
+        .{ .in = .{ 0.0, -0.0, 3.0, 0.75 }, .v11 = .{ 0.0, -0.0 }, .v12 = .{ -0.0, 5.0 } }, // exact zeros
+        .{ .in = .{ 1e308, 1e308, 3.0, 0.0 }, .v11 = .{ 1e308, 1.0 }, .v12 = .{ 1e308, 1.0 } }, // overflow, x / 0
+        .{ .in = .{ nan, 1.0, 3.0, 0.75 }, .v11 = .{ 1.0, nan }, .v12 = .{ 2.0, 3.0 } }, // NaN, also in lane 1
+        .{ .in = .{ 1e-300, 1.0, 1e-300, 0.75 }, .v11 = .{ 1e-300, 1.0 }, .v12 = .{ 1e-10, 1.0 } }, // subnormal results
+    };
+    for ([_]u32{ 0, c.FPSR_IXC, c.FPSR_CUMULATIVE }) |fpsr| {
+        for (inputs) |x| {
+            var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| m.code(0x10000, &fp_checked_words);
+            for (0..3) |_| {
+                for (&ms) |*m| fpCase(m, fpsr, x.in, x.v11, x.v12);
+                const et = ms[0].run(100);
+                const er = ms[1].runRef(100);
+                try t.expectEqual(er, et);
+                try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            }
+        }
+    }
+    if (!jc.enabled or !jc.simd_ok) return;
+    // Overflow at level 1 fails a per-op test on every pass: after
+    // fp_miss_limit of them the module is freed and its block compiled again
+    // one level lower.
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &fp_checked_words);
+    for (0..2 * jc.fp_miss_limit) |_| {
+        fpCase(&m, c.FPSR_IXC, inputs[2].in, inputs[2].v11, inputs[2].v12);
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    }
+    try t.expectEqual(@as(u8, 0), jc.fpCap(m.cpu, 0x10000));
+    try t.expect(jitStats(&m).frees >= 1);
+}
+
+test "a64 jit: failed FP entry checks and zero results of non-zero operands hand back at level 1" {
+    const inf = std.math.inf(f64);
+    const Case = struct { in: [4]f64, v11: [2]f64, v12: [2]f64 };
+    const fine: Case = .{ .in = .{ 1.5, 2.25, 3.0, 0.75 }, .v11 = .{ 1.5, -2.0 }, .v12 = .{ 0.25, 8.0 } };
+    // Compiled at level 1, then entered with FPSR cleared, RMode not
+    // nearest, or FZ set.
+    const states = [_]struct { fpcr: u32, fpsr: u32 }{
+        .{ .fpcr = 0, .fpsr = 0 },
+        .{ .fpcr = 2 << c.FPCR_RMODE_SHIFT, .fpsr = c.FPSR_IXC },
+        .{ .fpcr = c.FPCR_FZ, .fpsr = c.FPSR_IXC },
+    };
+    for (states) |st| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &fp_checked_words);
+        for (0..3) |pass| {
+            for (&ms) |*m| {
+                fpCase(m, c.FPSR_IXC, fine.in, fine.v11, fine.v12);
+                if (pass > 0) {
+                    m.regs.fpcr = st.fpcr;
+                    m.regs.fpsr = st.fpsr;
+                }
+            }
+            try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        }
+        if (jc.enabled and jc.simd_ok) try t.expect(jitStats(&ms[0]).handbacks >= 1);
+    }
+    // Zeros that are not exact or whose exactness the result test cannot
+    // see: products that underflow, and a quotient by an infinity.
+    const zeros = [_]Case{
+        .{ .in = .{ 1e-200, 0.0, 1e-200, 3.0 }, .v11 = .{ 1e-200, 1.0 }, .v12 = .{ 1e-200, 1.0 } },
+        .{ .in = .{ 1.0, 0.0, 2.0, inf }, .v11 = .{ 1.0, 2.0 }, .v12 = .{ 3.0, 4.0 } },
+    };
+    for (zeros) |x| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &fp_checked_words);
+        for (0..3) |_| {
+            for (&ms) |*m| fpCase(m, c.FPSR_IXC, x.in, x.v11, x.v12);
+            try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        }
+        if (jc.enabled and jc.simd_ok) try t.expect(jitStats(&ms[0]).handbacks >= 1);
+    }
+    // The scalar ops in range, a .2d op failing its own test: a NaN in lane
+    // 1 (both levels), an overflow (level 1 only).
+    const nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_1234));
+    const vec_cases = [_]struct { fpsr: u32, v11: [2]f64, v12: [2]f64, handback: bool }{
+        .{ .fpsr = c.FPSR_IXC, .v11 = .{ 1.0, nan }, .v12 = .{ 2.0, 3.0 }, .handback = true },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .v11 = .{ 1.0, nan }, .v12 = .{ 2.0, 3.0 }, .handback = true },
+        .{ .fpsr = c.FPSR_IXC, .v11 = .{ 1e308, 1.0 }, .v12 = .{ 1e308, 1.0 }, .handback = true },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .v11 = .{ 1e308, 1.0 }, .v12 = .{ 1e308, 1.0 }, .handback = false },
+    };
+    for (vec_cases) |x| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &fp_checked_words);
+        for (0..3) |_| {
+            for (&ms) |*m| fpCase(m, x.fpsr, fine.in, x.v11, x.v12);
+            try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        }
+        if (jc.enabled and jc.simd_ok) {
+            const st = jitStats(&ms[0]);
+            try t.expectEqual(@as(u8, if (x.fpsr == c.FPSR_IXC) 1 else 2), st.fp_emit_level);
+            if (x.handback) try t.expect(st.handbacks >= 1) else try t.expectEqual(@as(u64, 0), st.handbacks);
+        }
+    }
+}
+
+test "a64 jit: FP levels: MSR FPCR/FPSR keep a module at level 0, failing modules step down 2, 1, 0" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // msr fpcr, x0; msr fpsr, x0
+    for ([_]u32{ 0xd51b_4400, 0xd51b_4420 }) |msr| {
+        var m = try Machine.init(t.allocator); // sets jc.simd_ok
+        defer m.deinit();
+        if (!jc.simd_ok) return error.SkipZigTest;
+        m.code(0x10000, &.{ 0x1e62_2820, msr, svc }); // fadd d0, d1, d2
+        m.regs.x[0] = if (msr == 0xd51b_4420) c.FPSR_CUMULATIVE else 0;
+        m.regs.fpsr = c.FPSR_CUMULATIVE;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(@as(u8, 0), jitStats(&m).fp_emit_level);
+    }
+    // NaN results fail the checks at level 2 and at level 1.
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &fp_checked_words);
+    const nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_1234));
+    for (0..4 * jc.fp_miss_limit) |_| {
+        fpCase(&m, c.FPSR_CUMULATIVE, .{ nan, 1.0, 3.0, 0.75 }, .{ 1.0, 2.0 }, .{ 2.0, 3.0 });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    }
+    try t.expectEqual(@as(u8, 0), jc.fpCap(m.cpu, 0x10000));
+    try t.expect(jitStats(&m).frees >= 2);
+}
+
+/// Runs `words` from 0x10000 on the JIT and on the reference three times
+/// with FPCR 0, `fpsr` and V registers from `setV`; the module must have been
+/// compiled at FP level `level`, and `handback` says whether any op was
+/// handed back.
+fn fpLevelCase(words: []const u32, fpsr: u32, level: u8, handback: bool, setV: *const fn (*Machine) void) !void {
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| m.code(0x10000, words);
+    for (0..3) |pass| {
+        for (&ms) |*m| {
+            m.regs.pc = 0x10000;
+            m.regs.fpcr = 0;
+            m.regs.fpsr = fpsr;
+            setV(m);
+        }
+        try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        if (jc.enabled and pass == 0 and jc.simd_ok) try t.expectEqual(level, jitStats(&ms[0]).fp_emit_level);
+    }
+    if (!jc.enabled or !jc.simd_ok or !jc.fma_ok) return;
+    const st = jitStats(&ms[0]);
+    if (handback) try t.expect(st.handbacks >= 1) else try t.expectEqual(@as(u64, 0), st.handbacks);
+}
+
+fn splat4(x: f32) u128 {
+    return @bitCast([4]f32{ x, x, x, x });
+}
+
+fn splat2(x: f64) u128 {
+    return @bitCast([2]f64{ x, x });
+}
+
+test "a64 jit: fused FMLA/FMLS behind the FP entry check match the interpreter at levels 1 and 2" {
+    const single = [_]u32{
+        0x4e2c_cd6e, // fmla v14.4s, v11.4s, v12.4s
+        0x4eac_cd6d, // fmls v13.4s, v11.4s, v12.4s
+        0x4fac_1170, // fmla v16.4s, v11.4s, v12.s[1]
+        svc,
+    };
+    const double = [_]u32{
+        0x4fcc_196f, // fmla v15.2d, v11.2d, v12.d[1]
+        0x4eec_cd71, // fmls v17.2d, v11.2d, v12.2d
+        0x4e6c_cd72, // fmla v18.2d, v11.2d, v12.2d
+        svc,
+    };
+    const inf = std.math.inf(f64);
+    // n, m and the addend in every lane of V11, V12 and V13..V18; `l1`/`l2`:
+    // a hand-back at level 1/2.
+    const Case = struct { n: f64, m: f64, a: f64, l1: bool, l2: bool };
+    const cases = [_]Case{
+        .{ .n = 1.5, .m = 0.25, .a = 1.0, .l1 = false, .l2 = false }, // in range
+        .{ .n = -0.0, .m = 3.0, .a = 0.0, .l1 = false, .l2 = false }, // signed zeros, exact
+        .{ .n = 0.0, .m = inf, .a = 0.0, .l1 = true, .l2 = true }, // 0 x inf: a NaN
+        .{ .n = 2.0, .m = 1.0, .a = -2.0, .l1 = true, .l2 = false }, // FMLA cancels to an exact zero
+        .{ .n = 0x1p-80, .m = 0x1p-60, .a = 0.0, .l1 = true, .l2 = false }, // single: subnormal
+        .{ .n = 0x1.8p-63, .m = 0x1p-63, .a = 0.0, .l1 = true, .l2 = false }, // single: biased exponent 1
+        .{ .n = 0x1p127, .m = 1.5, .a = 0.0, .l1 = true, .l2 = false }, // single: top binade
+        .{ .n = 0x1p-80, .m = 0x1p-80, .a = 0.0, .l1 = true, .l2 = false }, // single: underflow to zero
+        .{ .n = 0x1p-530, .m = 0x1p-540, .a = 0.0, .l1 = true, .l2 = false }, // double: subnormal
+        .{ .n = 0x1.8p-511, .m = 0x1p-511, .a = 0.0, .l1 = true, .l2 = false }, // double: biased exponent 1
+        .{ .n = 0x1p1023, .m = 1.5, .a = 0.0, .l1 = true, .l2 = false }, // double: top binade
+        .{ .n = 0x1p-600, .m = 0x1p-600, .a = 0.0, .l1 = true, .l2 = false }, // double: underflow to zero
+    };
+    const S = struct {
+        var case: Case = undefined;
+        fn setSingle(m: *Machine) void {
+            m.regs.v[11] = splat4(@floatCast(case.n));
+            m.regs.v[12] = splat4(@floatCast(case.m));
+            for (13..19) |r| m.regs.v[r] = splat4(@floatCast(case.a));
+        }
+        fn setDouble(m: *Machine) void {
+            m.regs.v[11] = splat2(case.n);
+            m.regs.v[12] = splat2(case.m);
+            for (13..19) |r| m.regs.v[r] = splat2(case.a);
+        }
+    };
+    for (cases, 0..) |case, i| {
+        S.case = case;
+        // Rows 4..7 are single-only, 8..11 double-only magnitudes.
+        const in_single = i < 8;
+        const in_double = i < 4 or i >= 8;
+        if (in_single) {
+            try fpLevelCase(&single, c.FPSR_IXC, 1, case.l1, &S.setSingle);
+            try fpLevelCase(&single, c.FPSR_CUMULATIVE, 2, case.l2, &S.setSingle);
+        }
+        if (in_double) {
+            try fpLevelCase(&double, c.FPSR_IXC, 1, case.l1, &S.setDouble);
+            try fpLevelCase(&double, c.FPSR_CUMULATIVE, 2, case.l2, &S.setDouble);
+        }
+    }
+    // By element: a zero selected element beside non-zero ones, a zero
+    // addend: every result is an exact zero or in range, the zeros explained
+    // by the broadcast element only.
+    const E = struct {
+        fn setSingle(m: *Machine) void {
+            m.regs.v[11] = splat4(1.5);
+            m.regs.v[12] = @bitCast([4]f32{ 3.0, 0.0, 3.0, 3.0 });
+            for (13..19) |r| m.regs.v[r] = 0;
+        }
+        fn setDouble(m: *Machine) void {
+            m.regs.v[11] = splat2(1.5);
+            m.regs.v[12] = @bitCast([2]f64{ 3.0, 0.0 });
+            for (13..19) |r| m.regs.v[r] = 0;
+        }
+    };
+    try fpLevelCase(&single, c.FPSR_IXC, 1, false, &E.setSingle);
+    try fpLevelCase(&double, c.FPSR_IXC, 1, false, &E.setDouble);
+}
+
+test "a64 jit: an FMLA-only member gets the FP entry check: a failed check hands back, failing modules step down" {
+    if (!jc.enabled) return error.SkipZigTest;
+    {
+        var probe = try Machine.init(t.allocator); // sets jc.simd_ok, jc.fma_ok
+        probe.deinit();
+    }
+    if (!jc.simd_ok or !jc.fma_ok) return error.SkipZigTest;
+    const words = [_]u32{ 0x4e2c_cd6e, svc }; // fmla v14.4s, v11.4s, v12.4s
+    // Compiled at level 1, then entered with FPSR cleared. (One machine with
+    // compiled code at a time: they share the test host's slots.)
+    {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &words);
+        for (0..3) |pass| {
+            for (&ms) |*m| {
+                m.regs.pc = 0x10000;
+                m.regs.fpcr = 0;
+                m.regs.fpsr = if (pass == 0) c.FPSR_IXC else 0;
+                m.regs.v[11] = splat4(1.5);
+                m.regs.v[12] = splat4(2.0);
+                m.regs.v[14] = splat4(1.0);
+            }
+            try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        }
+        try t.expect(jitStats(&ms[0]).handbacks >= 1);
+    }
+    // A NaN lane fails at level 2 and at level 1: the module steps down to 0.
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &words);
+    for (0..4 * jc.fp_miss_limit) |_| {
+        m.regs.pc = 0x10000;
+        m.regs.fpcr = 0;
+        m.regs.fpsr = c.FPSR_CUMULATIVE;
+        m.regs.v[11] = @bitCast([4]u32{ 0x3fc0_0000, 0x7fc0_1234, 0x3fc0_0000, 0x3fc0_0000 });
+        m.regs.v[12] = splat4(2.0);
+        m.regs.v[14] = splat4(1.0);
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    }
+    try t.expectEqual(@as(u8, 0), jc.fpCap(m.cpu, 0x10000));
+    try t.expect(jitStats(&m).frees >= 2);
+}
+
+test "a64 jit: a run of grouped .4s FP ops behind the FP entry check matches the interpreter" {
+    const words = [_]u32{
+        0x4e23_d441, // fadd v1.4s, v2.4s, v3.4s
+        0x4e23_cc44, // fmla v4.4s, v2.4s, v3.4s
+        0x4ea3_d445, // fsub v5.4s, v2.4s, v3.4s
+        svc,
+    };
+    const S = struct {
+        var lane1: f32 = 0;
+        fn set(m: *Machine) void {
+            m.regs.v[2] = @bitCast([4]f32{ 1.5, -2.0, 3.25, 0.0 });
+            m.regs.v[3] = @bitCast([4]f32{ 0.5, lane1, -1.0, 0.0 });
+            m.regs.v[4] = splat4(1.0);
+        }
+    };
+    // In range; then an input outside the run's range and an FMLA
+    // overflow in lane 1, which hands back at level 1 only.
+    for ([_]f32{ 4.0, 0x1p127 * 1.9 }, [_]bool{ false, true }) |x, overflow| {
+        S.lane1 = x;
+        try fpLevelCase(&words, c.FPSR_IXC, 1, overflow, &S.set);
+        try fpLevelCase(&words, c.FPSR_CUMULATIVE, 2, false, &S.set);
+    }
+}
+
+test "a64 jit: .4s and by-element FP ops behind the FP entry check match the interpreter at levels 1 and 2" {
+    // No three groupable ops in a row (vec.zig `emitFpRun`): each op takes
+    // its own checked form.
+    const sum = [_]u32{
+        0x4e2c_d56e, // fadd v14.4s, v11.4s, v12.4s
+        0x4eac_d570, // fsub v16.4s, v11.4s, v12.4s
+        svc,
+    };
+    const mul = [_]u32{
+        0x6e2c_dd6f, // fmul v15.4s, v11.4s, v12.4s
+        0x4fac_916d, // fmul v13.4s, v11.4s, v12.s[1]
+        svc,
+    };
+    const mulx = [_]u32{
+        0x4e2c_dd72, // fmulx v18.4s, v11.4s, v12.4s
+        0x6fac_916e, // fmulx v14.4s, v11.4s, v12.s[1]
+        svc,
+    };
+    const div = [_]u32{ 0x6e2c_fd71, svc }; // fdiv v17.4s, v11.4s, v12.4s
+    const mul_d = [_]u32{
+        0x4fcc_996f, // fmul v15.2d, v11.2d, v12.d[1]
+        0x6fcc_9970, // fmulx v16.2d, v11.2d, v12.d[1]
+        svc,
+    };
+    if (jc.enabled) {
+        var probe = try Machine.init(t.allocator); // sets jc.simd_ok
+        probe.deinit();
+        if (jc.simd_ok) {
+            const vec = @import("vec.zig");
+            for ([_][]const u32{ &sum, &mul, &mulx, &div, &mul_d }) |words| for (words[0 .. words.len - 1]) |w|
+                try t.expect(vec.fpCheckable(vec.decode(w) orelse return error.TestUnexpectedResult));
+            // Q = 0 keeps its own guard: fmul v15.2s, v11.2s, v12.2s
+            try t.expect(!vec.fpCheckable(vec.decode(0x2e2c_dd6f) orelse return error.TestUnexpectedResult));
+        }
+    }
+    const inf = std.math.inf(f64);
+    const S = struct {
+        var n: f64 = 0;
+        var m: f64 = 0;
+        // Lane 1 holds the case, the other lanes are in range for every op.
+        fn setSingle(mc: *Machine) void {
+            mc.regs.v[11] = @bitCast([4]f32{ 1.5, @floatCast(n), 1.5, 3.0 });
+            mc.regs.v[12] = @bitCast([4]f32{ 0.25, @floatCast(m), 0.25, 5.0 });
+        }
+        fn setDouble(mc: *Machine) void {
+            mc.regs.v[11] = @bitCast([2]f64{ 1.5, n });
+            mc.regs.v[12] = @bitCast([2]f64{ 0.25, m });
+        }
+    };
+    // `l1`/`l2`: a hand-back at level 1/2.
+    const Case = struct { words: []const u32, n: f64, m: f64, l1: bool, l2: bool };
+    const cases = [_]Case{
+        .{ .words = &sum, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
+        .{ .words = &sum, .n = 2.0, .m = 2.0, .l1 = false, .l2 = false }, // cancels to an exact zero
+        .{ .words = &sum, .n = -0.0, .m = 0.0, .l1 = false, .l2 = false },
+        .{ .words = &sum, .n = 0x1.8p-126, .m = 0x1p-126, .l1 = true, .l2 = false }, // fsub: subnormal
+        .{ .words = &sum, .n = 0x1.8p127, .m = 0x1p127, .l1 = true, .l2 = false }, // fadd overflows
+        .{ .words = &sum, .n = inf, .m = inf, .l1 = true, .l2 = true }, // fsub: a NaN
+        .{ .words = &mul, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
+        .{ .words = &mul, .n = -0.0, .m = 3.0, .l1 = false, .l2 = false }, // a zero factor in Vn
+        .{ .words = &mul, .n = 3.0, .m = 0.0, .l1 = false, .l2 = false }, // in Vm, and the selected element
+        .{ .words = &mul, .n = 0x1p-80, .m = 0x1p-60, .l1 = true, .l2 = false }, // subnormal
+        .{ .words = &mul, .n = 0x1.8p-63, .m = 0x1p-63, .l1 = true, .l2 = false }, // biased exponent 1
+        .{ .words = &mul, .n = 0x1p-80, .m = 0x1p-80, .l1 = true, .l2 = false }, // underflows to zero
+        .{ .words = &mul, .n = 0x1p127, .m = 1.5, .l1 = true, .l2 = false }, // top binade
+        .{ .words = &mul, .n = 0.0, .m = inf, .l1 = true, .l2 = true }, // a NaN
+        .{ .words = &mulx, .n = 1.5, .m = 0.0, .l1 = false, .l2 = false },
+        .{ .words = &mulx, .n = 0.0, .m = inf, .l1 = true, .l2 = true }, // FMULX: 2.0
+        .{ .words = &div, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
+        .{ .words = &div, .n = -0.0, .m = 3.0, .l1 = false, .l2 = false }, // an exact zero quotient
+        .{ .words = &div, .n = 1.0, .m = inf, .l1 = true, .l2 = false }, // a zero the result test cannot explain
+        .{ .words = &div, .n = 1.0, .m = 0.0, .l1 = true, .l2 = false }, // x / 0
+        .{ .words = &div, .n = 0.0, .m = 0.0, .l1 = true, .l2 = true }, // a NaN
+    };
+    for (cases) |x| {
+        S.n = x.n;
+        S.m = x.m;
+        try fpLevelCase(x.words, c.FPSR_IXC, 1, x.l1, &S.setSingle);
+        try fpLevelCase(x.words, c.FPSR_CUMULATIVE, 2, x.l2, &S.setSingle);
+    }
+    const double = [_]Case{
+        .{ .words = &mul_d, .n = 1.5, .m = 0.25, .l1 = false, .l2 = false },
+        .{ .words = &mul_d, .n = 2.0, .m = -0.0, .l1 = false, .l2 = false },
+        .{ .words = &mul_d, .n = 0x1p-600, .m = 0x1p-600, .l1 = true, .l2 = false }, // underflows to zero
+        .{ .words = &mul_d, .n = 0.0, .m = inf, .l1 = true, .l2 = true },
+    };
+    for (double) |x| {
+        S.n = x.n;
+        S.m = x.m;
+        try fpLevelCase(x.words, c.FPSR_IXC, 1, x.l1, &S.setDouble);
+        try fpLevelCase(x.words, c.FPSR_CUMULATIVE, 2, x.l2, &S.setDouble);
+    }
+}
+
+/// Bytes of the modules `m`'s CPU has installed.
+fn moduleBytes(m: *Machine) u64 {
+    var n: u64 = 0;
+    for (jc.pool(m.cpu)) |e| n += if (e.owner != 0) e.size else 0;
+    return n;
+}
+
+test "a64 jit: scalar FP ops behind the FP entry check emit only their result test" {
+    if (!jc.enabled) return error.SkipZigTest;
+    {
+        var probe = try Machine.init(t.allocator); // sets jc.simd_ok
+        probe.deinit();
+    }
+    if (!jc.simd_ok) return error.SkipZigTest;
+    // Scalar FADD to FSQRT run in the V registers (fpDomain): at level 0
+    // each keeps FPCR/FPSR in its guard and an inline cold path (TwoSum,
+    // the exact product, the interpreter call); behind the entry check only
+    // the result test and a hand-back remain.
+    const words = [_]u32{
+        0x1e62_2820, // fadd d0, d1, d2
+        0x1e62_3823, // fsub d3, d1, d2
+        0x1e62_0824, // fmul d4, d1, d2
+        0x1e62_8825, // fnmul d5, d1, d2
+        0x1e62_1826, // fdiv d6, d1, d2
+        0x1e61_c027, // fsqrt d7, d1
+        0x1e2d_2988, // fadd s8, s12, s13
+        0x1e2d_0989, // fmul s9, s12, s13
+        0x1e2d_198a, // fdiv s10, s12, s13
+        0x1e21_c18b, // fsqrt s11, s12
+        svc,
+    };
+    var bytes: [3]u64 = undefined;
+    for ([_]u32{ 0, c.FPSR_IXC, c.FPSR_CUMULATIVE }, 0..) |fpsr, level| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &words);
+            m.regs.fpsr = fpsr;
+            m.regs.v[1] = @as(u64, @bitCast(@as(f64, 1.75)));
+            m.regs.v[2] = @as(u64, @bitCast(@as(f64, 0.375)));
+            m.regs.v[12] = @as(u32, @bitCast(@as(f32, 1.75)));
+            m.regs.v[13] = @as(u32, @bitCast(@as(f32, 0.375)));
+        }
+        try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        const st = jitStats(&ms[0]);
+        try t.expectEqual(@as(u8, @intCast(level)), st.fp_emit_level);
+        try t.expectEqual(@as(u64, 0), st.handbacks);
+        bytes[level] = moduleBytes(&ms[0]);
+    }
+    // 2026-12-17: 4001, 1482 and 1043 bytes at levels 0, 1 and 2 (4345,
+    // 1826 and 1387 with chaining). Ops that kept their level 0 guard and
+    // cold path behind the entry check would leave level 1 near level 0.
+    try t.expect(bytes[1] + 100 * words.len < bytes[0]);
+    try t.expect(bytes[2] + 100 * words.len < bytes[0]);
+}
+
+test "a64 jit: FMULX .2d behind the FP entry check hands 0 x inf back; FRECPS, FRSQRTS keep their own guard" {
+    // fmulx .2d shares FMUL's x = 2 (vec.zig threeSameFp) and so its checked
+    // form; FRECPS and FRSQRTS (x = 5, 6) are not checked.
+    const fmulx: u32 = 0x4e65_dc83; // fmulx v3.2d, v4.2d, v5.2d
+    const frecps: u32 = 0x4e65_fc86; // frecps v6.2d, v4.2d, v5.2d
+    const frsqrts: u32 = 0x4ee5_fc87; // frsqrts v7.2d, v4.2d, v5.2d
+    if (jc.enabled) {
+        var probe = try Machine.init(t.allocator); // sets jc.simd_ok, jc.fma_ok
+        probe.deinit();
+        if (jc.simd_ok) {
+            const vec = @import("vec.zig");
+            try t.expect(vec.fpCheckable(vec.decode(fmulx) orelse return error.TestUnexpectedResult));
+            if (vec.decode(frecps)) |v| try t.expect(!vec.fpCheckable(v));
+            if (vec.decode(frsqrts)) |v| try t.expect(!vec.fpCheckable(v));
+        }
+    }
+    const words = [_]u32{ 0x1e62_2820, fmulx, frecps, frsqrts, svc }; // fadd d0, d1, d2 first
+    const inf = std.math.inf(f64);
+    const S = struct {
+        var n: [2]f64 = undefined;
+        var m: [2]f64 = undefined;
+        fn set(mc: *Machine) void {
+            mc.regs.v[1] = @as(u64, @bitCast(@as(f64, 1.5)));
+            mc.regs.v[2] = @as(u64, @bitCast(@as(f64, 2.25)));
+            mc.regs.v[4] = @bitCast(n);
+            mc.regs.v[5] = @bitCast(m);
+        }
+    };
+    const cases = [_]struct { n: [2]f64, m: [2]f64, handback: bool }{
+        .{ .n = .{ 1.5, -3.0 }, .m = .{ 0.25, 0.75 }, .handback = false },
+        .{ .n = .{ 0.0, 2.0 }, .m = .{ 5.0, -0.0 }, .handback = false }, // exact zeros
+        .{ .n = .{ 0.0, inf }, .m = .{ inf, -0.0 }, .handback = true }, // FMULX: +-2.0
+        .{ .n = .{ -0.0, 1.0 }, .m = .{ -inf, 1.0 }, .handback = true },
+    };
+    for (cases) |x| {
+        S.n = x.n;
+        S.m = x.m;
+        try fpLevelCase(&words, c.FPSR_IXC, 1, x.handback, &S.set);
+        try fpLevelCase(&words, c.FPSR_CUMULATIVE, 2, x.handback, &S.set);
+    }
+}
+
+test "a64 jit: FP entry checks across calls that write FPCR and FPSR (chained modules, region loops)" {
+    // A loop whose checked FP ops sit before and after a call into another
+    // page that runs MSR FPCR and MSR FPSR with values the loop toggles: the
+    // return enters the caller's module again (from run, or chained), whose
+    // members must check FPCR and FPSR afresh.
+    const loop = [_]u32{
+        0x1e61_2800, // fadd d0, d0, d1
+        0x9400_03ff, // bl 0x11000
+        0x1e62_2800, // fadd d0, d0, d2
+        0x1e61_0803, // fmul d3, d0, d1
+        0x1f41_1004, // fmadd d4, d0, d1, d4
+        0x4e61_d4a5, // fadd v5.2d, v5.2d, v1.2d
+        0xca06_0042, // eor x2, x2, x6
+        0xca08_00e7, // eor x7, x7, x8
+        0xf100_04a5, // subs x5, x5, #1
+        0x54ff_fee1, // b.ne 0x10000
+        svc,
+    };
+    const callee = [_]u32{
+        0xd51b_4402, // msr fpcr, x2
+        0xd51b_4427, // msr fpsr, x7
+        0xd65f_03c0, // ret
+    };
+    // FPSR at the start, then the values toggled into FPCR (x6) and FPSR (x8).
+    const cases = [_]struct { fpsr: u32, x6: u64, x8: u64 }{
+        .{ .fpsr = c.FPSR_IXC, .x6 = 0, .x8 = 0 },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .x6 = 0, .x8 = 0 },
+        .{ .fpsr = c.FPSR_IXC, .x6 = 2 << c.FPCR_RMODE_SHIFT, .x8 = 0 },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .x6 = 3 << c.FPCR_RMODE_SHIFT, .x8 = 0 },
+        .{ .fpsr = c.FPSR_IXC, .x6 = c.FPCR_FZ, .x8 = 0 },
+        .{ .fpsr = c.FPSR_IXC, .x6 = 0, .x8 = c.FPSR_IXC },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .x6 = 0, .x8 = c.FPSR_UFC },
+        .{ .fpsr = c.FPSR_CUMULATIVE, .x6 = c.FPCR_DN, .x8 = c.FPSR_CUMULATIVE },
+    };
+    var top: u8 = 0;
+    for (cases) |x| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x11000, &callee);
+            m.code(0x10000, &loop);
+        }
+        for (0..6) |pass| {
+            for (&ms) |*m| {
+                m.regs.pc = 0x10000;
+                m.regs.fpcr = 0;
+                m.regs.fpsr = x.fpsr;
+                m.regs.x[2] = 0;
+                m.regs.x[5] = 40;
+                m.regs.x[6] = x.x6;
+                m.regs.x[7] = x.fpsr;
+                m.regs.x[8] = x.x8;
+                m.regs.v[0] = @as(u64, @bitCast(@as(f64, 0.1)));
+                m.regs.v[1] = @as(u64, @bitCast(@as(f64, 1.0 / 3.0))) | (@as(u128, @as(u64, @bitCast(@as(f64, 0x1p-1030)))) << 64);
+                m.regs.v[2] = @as(u64, @bitCast(@as(f64, 0.7 + @as(f64, @floatFromInt(pass)))));
+                m.regs.v[4] = @as(u64, @bitCast(@as(f64, 2.5)));
+                m.regs.v[5] = @bitCast([2]f64{ 1.0, 0x1p-1022 });
+            }
+            try t.expectEqual(ms[1].runRef(5000), ms[0].run(5000));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (jc.enabled) top = @max(top, jitStats(&ms[0]).fp_emit_level);
+        }
+    }
+    // The caller's modules were compiled behind entry checks.
+    if (jc.enabled and jc.simd_ok) try t.expect(top == 2);
 }
 
 test "a64 jit: vector FADDP preserves pair order and clears inactive lanes" {
@@ -469,6 +1083,43 @@ test "a64 jit: two blocks on two pages that branch to each other form a region" 
     };
 }
 
+test "a64 jit: a region whose grown module the host refuses keeps its code, closed" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(0x20000, &.{ movz_x1_5, b(0x20004, 0x10000) });
+        m.code(0x10000, &.{ movz_x0_1, movz_x2_3, b(0x10008, 0x20000) });
+        m.cpu.priv.jit.grow_threshold = 1;
+        m.cpu.priv.jit.chain = false;
+    }
+    // Requests 1 and 2 compile the two blocks, each on its page; 3 is the
+    // first region grown by the other's block.
+    hook = .{ .refuse = 3 };
+    defer hook = .{};
+    const kt = ms[0].run(10_000);
+    const kr = ms[1].runRef(10_000);
+    try t.expectEqual(kr, kt);
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    const st = jitStats(&ms[0]);
+    try t.expectEqual(@as(u64, 1), st.fails);
+    // Nothing was compiled again but the other region, grown in its turn:
+    // it freed its own old module, and nothing else was freed.
+    try t.expectEqual(@as(u32, 4), hook.requests);
+    try t.expectEqual(@as(u64, 3), st.compiles);
+    try t.expectEqual(@as(u64, 1), st.exit_grows);
+    try t.expectEqual(@as(u64, 1), st.frees);
+    for ([_]u64{ 0x10000, 0x20000 }) |pc| {
+        const set = ms[0].cpu.blockSet(pc);
+        var found = false;
+        for (ms[0].cpu.blocks()[set..][0..kwemu.block_ways]) |*x| {
+            if (x.pc == pc) found = x.jx.st >= jc.compiled;
+        }
+        try t.expect(found);
+    }
+}
+
 test "a64 jit: a flush asked for during a compile looks the block up again" {
     if (!jc.enabled) return error.SkipZigTest;
     var m = try Machine.init(t.allocator);
@@ -545,6 +1196,205 @@ test "a64 jit: nursery resets and the tenured ring keep running the right code" 
     }
 }
 
+test "a64 jit: the largest struct kw_cpu runs and compiles like the default one" {
+    // One machine at a time: the slot pool is the wasm instance's.
+    var regs: [2]mach.Regs = undefined;
+    var compiles: [2]u64 = .{ 0, 0 };
+    for ([_]usize{ kwemu.cpu_size, kwemu.cpu_size_max }, 0..) |cpu_size, i| {
+        var m = try Machine.initCpuSize(t.allocator, 2 << 20, cpu_size);
+        defer m.deinit();
+        if (cpu_size != kwemu.cpu_size) m.cpu.grow();
+        chainProgram(&m, 6);
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 30));
+        regs[i] = m.regs;
+        if (jc.enabled) compiles[i] = jitStats(&m).compiles;
+        if (cpu_size == kwemu.cpu_size) continue;
+        try t.expectEqual(@as(usize, 1 << 16), m.cpu.blocks().len);
+        if (!jc.enabled) continue;
+        try t.expectEqual(jc.npool_max, jc.pool(m.cpu).len);
+    }
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&regs[0]), std.mem.asBytes(&regs[1])));
+    try t.expectEqual(@as(u64, 6 * 19 * chain_adds), regs[1].x[3]);
+    try t.expectEqual(compiles[0], compiles[1]);
+    if (jc.enabled) try t.expect(compiles[1] > 0);
+}
+
+test "a64 jit: the last block of the largest block table is a region member like any other" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var m = try Machine.initCpuSize(t.allocator, 2 << 20, kwemu.cpu_size_max);
+    defer m.deinit();
+    m.cpu.grow();
+    const blocks = m.cpu.blocks();
+    // One block per way of the last set, each a branch in the last word of
+    // its page, in a loop that x2 counts.
+    var pcs: [kwemu.block_ways]u64 = undefined;
+    var found: usize = 0;
+    var page: u64 = 0x20;
+    while (found < pcs.len) : (page += 1) {
+        const pc = (page << 12) + 0xffc;
+        if (m.cpu.blockSet(pc) != blocks.len - kwemu.block_ways) continue;
+        pcs[found] = pc;
+        found += 1;
+    }
+    const tail = pcs[0] - 0xffc - 0x1000;
+    for (pcs, 0..) |pc, k| {
+        m.code(pc & ~@as(u64, 0xfff), &.{svc});
+        std.mem.writeInt(u32, m.at(pc)[0..4], b(pc, if (k + 1 < pcs.len) pcs[k + 1] else tail), .little);
+    }
+    const iters = 2000;
+    const add_x3_1: u32 = 0x9100_0463;
+    const subs_x2_1: u32 = 0xf100_0442;
+    m.code(tail, &.{ add_x3_1, subs_x2_1, 0x5400_0000 | ((@as(u32, @truncate((pcs[0] -% (tail + 8)) >> 2)) & 0x7ffff) << 5) | 1, svc });
+    m.regs.x[2] = iters;
+    m.regs.pc = pcs[0];
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 30));
+    try t.expectEqual(@as(u64, iters), m.regs.x[3]);
+    // Its index + 1 does not fit 16 bits.
+    const last = &blocks[blocks.len - 1];
+    try t.expect(std.mem.indexOfScalar(u64, &pcs, last.pc) != null);
+    const slot = jc.slotOf(last);
+    try t.expect(slot != 0);
+    try t.expect(std.mem.indexOfScalar(u32, &jc.pool(m.cpu)[slot - 1].members, @intCast(blocks.len)) != null);
+}
+
+/// -Dkwemu-cache-grow-after grows every cache that can after a fixed number of compiles, whatever these tests set up.
+const forced_growth = @import("kwemu_options").cache_grow_after != 0;
+
+/// A machine whose caches can grow from the default size to the largest. What
+/// they do not use yet holds a pattern: nothing may depend on what is there.
+fn growingMachine(mem: usize) !Machine {
+    const m = try Machine.initCpuSize(t.allocator, mem, kwemu.cpu_size_max);
+    const reserve: [*]u8 = @ptrCast(m.cpu);
+    @memset(reserve[kwemu.cpu_size .. kwemu.cpu_size_max - @sizeOf([kwemu.Grow.dropped_n]u32)], 0xa5);
+    return m;
+}
+
+test "a64 jit: caches that keep dropping what gets hot again grow, others stay" {
+    if (forced_growth) return error.SkipZigTest;
+    // A reserved size with the default's ring has nothing to grow for.
+    {
+        var m = try Machine.initCpuSize(t.allocator, 2 << 20, kwemu.cpu_size + (2 << 20));
+        defer m.deinit();
+        try t.expectEqual(kwemu.cpu_size + (2 << 20), m.cpu.cache_size);
+    }
+    // Rings of 512 slots (half the blocks a pass runs, so every pass compiles
+    // again what the ring dropped in the pass before) and of 65536 (all).
+    for ([_]u64{ 512, 65536 }) |ten| {
+        var ms: [2]Machine = .{ try growingMachine(2 << 20), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        const iters = 400;
+        for (&ms) |*m| {
+            chainProgram(m, iters);
+            shrinkArena(m, 600, ten);
+        }
+        try t.expectEqual(kwemu.cpu_size, ms[0].cpu.cache_size);
+        // In slices that end inside blocks: the switch comes in the middle of one.
+        while (true) {
+            const kt = ms[0].run(777);
+            const kr = ms[1].runRef(777);
+            try t.expectEqual(kr, kt);
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (kr == mach.EV_SYSCALL) break;
+        }
+        try t.expectEqual(@as(u64, iters * 19 * chain_adds), ms[0].regs.x[3]);
+        if (!jc.enabled) continue;
+        const grown = ten == 512;
+        try t.expectEqual(if (grown) kwemu.cpu_size_max else kwemu.cpu_size, ms[0].cpu.cache_size);
+        try t.expectEqual(@as(usize, if (grown) 1 << 16 else 1 << 15), ms[0].cpu.blocks().len);
+        try t.expectEqual(if (grown) jc.npool_max else jc.npool_default, jc.pool(ms[0].cpu).len);
+        try t.expect(jitStats(&ms[0]).compiles > 0);
+    }
+}
+
+test "a64 jit: a ring that drops code nobody runs again does not grow the caches" {
+    if (!jc.enabled or forced_growth) return error.SkipZigTest;
+    var m = try growingMachine(4 << 20);
+    defer m.deinit();
+    // 400 pages, each a block that runs once: two windows of drops, and
+    // nothing comes back.
+    const add_x3_1: u32 = 0x9100_0463;
+    const pages = 400;
+    for (0..pages) |p| {
+        const va = 0x100000 + p * 4096;
+        m.code(va, &.{ add_x3_1, add_x3_1, add_x3_1, if (p + 1 < pages) b(va + 12, va + 4096) else svc });
+    }
+    m.regs.pc = 0x100000;
+    shrinkArena(&m, 600, 512);
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1 << 30));
+    try t.expectEqual(@as(u64, 3 * pages), m.regs.x[3]);
+    try t.expect(jitStats(&m).compiles >= pages - 1);
+    try t.expectEqual(kwemu.cpu_size, m.cpu.cache_size);
+}
+
+test "a64 jit: growing the caches between any two slices of a run changes nothing" {
+    if (forced_growth) return error.SkipZigTest;
+    for (1..9) |grow_at| {
+        var ms: [2]Machine = .{ try growingMachine(2 << 20), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| chainProgram(m, 6);
+        var slice: usize = 0;
+        while (true) : (slice += 1) {
+            if (slice == grow_at) ms[0].cpu.grow();
+            const kt = ms[0].run(777);
+            const kr = ms[1].runRef(777);
+            try t.expectEqual(kr, kt);
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (kr == mach.EV_SYSCALL) break;
+        }
+        try t.expect(slice >= grow_at);
+        try t.expectEqual(kwemu.cpu_size_max, ms[0].cpu.cache_size);
+        try t.expectEqual(@as(u64, 6 * 19 * chain_adds), ms[0].regs.x[3]);
+        if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles > 0);
+    }
+}
+
+test "a64 jit: caches whose reserve is lent out ask for it and grow once they have it" {
+    if (!jc.enabled or forced_growth) return error.SkipZigTest;
+    var ms: [2]Machine = .{ try growingMachine(2 << 20), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    const iters = 400;
+    for (&ms) |*m| {
+        chainProgram(m, iters);
+        shrinkArena(m, 600, 512);
+    }
+    ms[0].cpu.cache_hold = 1;
+    var asked_at: ?u64 = null;
+    var compiles_at_release: ?u64 = null;
+    while (true) {
+        const kt = ms[0].run(777);
+        const kr = ms[1].runRef(777);
+        try t.expectEqual(kr, kt);
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        if (kr == mach.EV_SYSCALL) break;
+        if (compiles_at_release) |before| {
+            if (jitStats(&ms[0]).compiles > before) try t.expectEqual(kwemu.cpu_size_max, ms[0].cpu.cache_size);
+        }
+        if (ms[0].cpu.cache_hold == 0) continue;
+        // Held: nothing past the start is written, however often it asks.
+        try t.expectEqual(kwemu.cpu_size, ms[0].cpu.cache_size);
+        const reserve: [*]const u8 = @ptrCast(ms[0].cpu);
+        try t.expect(std.mem.allEqual(u8, reserve[kwemu.cpu_size .. kwemu.cpu_size_max - @sizeOf([kwemu.Grow.dropped_n]u32)], 0xa5));
+        if (ms[0].cpu.cache_ask == 0) continue;
+        asked_at = asked_at orelse ms[0].cpu.icount;
+        ms[0].cpu.cache_ask = 0;
+        // The caller frees the reserve a while after the first request. A
+        // snapshot restored right then (kw_host_reset) loses no request:
+        // the next compile that would install a module grows instead.
+        if (ms[0].cpu.icount > asked_at.? + 20 * 777) {
+            ms[0].cpu.cache_hold = 0;
+            ms[0].cpu.resetCache();
+            compiles_at_release = jitStats(&ms[0]).compiles;
+        }
+    }
+    try t.expect(asked_at != null);
+    try t.expectEqual(@as(u32, 0), ms[0].cpu.cache_hold);
+    try t.expectEqual(kwemu.cpu_size_max, ms[0].cpu.cache_size);
+    try t.expectEqual(@as(u64, iters * 19 * chain_adds), ms[0].regs.x[3]);
+}
+
 test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     if (!jc.enabled) return error.SkipZigTest;
     var m = try Machine.init(t.allocator);
@@ -556,8 +1406,8 @@ test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     // The first chain page (one block) ran 5 times, each pass decoded anew
     // after a reset: 5 passes charged in all, not just the last pass.
     const pc: u64 = 0x40000;
-    const set = kwemu.blockSet(pc);
-    const blk = for (m.cpu.priv.blocks[set..][0..kwemu.block_ways]) |*x| {
+    const set = m.cpu.blockSet(pc);
+    const blk = for (m.cpu.blocks()[set..][0..kwemu.block_ways]) |*x| {
         if (x.pc == pc) break x;
     } else return error.TestUnexpectedResult;
     try t.expectEqual(@as(u32, 1000 - 5 * (chain_adds + 1)), blk.jx.st);
@@ -953,6 +1803,403 @@ test "a64 jit: vector loads across a page end run on in compiled code, a fault s
     }
 }
 
+test "a64 jit: vector loads that miss the data TLB in their page fill it and run on, a fault still hands back" {
+    // Each load on a page of its own, so that each misses the flushed TLB.
+    const words = [_]u32{
+        0x3dc0_00a0, // ldr q0, [x5]
+        0xad40_08c1, // ldp q1, q2, [x6]
+        0xfd40_00e3, // ldr d3, [x7]
+        0x4c40_a164, // ld1 {v4.16b, v5.16b}, [x11]
+        0x7d40_0128, // ldr h8, [x9]
+        0x3d40_0149, // ldr b9, [x10]
+        0x4d40_c186, // ld1r {v6.16b}, [x12]
+        svc,
+    };
+    const addrs = [_]u64{ 0x40100, 0x41200, 0x42308, 0x43100, 0x44402, 0x45fff, 0x46010 };
+    // Every page mapped: no hand-back, and each page is in the read TLB
+    // afterwards. The fourth page (LD1's) unmapped: the first three loads
+    // run on, LD1 faults as in the reference.
+    for ([_]bool{ true, false }) |all_mapped| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, 3);
+            if (all_mapped) m.mapData(0x43000, 1);
+            m.mapData(0x44000, 3);
+            for (0..7 * 4096) |i| {
+                if (all_mapped or i / 4096 != 3) m.at(0x40000 + i)[0] = @truncate(i *% 7 +% 3);
+            }
+            for ([_]u5{ 5, 6, 7, 11, 9, 10, 12 }, addrs) |r, a| m.regs.x[r] = a;
+            m.code(0x10000, &words);
+        }
+        for (0..3) |_| {
+            for (&ms) |*m| {
+                m.regs.pc = 0x10000;
+                m.cpu.flushAll();
+            }
+            const et = ms[0].run(100);
+            const er = ms[1].runRef(100);
+            try t.expectEqual(er, et);
+            try t.expectEqual(@as(u32, if (all_mapped) mach.EV_SYSCALL else mach.EV_FAULT), et);
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].cpu.ev), std.mem.asBytes(&ms[1].cpu.ev)));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+            if (all_mapped) for (addrs) |a| try t.expect(ms[0].cpu.readFast(a, 1) != null);
+        }
+        if (jc.enabled and jc.table_ok) {
+            const st = jitStats(&ms[0]);
+            try t.expect(st.entries >= 1);
+            if (all_mapped) try t.expectEqual(@as(u64, 0), st.handbacks) else try t.expect(st.handbacks >= 1);
+        }
+    }
+}
+
+test "a64 jit: vector loads with writeback that fill the data TLB or fault in compiled code match the reference" {
+    // Every addressing form that writes its base back, each load on a page
+    // of its own (a flushed TLB misses each). In turn each page is unmapped
+    // or execute-only: the loads before it fill and run on, the one on it
+    // faults with the reference's event, registers (no writeback) and count.
+    const words = [_]u32{
+        0x3cc1_04a0, // ldr q0, [x5], #16
+        0x3cc1_0cc1, // ldr q1, [x6, #16]!
+        0xacc1_0ce2, // ldp q2, q3, [x7], #32
+        0x4cdf_7164, // ld1 {v4.16b}, [x11], #16
+        0x4ddf_c186, // ld1r {v6.16b}, [x12], #1
+        0xfc6d_7928, // ldr d8, [x9, x13, lsl #3]
+        0x4ccf_a9ca, // ld1 {v10.4s, v11.4s}, [x14], x15
+        0x6dff_360c, // ldp d12, d13, [x16, #-16]!
+        0x3ced_da2e, // ldr q14, [x17, w13, sxtw #4]
+        svc,
+    };
+    const regs = [_]struct { r: u5, v: u64 }{
+        .{ .r = 5, .v = 0x40100 },  .{ .r = 6, .v = 0x411f0 },  .{ .r = 7, .v = 0x42300 },
+        .{ .r = 11, .v = 0x43100 }, .{ .r = 12, .v = 0x44fff }, .{ .r = 9, .v = 0x45000 },
+        .{ .r = 13, .v = 2 },       .{ .r = 14, .v = 0x46100 }, .{ .r = 15, .v = 0x40 },
+        .{ .r = 16, .v = 0x47210 }, .{ .r = 17, .v = 0x48100 },
+    };
+    const pages = 9;
+    // bad == pages: every page readable.
+    for (0..pages + 1) |bad| {
+        for ([_]bool{ false, true }) |exec_only| {
+            if (bad == pages and exec_only) continue;
+            var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+            defer for (&ms) |*m| m.deinit();
+            for (&ms) |*m| {
+                m.mapData(0x40000, pages);
+                for (0..pages * 4096) |i| m.at(0x40000 + i)[0] = @truncate(i *% 13 +% 5);
+                if (bad < pages) {
+                    const va = 0x40000 + bad * 4096;
+                    if (exec_only) m.map(va, m.paOf(va), 8) else m.unmap(va); // 8: X
+                }
+                m.code(0x10000, &words);
+            }
+            for (0..3) |_| {
+                for (&ms) |*m| {
+                    m.regs.pc = 0x10000;
+                    for (regs) |x| m.regs.x[x.r] = x.v;
+                    m.cpu.flushAll();
+                }
+                const et = ms[0].run(100);
+                const er = ms[1].runRef(100);
+                try t.expectEqual(er, et);
+                try t.expectEqual(@as(u32, if (bad == pages) mach.EV_SYSCALL else mach.EV_FAULT), et);
+                try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].cpu.ev), std.mem.asBytes(&ms[1].cpu.ev)));
+                try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+                try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+            }
+            if (jc.enabled and jc.table_ok) {
+                const st = jitStats(&ms[0]);
+                try t.expect(st.entries >= 1);
+                if (bad == pages) try t.expectEqual(@as(u64, 0), st.handbacks) else try t.expect(st.handbacks >= 1);
+            }
+        }
+    }
+}
+
+test "a64 jit: a vector load's TLB fill that evicts a hoisted base's entry leaves the loop exact" {
+    // ldr x1, [x20] has a loop-invariant base, checked once before the loop
+    // (l_hoist); ldr q0, [x21] moves a page per pass, and its middle page
+    // takes the read-TLB entry of x20's page (dtlb_n pages apart), filled
+    // by jitLoadSplit while the loop runs on. The loop then still reads
+    // x20's page through the hoisted host address, which stays the page's.
+    const alias: u64 = kwemu.dtlb_n * 4096;
+    const words = [_]u32{
+        0xf940_0281, // ldr x1, [x20]
+        0x8b01_0042, // add x2, x2, x1
+        0x3dc0_02a0, // ldr q0, [x21]
+        0x9140_06b5, // add x21, x21, #1, lsl #12
+        0xf900_02c2, // str x2, [x22]
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff41, // b.ne 0x10000
+        svc,
+    };
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, 2);
+        m.mapData(0x40000 + alias - 4096, 3);
+        m.mapData(0x40000 + 2 * alias - 4096, 3);
+        m.at(0x40000)[0] = 7;
+        for (0..3) |i| {
+            m.at(0x40000 + alias - 4096 + i * 4096)[0] = @truncate(i + 1);
+            m.at(0x40000 + 2 * alias - 4096 + i * 4096)[0] = @truncate(i + 9);
+        }
+        m.code(0x10000, &words);
+    }
+    for (0..6) |round| {
+        for (&ms) |*m| {
+            m.regs.pc = 0x10000;
+            m.regs.x[0] = 3;
+            m.regs.x[20] = 0x40000;
+            m.regs.x[21] = (if (round & 1 == 0) alias else 2 * alias) + 0x40000 - 4096;
+            m.regs.x[22] = 0x41000;
+            // Stores into x20's page in between: the next pass must see them.
+            m.at(0x40000)[0] +%= 3;
+        }
+        const et = ms[0].run(10_000);
+        const er = ms[1].runRef(10_000);
+        try t.expectEqual(er, et);
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), et);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        try t.expectEqualSlices(u8, ms[1].at(0x41000)[0..8], ms[0].at(0x41000)[0..8]);
+    }
+    if (jc.enabled and jc.table_ok) try t.expect(jitStats(&ms[0]).entries >= 1);
+}
+
+test "a64 jit: a strided copy loop runs on page windows: misses fill the TLB and retry, no hand-back" {
+    const words = [_]u32{
+        0xf863_7ac6, // ldr x6, [x22, x3, lsl #3]
+        0xf823_7aa6, // str x6, [x21, x3, lsl #3]
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff81, // b.ne the ldr
+        svc,
+    };
+    for ([_]u64{ 100_000, 977, 1001, 4093 }) |budget| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, 8);
+            for (0..4 * 4096) |i| m.at(0x44000 + i)[0] = @truncate(i *% 13 +% 5);
+            m.regs.x[0] = 1500; // about 3 pages of each stream
+            m.regs.x[21] = 0x40008;
+            m.regs.x[22] = 0x44010;
+            m.code(0x10000, &words);
+            m.regs.pc = 0x10000;
+        }
+        const et = ms[0].run(budget);
+        const er = ms[1].runRef(budget);
+        try t.expectEqual(er, et);
+        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+        try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        for (0..8) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x40000 + 4096 * pg)[0..4096], ms[1].at(0x40000 + 4096 * pg)[0..4096]));
+        if (jc.enabled and jc.simd_ok and jc.table_ok) try t.expectEqual(@as(u64, 0), jitStats(&ms[0]).handbacks);
+    }
+}
+
+test "a64 jit: page windows of two streams in one data-TLB set: no endless fill retries, exact results" {
+    const words = [_]u32{
+        0xf863_7ac6, // ldr x6, [x22, x3, lsl #3]
+        0xf863_7ae7, // ldr x7, [x23, x3, lsl #3]
+        0x8b06_0129, // add x9, x9, x6
+        0xca07_0129, // eor x9, x9, x7
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff41, // b.ne the first ldr
+        svc,
+    };
+    // The data TLB is direct-mapped by page: streams dtlb_n pages apart
+    // evict each other's entry at every probe.
+    const apart: u64 = kwemu.dtlb_n * 4096;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, 2);
+        m.mapData(0x40000 + apart, 2);
+        for (0..2 * 4096) |i| {
+            m.at(0x40000 + i)[0] = @truncate(i *% 7 +% 1);
+            m.at(0x40000 + apart + i)[0] = @truncate(i *% 11 +% 3);
+        }
+        m.regs.x[0] = 900;
+        m.regs.x[22] = 0x40000;
+        m.regs.x[23] = 0x40000 + apart;
+        m.code(0x10000, &words);
+        m.regs.pc = 0x10000;
+    }
+    try t.expectEqual(ms[1].runRef(100_000), ms[0].run(100_000));
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    // Every pass's second miss of the first group is such a conflict: the
+    // loop keeps no windows (jc.iv_miss_limit).
+    if (jc.enabled and jc.simd_ok and jc.table_ok) {
+        const st = jitStats(&ms[0]);
+        try t.expect(st.compiles >= 1);
+        try t.expect(jc.ivFields(st, 0x10000) & jc.iv_no != 0);
+    }
+}
+
+test "a64 jit: page windows stay on for a store stream into pages that fault in on first touch" {
+    const words = [_]u32{
+        0xf823_7aa3, // str x3, [x21, x3, lsl #3]
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ffa1, // b.ne the str
+        svc,
+    };
+    // More pages than jc.iv_miss_limit: each fault is the pass's own, not
+    // the windows' (it hands back with per-access checks too). With
+    // windows a page hands back once (its fault); with a per-access check
+    // twice (its fault, then the miss after the page was mapped).
+    const pages = 24;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    var events: [2]u32 = undefined;
+    for (&ms, 0..) |*m, i| {
+        m.regs.x[0] = pages * 512;
+        m.regs.x[21] = 0x40000;
+        m.code(0x10000, &words);
+        var faults: usize = 0;
+        while (true) {
+            const ev = if (i == 0) m.run(1_000_000) else m.runRef(1_000_000);
+            if (ev != mach.EV_FAULT) {
+                events[i] = ev;
+                break;
+            }
+            faults += 1;
+            try t.expect(faults <= pages);
+            m.mapData(m.cpu.priv.fault_addr & ~@as(u64, 4095), 1);
+        }
+    }
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), events[1]);
+    try t.expectEqual(events[1], events[0]);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    for (0..pages) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x40000 + 4096 * pg)[0..4096], ms[1].at(0x40000 + 4096 * pg)[0..4096]));
+    if (jc.enabled and jc.simd_ok) {
+        const st = jitStats(&ms[0]);
+        try t.expect(st.compiles >= 1);
+        try t.expectEqual(@as(u64, 0), jc.ivFields(st, 0x10000) & jc.iv_no);
+        if (jc.table_ok) try t.expect(st.handbacks <= pages + 2);
+    }
+}
+
+test "a64 jit: page windows probe no access behind a side exit (an array that ends before an unmapped page)" {
+    const words = [_]u32{
+        0xf823_7aa3, // loop: str x3, [x21, x3, lsl #3]
+        0xeb00_007f, // cmp x3, x0
+        0x5400_00a2, // b.hs exit
+        0xf863_7ac6, // ldr x6, [x22, x3, lsl #3]: x22 + 8 * x0 is unmapped
+        0x8b06_0129, // add x9, x9, x6
+        0x9100_0463, // add x3, x3, #1
+        0x17ff_fffa, // b loop
+        0xf100_054a, // exit: subs x10, x10, #1
+        0xd280_0003, // movz x3, #0
+        0x9140_0ab5, // add x21, x21, #2, lsl #12
+        0x54ff_fec1, // b.ne loop
+        svc,
+    };
+    // More rounds than jc.iv_miss_limit, each ending at the page end. The
+    // stores go to 2 pages not touched before in every round: with windows
+    // their misses fill and retry, with per-access checks they would hand
+    // back; a window of the load would hand back at every round's last
+    // pass (its probe faults).
+    const rounds = 40;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, 2);
+        m.mapData(0x100000, 2 * rounds + 1);
+        for (0..2 * 4096) |i| m.at(0x40000 + i)[0] = @truncate(i *% 5 +% 1);
+        m.regs.x[0] = 1024;
+        m.regs.x[10] = rounds;
+        m.regs.x[21] = 0x100000;
+        m.regs.x[22] = 0x40000;
+        m.code(0x10000, &words);
+    }
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[1].runRef(1_000_000));
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[0].run(1_000_000));
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    for (0..2 * rounds + 1) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x100000 + 4096 * pg)[0..4096], ms[1].at(0x100000 + 4096 * pg)[0..4096]));
+    if (jc.enabled and jc.simd_ok) {
+        const st = jitStats(&ms[0]);
+        try t.expect(st.compiles >= 1);
+        if (jc.table_ok) try t.expect(st.handbacks < jc.iv_miss_limit);
+        try t.expectEqual(@as(u64, 0), jc.ivFields(st, 0x10000) & jc.iv_no);
+    }
+}
+
+test "a64 jit: a page window's store stream into decoded code is left to the interpreter, which sees the new code run" {
+    // The function at 0x11000 (16 x movz x7, #1; ret) runs, so its page
+    // holds decoded code; the loop then overwrites it with movz x7, #2 by a
+    // strided store (a page window), and the function runs again.
+    const words = [_]u32{
+        0x9400_0400, // bl 0x11000
+        0xb823_7aa5, // loop: str w5, [x21, x3, lsl #2]
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ffa1, // b.ne loop
+        0x9400_03fb, // bl 0x11000
+        svc,
+    };
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(0x10000, &words);
+        m.map(0x11000, m.frame(), 2 | 4 | 8); // R, W, X
+        const f = m.at(0x11000);
+        for (0..16) |i| std.mem.writeInt(u32, f[4 * i ..][0..4], 0xd280_0027, .little); // movz x7, #1
+        std.mem.writeInt(u32, f[64..68], 0xd65f_03c0, .little); // ret
+        m.regs.x[0] = 16;
+        m.regs.x[3] = 0;
+        m.regs.x[5] = 0xd280_0047; // movz x7, #2
+        m.regs.x[21] = 0x11000;
+    }
+    const et = ms[0].run(100_000);
+    const er = ms[1].runRef(100_000);
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), er);
+    try t.expectEqual(er, et);
+    try t.expectEqual(@as(u64, 2), ms[1].regs.x[7]);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+}
+
+test "a64 jit: a vector load stream that straddles page ends drops its page windows and runs on through jitLoadSplit" {
+    // ldr q0, [x20], #34 (Q8_0-like rows): about every other page end a
+    // load straddles, which a window hands back (Cpu.jitWindowFill) while
+    // the per-access check runs on; after jc.iv_miss_limit of them the loop
+    // is compiled again without windows.
+    const words = [_]u32{
+        0x3cc2_2680, // ldr q0, [x20], #34
+        0x4e20_8421, // add v1.16b, v1.16b, v0.16b
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ffa1, // b.ne the ldr
+        svc,
+    };
+    const pages = 96;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.mapData(0x40000, pages);
+        for (0..pages * 4096) |i| m.at(0x40000 + i)[0] = @truncate(i *% 5 +% 1);
+        m.code(0x10000, &words);
+        m.regs.x[0] = (pages * 4096 - 16) / 34;
+        m.regs.x[20] = 0x40000;
+    }
+    const et = ms[0].run(1_000_000);
+    const er = ms[1].runRef(1_000_000);
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), er);
+    try t.expectEqual(er, et);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    if (jc.enabled and jc.simd_ok and jc.table_ok) {
+        const st = jitStats(&ms[0]);
+        try t.expect(jc.ivFields(st, 0x10000) & jc.iv_no != 0);
+        try t.expect(st.handbacks <= jc.iv_miss_limit + 2);
+    }
+}
+
 test "a64 jit: checkedEntry stop must not inherit previous member's pending AES state" {
     if (!jc.enabled or !jc.simd_ok) return error.SkipZigTest;
 
@@ -1126,9 +2373,13 @@ test "a64 jit: scalar FP lane stores and double fmaFused zero high lane" {
 test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores match the interpreter" {
     // Loads (S and D; immediate, register, post- and pre-index), FADD, FSUB,
     // FMUL, FNMUL, FDIV, FSQRT, the four FMAs, FMULX, FRECPS, FRSQRTS (scalar,
-    // vector, by element), stores (STR, STP; every addressing form), with Vd
-    // aliasing Vn, Vm and Va, and v20 a Q register whose upper lanes reach
-    // scalar FMAs and FADD as operands.
+    // vector, by element), FADD and FMLA .2d, FMLA .4s, stores (STR, STP;
+    // every addressing form), with Vd aliasing Vn, Vm and Va, and v20 a Q
+    // register whose upper lanes reach scalar FMAs and FADD as operands. The
+    // machines start afresh every 24 rounds, with FPSR.IXC, all five
+    // cumulative flags or none, so that the module is compiled at FP levels
+    // 1, 2 and 0 (FP entry checks), then entered under other FPCR and FPSR
+    // values until failed checks lower it.
     const prog = [_]u32{
         0xfd40_0001, // ldr d1, [x0]
         0xfd40_0402, // ldr d2, [x0, #0x8]
@@ -1163,6 +2414,9 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         0x0ea5_ff13, // frsqrts v19.2s, v24.2s, v5.2s
         0x7f85_909e, // fmulx s30, s4, v5.s[0]
         0x6f8c_909f, // fmulx v31.4s, v4.4s, v12.s[0]
+        0x4e25_cc92, // fmla v18.4s, v4.4s, v5.4s
+        0x4e62_d435, // fadd v21.2d, v1.2d, v2.2d
+        0x4e62_ce35, // fmla v21.2d, v17.2d, v2.2d
         0x1e79_3ae1, // fsub d1, d23, d25
         0x1e2d_0b05, // fmul s5, s24, s13
         0x6c81_2420, // stp d0, d9, [x1], #0x10
@@ -1175,6 +2429,7 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         0xbd00_1025, // str s5, [x1, #0x10]
         0xfd00_0c3b, // str d27, [x1, #0x18]
         0x3d80_0831, // str q17, [x1, #0x20]
+        0x3d80_0c35, // str q21, [x1, #0x30]
         svc,
     };
     const ed = [_]u64{
@@ -1190,13 +2445,18 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
     const fpcrs = [_]u32{ 0, c.FPCR_FZ, 3 << 22, 1 << 25 };
     var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
     defer for (&ms) |*m| m.deinit();
-    for (&ms) |*m| {
-        m.mapData(0x40000, 1);
-        m.code(0x10000, &prog);
-    }
+    var levels = [3]bool{ false, false, false };
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const r = prng.random();
     for (0..600) |round| {
+        if (round % 24 == 0) for (&ms) |*m| {
+            if (round != 0) {
+                m.deinit();
+                m.* = try Machine.init(t.allocator);
+            }
+            m.mapData(0x40000, 1);
+            m.code(0x10000, &prog);
+        };
         // Mostly random normal numbers (the hot paths), else edge values.
         var d: [5]u64 = undefined;
         var s: [4]u32 = undefined;
@@ -1209,7 +2469,8 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         else
             es[r.uintLessThan(usize, es.len)];
         const fpcr = fpcrs[round % fpcrs.len];
-        const fpsr: u32 = if ((round / fpcrs.len) % 2 == 0) c.FPSR_IXC else 0;
+        const fpsrs = [_]u32{ c.FPSR_IXC, c.FPSR_CUMULATIVE, 0 };
+        const fpsr: u32 = fpsrs[(round / 24 + (round / fpcrs.len) % 2) % fpsrs.len];
         // Single: random bits 32..127; double: random bits 64..127.
         const v20: u128 = if (r.boolean())
             (@as(u128, r.int(u96)) << 32) | s[3]
@@ -1238,6 +2499,7 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         }
         try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[1].runRef(1000));
         try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[0].run(1000));
+        if (jc.enabled) levels[jitStats(&ms[0]).fp_emit_level] = true;
         try t.expectEqualSlices(u8, ms[1].at(0x40000)[0..0x200], ms[0].at(0x40000)[0..0x200]);
         try t.expectEqual(ms[1].regs.fpsr, ms[0].regs.fpsr);
         try t.expectEqualSlices(u64, ms[1].regs.x[0..4], ms[0].regs.x[0..4]);
@@ -1247,4 +2509,1044 @@ test "a64 jit: scalar FP chains from loads through arithmetic and FMA to stores 
         };
     }
     if (jc.enabled) try t.expect(jitStats(&ms[0]).compiles >= 1);
+    if (jc.enabled and jc.simd_ok) try t.expect(levels[0] and levels[1] and levels[2]);
+}
+
+/// Random programs for the FP entry checks: scalar, .2d, .4s/.2s, by-element
+/// and fused FP ops, conversions, compares, stores and integer ops on edge
+/// values (subnormals, the smallest normal, huge values, NaNs, infinities),
+/// with blocks split by a conditional branch, calls that write FPCR and FPSR
+/// and MSR of them in the block, entered again and again under FPCR and
+/// FPSR states that change between entries.
+const FpFuzz = struct {
+    const T = struct { base: u32, kind: u8 }; // kind: 0 d,n,m; 1 d,n,m,a; 2 d,n; 3 byelem D; 4 byelem S; 5 fcmp n,m; 6 x<-d (fcvtzs); 7 d<-x (scvtf); 8 str d; 9 str q; 10 int
+    const tmpl = [_]T{
+        // scalar double
+        .{ .base = 0x1e602800, .kind = 0 },  .{ .base = 0x1e603800, .kind = 0 },  .{ .base = 0x1e600800, .kind = 0 },
+        .{ .base = 0x1e608800, .kind = 0 },  .{ .base = 0x1e601800, .kind = 0 },  .{ .base = 0x1e61c000, .kind = 2 },
+        .{ .base = 0x1f400000, .kind = 1 },  .{ .base = 0x1f408000, .kind = 1 },  .{ .base = 0x1f600000, .kind = 1 },
+        .{ .base = 0x1f608000, .kind = 1 },
+        // scalar single
+         .{ .base = 0x1e202800, .kind = 0 },  .{ .base = 0x1e203800, .kind = 0 },
+        .{ .base = 0x1e200800, .kind = 0 },  .{ .base = 0x1e208800, .kind = 0 },  .{ .base = 0x1e201800, .kind = 0 },
+        .{ .base = 0x1e21c000, .kind = 2 },  .{ .base = 0x1f000000, .kind = 1 },  .{ .base = 0x1f008000, .kind = 1 },
+        .{ .base = 0x1f200000, .kind = 1 },  .{ .base = 0x1f208000, .kind = 1 },
+        // vector .2d
+         .{ .base = 0x4e60d400, .kind = 0 },
+        .{ .base = 0x4ee0d400, .kind = 0 },  .{ .base = 0x6e60dc00, .kind = 0 },  .{ .base = 0x6e60fc00, .kind = 0 },
+        .{ .base = 0x4e60dc00, .kind = 0 },  .{ .base = 0x4e60cc00, .kind = 0 },  .{ .base = 0x4ee0cc00, .kind = 0 },
+        .{ .base = 0x6ee0d400, .kind = 0 },
+        // vector .4s / .2s
+         .{ .base = 0x4e20d400, .kind = 0 },  .{ .base = 0x4ea0d400, .kind = 0 },
+        .{ .base = 0x6e20dc00, .kind = 0 },  .{ .base = 0x4e20cc00, .kind = 0 },  .{ .base = 0x4ea0cc00, .kind = 0 },
+        .{ .base = 0x0e20cc00, .kind = 0 },  .{ .base = 0x4e20d400, .kind = 0 },  .{ .base = 0x4e20cc00, .kind = 0 },
+        .{ .base = 0x4e20cc00, .kind = 0 },
+        // by element
+         .{ .base = 0x4fc01000, .kind = 3 },  .{ .base = 0x4fc05000, .kind = 3 },
+        .{ .base = 0x4fc09000, .kind = 3 },  .{ .base = 0x4f801000, .kind = 4 },  .{ .base = 0x4f805000, .kind = 4 },
+        // scalar by element (FMLA d, FMLA s)
+        .{ .base = 0x5fc01000, .kind = 3 },
+        // conversions, compares, integer, stores
+         .{ .base = 0x1e602000, .kind = 5 },  .{ .base = 0x1e202000, .kind = 5 },
+        .{ .base = 0x9e78000a, .kind = 6 },  .{ .base = 0x9e620140, .kind = 7 },  .{ .base = 0x1e624000, .kind = 2 },
+        .{ .base = 0x1e22c000, .kind = 2 },  .{ .base = 0xfd000020, .kind = 8 },  .{ .base = 0x3d800020, .kind = 9 },
+        .{ .base = 0xab0b014a, .kind = 10 }, .{ .base = 0x9a8b014b, .kind = 10 },
+    };
+    fn r5(r: std.Random) u32 {
+        return r.uintLessThan(u32, 8);
+    }
+    fn op(r: std.Random) u32 {
+        const x = tmpl[r.uintLessThan(usize, tmpl.len)];
+        return switch (x.kind) {
+            0 => x.base | r5(r) | r5(r) << 5 | r5(r) << 16,
+            1 => x.base | r5(r) | r5(r) << 5 | r5(r) << 16 | r5(r) << 10,
+            2 => x.base | r5(r) | r5(r) << 5,
+            3 => x.base | r5(r) | r5(r) << 5 | r5(r) << 16 | @as(u32, r.uintLessThan(u32, 2)) << 11,
+            4 => x.base | r5(r) | r5(r) << 5 | r5(r) << 16 | @as(u32, r.uintLessThan(u32, 2)) << 11 | @as(u32, r.uintLessThan(u32, 2)) << 21,
+            5 => x.base | r5(r) << 5 | r5(r) << 16,
+            6 => x.base | r5(r) << 5,
+            7 => x.base | r5(r),
+            8 => x.base | r5(r) | r.uintLessThan(u32, 16) << 10,
+            9 => x.base | r5(r) | r.uintLessThan(u32, 8) << 10,
+            else => x.base,
+        };
+    }
+    const d_edge = [_]u64{
+        0,                  1 << 63,            0x3ff0000000000000, 0xbff0000000000000, 0x3ff8000000000000, 0x4008000000000000,
+        0x3fd5555555555555, 1,                  0x000fffffffffffff, 0x0010000000000000, 0x0010000000000001, 0x001fffffffffffff,
+        0x2000000000000000, 0x1ff0000000000000, 0x1ff8000000000000, 0x1fffffffffffffff, 0x1ff6a09e667f3bcd, 0x2006a09e667f3bcd,
+        0x7fefffffffffffff, 0x7fe0000000000000, 0x5ff0000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000001234,
+        0x7ff0000000005678, 0xfff8000000000abc, 0x0020000000000000, 0x3ca0000000000000, 0xbca0000000000000, 0x7fdfffffffffffff,
+        0x3fefffffffffffff, 0x3ff0000000000001, 0x3fe0000000000001, 0x7fe0000000000001,
+    };
+    const s_edge = [_]u32{
+        0,          1 << 31,    0x3f800000, 0xbf800000, 0x3fc00000, 0x40400000, 0x3eaaaaab, 1,          0x007fffff, 0x00800000,
+        0x00800001, 0x00ffffff, 0x20000000, 0x1f800000, 0x1fc00000, 0x1fffffff, 0x1fb504f3, 0x7f7fffff, 0x7f000000, 0x5f800000,
+        0x7f800000, 0xff800000, 0x7fc01234, 0x7f805678, 0x01000000, 0x33800000, 0x7effffff, 0x3f7fffff, 0x3f800001, 0x3f000001,
+        0x7f000001,
+    };
+    fn dval(r: std.Random) u64 {
+        return switch (r.uintLessThan(u32, 4)) {
+            0, 1 => d_edge[r.uintLessThan(usize, d_edge.len)],
+            2 => (@as(u64, r.uintLessThan(u64, 40) + 1003) << 52) | (r.int(u64) & ((1 << 52) - 1)) | (@as(u64, r.int(u1)) << 63),
+            else => r.int(u64),
+        };
+    }
+    fn sval(r: std.Random) u32 {
+        return switch (r.uintLessThan(u32, 4)) {
+            0, 1 => s_edge[r.uintLessThan(usize, s_edge.len)],
+            2 => (@as(u32, r.uintLessThan(u32, 20) + 117) << 23) | (r.int(u32) & ((1 << 23) - 1)) | (@as(u32, r.int(u1)) << 31),
+            else => r.int(u32),
+        };
+    }
+    fn vreg(r: std.Random) u128 {
+        const mode = r.uintLessThan(u32, 3);
+        if (mode == 0) return @as(u128, dval(r)) | (@as(u128, dval(r)) << 64);
+        var v: u128 = 0;
+        for (0..4) |i| {
+            const x: u32 = if (mode == 1) sval(r) else if (r.uintLessThan(u32, 8) == 0) 0 else (@as(u32, r.uintLessThan(u32, 50) + 102) << 23) | (r.int(u32) & ((1 << 23) - 1)) | (@as(u32, r.int(u1)) << 31);
+            v |= @as(u128, x) << @intCast(32 * i);
+        }
+        return v;
+    }
+    const fpcrs = [_]u32{ 0, 0, 0, 0, c.FPCR_DN, c.FPCR_FZ, 1 << 22, 2 << 22, 3 << 22, c.FPCR_AHP };
+    const fpsrs = [_]u32{
+        0,                               c.FPSR_IXC,                      c.FPSR_IXC,                      c.FPSR_CUMULATIVE,               c.FPSR_CUMULATIVE,
+        c.FPSR_CUMULATIVE & ~c.FPSR_UFC, c.FPSR_CUMULATIVE & ~c.FPSR_IOC, c.FPSR_CUMULATIVE & ~c.FPSR_DZC, c.FPSR_CUMULATIVE & ~c.FPSR_OFC, c.FPSR_IXC | c.FPSR_QC | c.FPSR_IDC,
+        c.FPSR_CUMULATIVE & ~c.FPSR_IXC, c.FPSR_MASK,
+    };
+    // Program: chunk1; cbz x9, skip; bl callee (msr fpcr x12; msr fpsr x13; ret); skip: chunk2;
+    // eor x12,x12,x14; eor x13,x13,x15; eor x9,x9,x16; subs x5,x5,#1; b.ne top; svc
+    fn program(r: std.Random, buf: []u32, msr: bool, selfloop: bool) usize {
+        var n: usize = 0;
+        const k1 = 1 + r.uintLessThan(usize, 10);
+        for (0..k1) |_| {
+            buf[n] = op(r);
+            n += 1;
+        }
+        if (r.boolean()) {
+            // a groupable .4s run: factors v0..v3, destinations v4..v7 (not factors)
+            const run_t = [_]u32{ 0x4e20d400, 0x4ea0d400, 0x4e20cc00, 0x4e20cc00 };
+            const k = 3 + r.uintLessThan(usize, 4);
+            for (0..k) |_| {
+                buf[n] = run_t[r.uintLessThan(usize, run_t.len)] | (4 + r.uintLessThan(u32, 4)) | r.uintLessThan(u32, 4) << 5 | r.uintLessThan(u32, 4) << 16;
+                n += 1;
+            }
+            buf[n] = op(r);
+            n += 1;
+        }
+        if (!selfloop) {
+            if (msr) {
+                buf[n] = 0xb4000009 | (2 << 5); // cbz x9, +2
+                n += 1;
+                const off: u32 = @intCast((0x12000 - (0x10000 + 4 * n)) / 4);
+                buf[n] = 0x94000000 | off;
+                n += 1;
+            } else {
+                // a conditional branch to split blocks: cbz x9, +1 (next insn either way)
+                buf[n] = 0xb4000009 | (1 << 5);
+                n += 1;
+            }
+            const k2 = 1 + r.uintLessThan(usize, 10);
+            for (0..k2) |_| {
+                buf[n] = op(r);
+                n += 1;
+            }
+            if (r.uintLessThan(u32, 4) == 0) {
+                buf[n] = if (r.boolean()) 0xd51b440c else 0xd51b442d; // msr fpcr, x12 / msr fpsr, x13 in the block
+                n += 1;
+                buf[n] = op(r);
+                n += 1;
+            }
+            buf[n] = 0xca0e018c;
+            buf[n + 1] = 0xca0f01ad;
+            buf[n + 2] = 0xca100129;
+            n += 3;
+        }
+        buf[n] = 0xf10004a5; // subs x5, x5, #1
+        n += 1;
+        const back: i32 = -@as(i32, @intCast(n));
+        buf[n] = 0x54000001 | ((@as(u32, @bitCast(back)) & 0x7ffff) << 5);
+        n += 1;
+        buf[n] = svc;
+        n += 1;
+        return n;
+    }
+    fn setState(m: *Machine, r: std.Random, iters: u64) void {
+        m.regs.pc = 0x10000;
+        m.regs.fpcr = fpcrs[r.uintLessThan(usize, fpcrs.len)];
+        m.regs.fpsr = fpsrs[r.uintLessThan(usize, fpsrs.len)];
+        for (0..8) |i| m.regs.v[i] = vreg(r);
+        m.regs.x[1] = 0x40000;
+        m.regs.x[5] = iters;
+        m.regs.x[9] = r.uintLessThan(u64, 2);
+        m.regs.x[10] = r.int(u64);
+        m.regs.x[11] = r.int(u64);
+        m.regs.x[12] = m.regs.fpcr;
+        m.regs.x[13] = m.regs.fpsr;
+        m.regs.x[14] = fpcrs[r.uintLessThan(usize, fpcrs.len)];
+        m.regs.x[15] = fpsrs[r.uintLessThan(usize, fpsrs.len)];
+        m.regs.x[16] = r.uintLessThan(u64, 2);
+    }
+};
+
+fn fpFuzz(seed: u64, programs: usize) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    var buf: [96]u32 = undefined;
+    var levels = [3]u32{ 0, 0, 0 };
+    var hb: u64 = 0;
+    var grows: u64 = 0;
+    var frees: u64 = 0;
+    for (0..programs) |p| {
+        const msr = p % 3 == 0;
+        const selfloop = p % 5 == 1;
+        const n = FpFuzz.program(r, &buf, msr, selfloop);
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, 1);
+            m.code(0x12000, &.{ 0xd51b_440c, 0xd51b_442d, 0xd65f_03c0 });
+            m.code(0x10000, buf[0..n]);
+        }
+        if (jc.enabled) {
+            const js = &ms[0].cpu.priv.jit;
+            js.grow_threshold = if (r.boolean()) 1 else 1 + r.uintLessThan(u32, 8);
+            js.region_max = 1 + r.uintLessThan(u32, jc.max_members);
+        }
+        const passes = 4 + r.uintLessThan(usize, 40);
+        for (0..passes) |pass| {
+            const st = r.int(u64);
+            const iters = 1 + r.uintLessThan(u64, 6);
+            for (&ms) |*m| {
+                var q = std.Random.DefaultPrng.init(st);
+                FpFuzz.setState(m, q.random(), iters);
+                if (pass < 2) {
+                    m.regs.fpcr = 0;
+                    m.regs.fpsr = if (p % 2 == 0) c.FPSR_IXC else c.FPSR_CUMULATIVE;
+                    m.regs.x[12] = 0;
+                    m.regs.x[13] = m.regs.fpsr;
+                }
+            }
+            const er = ms[1].runRef(100000);
+            const et = ms[0].run(100000);
+            if (jc.enabled and pass == 0) levels[jitStats(&ms[0]).fp_emit_level] += 1;
+            const same_regs = std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs));
+            const same_mem = std.mem.eql(u8, ms[0].at(0x40000)[0..0x100], ms[1].at(0x40000)[0..0x100]);
+            if (er != et or !same_regs or !same_mem) {
+                std.debug.print("MISMATCH seed {x} program {d} pass {d} ev {d}/{d}\n", .{ seed, p, pass, et, er });
+                for (buf[0..n]) |w| std.debug.print("  {x:0>8}\n", .{w});
+                std.debug.print("fpcr {x}/{x} fpsr {x}/{x}\n", .{ ms[0].regs.fpcr, ms[1].regs.fpcr, ms[0].regs.fpsr, ms[1].regs.fpsr });
+                for (0..32) |i| if (ms[0].regs.v[i] != ms[1].regs.v[i]) std.debug.print("  v{d} jit {x:0>32} ref {x:0>32}\n", .{ i, ms[0].regs.v[i], ms[1].regs.v[i] });
+                for (0..32) |i| if (ms[0].regs.x[i] != ms[1].regs.x[i]) std.debug.print("  x{d} jit {x} ref {x}\n", .{ i, ms[0].regs.x[i], ms[1].regs.x[i] });
+                if (ms[0].regs.nzcv != ms[1].regs.nzcv) std.debug.print("  nzcv jit {x} ref {x}\n", .{ ms[0].regs.nzcv, ms[1].regs.nzcv });
+                return error.TestUnexpectedResult;
+            }
+        }
+        if (jc.enabled) {
+            hb += jitStats(&ms[0]).handbacks;
+            grows += jitStats(&ms[0]).grows + jitStats(&ms[0]).exit_grows;
+            frees += jitStats(&ms[0]).frees;
+        }
+    }
+}
+
+test "a64 jit: FP entry checks on random FP programs under changing FPCR and FPSR" {
+    for ([_]u64{ 0xa11ce, 0xb0b, 0xc0ffee }) |seed| try fpFuzz(seed, 300);
+}
+
+test "a64 jit: checked FP results that round up to the smallest normal hand back at level 1, one op per program" {
+    const words = [_]u32{
+        0x1e62_0820, // fmul d0, d1, d2
+        0x1f43_0823, // fmadd d3, d1, d2, d3 (d3 = 0)
+        0x6e62_dc24, // fmul v4.2d, v1.2d, v2.2d
+        0x4e62_cc25, // fmla v5.2d, v1.2d, v2.2d (v5 = 0)
+        0x1e27_0906, // fmul s6, s8, s7
+        0x4e27_cd09, // fmla v9.4s, v8.4s, v7.4s (v9 = 0)
+        0x4fc2_182a, // fmla v10.2d, v1.2d, v2.d[1] (v10 = 0)
+        svc,
+    };
+    const S = struct {
+        var which: u32 = 0;
+        fn set(m: *Machine) void {
+            const big: u64 = if (which == 0) 0x3fef_ffff_ffff_ffff else 0x3ff0_0000_0000_0000;
+            m.regs.v[1] = @as(u128, big) | (@as(u128, big) << 64);
+            m.regs.v[2] = @as(u128, 0x0010_0000_0000_0000) | (@as(u128, 0x0010_0000_0000_0000) << 64);
+            m.regs.v[3] = 0;
+            m.regs.v[5] = 0;
+            m.regs.v[10] = 0;
+            const bs: u32 = if (which == 0) 0x3f7f_ffff else 0x3f80_0000;
+            m.regs.v[8] = @bitCast([4]u32{ bs, bs, bs, bs });
+            m.regs.v[7] = @bitCast([4]u32{ 0x0080_0000, 0x0080_0000, 0x0080_0000, 0x0080_0000 });
+            m.regs.v[9] = 0;
+        }
+    };
+    for ([_]u32{ 0, 1 }) |w| {
+        S.which = w;
+        try fpLevelCase(&words, c.FPSR_IXC, 1, true, &S.set); // E = 1 results always go back
+        // One op per program: a hand-back by an earlier op would hide the later ones.
+        for (words[0 .. words.len - 1]) |word| try fpLevelCase(&.{ word, svc }, c.FPSR_IXC, 1, true, &S.set);
+        // Level 2 (UFC already set): the result is IEEE's, no hand-back needed.
+        for (words[0 .. words.len - 1]) |word| try fpLevelCase(&.{ word, svc }, c.FPSR_CUMULATIVE, 2, false, &S.set);
+    }
+}
+
+test "a64 jit: a module compiled at FP level 2 entered with one cumulative flag clear hands the op back" {
+    const Case = struct { word: u32, n: f64, m: f64, missing: u32 };
+    const cases = [_]Case{
+        .{ .word = 0x1e62_0820, .n = 1e308, .m = 10.0, .missing = c.FPSR_OFC }, // fmul d0, d1, d2: overflow
+        .{ .word = 0x1e62_0820, .n = 1e-300, .m = 1e-300, .missing = c.FPSR_UFC }, // underflow
+        .{ .word = 0x1e62_1820, .n = 1.0, .m = 0.0, .missing = c.FPSR_DZC }, // fdiv d0, d1, d2: x / 0
+        .{ .word = 0x1f42_0c20, .n = 1e308, .m = 10.0, .missing = c.FPSR_OFC }, // fmadd d0, d1, d2, d3
+        .{ .word = 0x1f42_0c20, .n = 1e-300, .m = 1e-300, .missing = c.FPSR_UFC },
+        .{ .word = 0x6e62_dc20, .n = 1e308, .m = 10.0, .missing = c.FPSR_OFC }, // fmul v0.2d
+        .{ .word = 0x6e62_fc20, .n = 1.0, .m = 0.0, .missing = c.FPSR_DZC }, // fdiv v0.2d
+        .{ .word = 0x4e62_cc20, .n = 1e-300, .m = 1e-300, .missing = c.FPSR_UFC }, // fmla v0.2d
+    };
+    for (cases) |x| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| m.code(0x10000, &.{ x.word, svc });
+        for (0..3) |pass| {
+            for (&ms) |*m| {
+                m.regs.pc = 0x10000;
+                m.regs.fpcr = 0;
+                m.regs.fpsr = if (pass == 0) c.FPSR_CUMULATIVE else c.FPSR_CUMULATIVE & ~x.missing;
+                const n: u64 = @bitCast(if (pass == 0) @as(f64, 1.5) else x.n);
+                const mm: u64 = @bitCast(if (pass == 0) @as(f64, 2.5) else x.m);
+                m.regs.v[1] = @as(u128, n) | (@as(u128, n) << 64);
+                m.regs.v[2] = @as(u128, mm) | (@as(u128, mm) << 64);
+                m.regs.v[3] = 0;
+                m.regs.v[0] = 0;
+            }
+            try t.expectEqual(ms[1].runRef(100), ms[0].run(100));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            if (jc.enabled and jc.simd_ok and pass == 0 and (x.word & 0xff00_0000 != 0x1f00_0000 or jc.fma_ok)) try t.expectEqual(@as(u8, 2), jitStats(&ms[0]).fp_emit_level);
+        }
+    }
+}
+
+test "a64 jit: scalar fused FMADD at FP level 1: overflow, underflow, inexact zeros, exact cancellation" {
+    const Case = struct { n: f64, m: f64, a: f64, handback: bool };
+    const cases = [_]Case{
+        .{ .n = 1e308, .m = 10.0, .a = 0.0, .handback = true }, // overflow
+        .{ .n = 1e-160, .m = 1e-160, .a = 0.0, .handback = true }, // subnormal result
+        .{ .n = 1e-200, .m = 1e-200, .a = 0.0, .handback = true }, // inexact zero (UFC, IXC)
+        .{ .n = 1e-200, .m = 1e-200, .a = -0.0, .handback = true }, // inexact -0 + 0
+        .{ .n = 3.0, .m = 0.5, .a = -1.5, .handback = false }, // exact cancellation (fineProduct)
+        .{ .n = 1.5, .m = 2.0, .a = 1.0, .handback = false },
+    };
+    const S = struct {
+        var x: Case = undefined;
+        fn set(m: *Machine) void {
+            m.regs.v[1] = @as(u64, @bitCast(x.n));
+            m.regs.v[2] = @as(u64, @bitCast(x.m));
+            m.regs.v[3] = @as(u64, @bitCast(x.a));
+        }
+        fn setS(m: *Machine) void {
+            m.regs.v[1] = @as(u32, @bitCast(@as(f32, @floatCast(x.n))));
+            m.regs.v[2] = @as(u32, @bitCast(@as(f32, @floatCast(x.m))));
+            m.regs.v[3] = @as(u32, @bitCast(@as(f32, @floatCast(x.a))));
+        }
+    };
+    for (cases) |x| {
+        S.x = x;
+        try fpLevelCase(&.{ 0x1f42_0c20, svc }, c.FPSR_IXC, 1, x.handback, &S.set); // fmadd d0, d1, d2, d3
+    }
+    const single = [_]Case{
+        .{ .n = 1e30, .m = 1e10, .a = 0.0, .handback = true }, // overflow
+        .{ .n = 1e-25, .m = 1e-20, .a = 0.0, .handback = true }, // subnormal
+        .{ .n = 1e-30, .m = 1e-25, .a = 0.0, .handback = true }, // inexact zero
+        .{ .n = 1e-30, .m = 1e-25, .a = -0.0, .handback = true },
+        .{ .n = 3.0, .m = 0.5, .a = -1.5, .handback = false },
+        .{ .n = 1.5, .m = 2.0, .a = 1.0, .handback = false },
+    };
+    for (single) |x| {
+        S.x = x;
+        try fpLevelCase(&.{ 0x1f02_0c20, svc }, c.FPSR_IXC, 1, x.handback, &S.setS); // fmadd s0, s1, s2, s3
+    }
+}
+
+fn blockAt(m: *Machine, pc: u64) ?*kwemu.Block {
+    for (m.cpu.blocks()) |*blk| if (blk.pc == pc and blk.n != 0) return blk;
+    return null;
+}
+
+test "a64 jit: passes per entry counted before a self-loop's compile: long, short and mostly one-pass loops; other blocks marked once" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const words = [_]u32{
+        0xf862_7a85, // ldr x5, [x20, x2, lsl #3]
+        0x9100_0442, // add x2, x2, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ffa1, // b.ne the ldr
+        svc,
+    };
+    const Case = struct { passes: u64, long_every: u64, long: u64, lo: u64, hi: u64 };
+    const cases = [_]Case{
+        .{ .passes = 100, .long_every = 0, .long = 0, .lo = 95, .hi = 100 }, // long
+        .{ .passes = 3, .long_every = 0, .long = 0, .lo = 2, .hi = 3 }, // short
+        .{ .passes = 1, .long_every = 8, .long = 30, .lo = 1, .hi = jc.iv_trip_min - 1 }, // one pass, now and then 30
+    };
+    for (cases) |x| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        if (!jc.simd_ok) return error.SkipZigTest;
+        m.code(0x10000, &words);
+        m.mapData(0x40000, 1);
+        // Count down, as a host that compiles at a threshold does (the
+        // unit tests' host compiles every block at its first entry).
+        m.cpu.priv.jit.threshold = 4000;
+        var e: u64 = 0;
+        while (e < 4000) : (e += 1) {
+            m.regs.pc = 0x10000;
+            m.regs.x[0] = if (x.long_every != 0 and e % x.long_every == x.long_every - 1) x.long else x.passes;
+            m.regs.x[2] = 0;
+            m.regs.x[20] = 0x40000;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100_000));
+            // The SVC's block is no self-loop: marked at its first entry.
+            try t.expectEqual(jc.iv_not_loop, blockAt(&m, 0x10010).?.jx.hits);
+            if (blockAt(&m, 0x10000).?.jx.st >= jc.compiled) break;
+        }
+        try t.expect(e >= 2 and e < 4000);
+        const trips = jc.ivFields(jitStats(&m), 0x10000) & jc.iv_passes;
+        if (trips < x.lo or trips > x.hi) {
+            std.debug.print("{d} passes per entry: counted {d} after {d} entries\n", .{ x.passes, trips, e + 1 });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// Runs `words` at 0x10000 on the JIT and the reference with `setup`, which
+/// maps data and sets registers; the event, all registers and icount must
+/// match.
+fn windowLockstep(words: []const u32, setup: *const fn (m: *Machine) void, budget: u64) !void {
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.code(0x10000, words);
+        setup(m);
+        m.regs.pc = 0x10000;
+    }
+    const et = ms[0].run(budget);
+    const er = ms[1].runRef(budget);
+    try t.expectEqual(er, et);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+}
+
+/// Maps `pages` RW pages at va onto frames in reverse order with a gap
+/// frame between them, so that neighbouring pages are not neighbours in
+/// host memory (a wrong page's addend then reads other data).
+fn mapScattered(m: *Machine, va: u64, pages: usize, mul: u8) void {
+    var fr: [64]u64 = undefined;
+    for (0..pages) |i| {
+        fr[i] = m.frame();
+        _ = m.frame();
+    }
+    for (0..pages) |i| m.map(va + i * 4096, fr[pages - 1 - i], 2 | 4);
+    for (0..pages * 4096) |i| m.at(va + i)[0] = @truncate(i *% mul +% (i >> 12) *% 41 +% (va >> 12) *% 101 +% 7);
+}
+
+test "a64 jit: a 32-bit index add wraps inside a page window's page" {
+    // ldr x5, [x20, x2]; add x9, x9, x5; add w2, w2, #8: the address jumps
+    // back by 4 GiB after 32 passes, mid-page (x20 not page aligned).
+    const words = [_]u32{ 0xf862_6a85, 0x8b05_0129, 0x1100_2042, 0xf100_0400, 0x54ff_ff81, svc };
+    try windowLockstep(&words, struct {
+        fn f(m: *Machine) void {
+            mapScattered(m, 0x40000, 2, 13);
+            mapScattered(m, 0x1_0004_0000, 2, 29);
+            m.regs.x[0] = 64;
+            m.regs.x[2] = 0xffff_ff00;
+            m.regs.x[20] = 0x40800;
+        }
+    }.f, 100_000);
+}
+
+test "a64 jit: a MOV W copy of a 64-bit index wraps inside a page window's page" {
+    // mov w10, w2; ldr x5, [x20, x10]; add x9, x9, x5; add x2, x2, #8
+    const words = [_]u32{ 0x2a02_03ea, 0xf86a_6a85, 0x8b05_0129, 0x9100_2042, 0xf100_0400, 0x54ff_ff61, svc };
+    try windowLockstep(&words, struct {
+        fn f(m: *Machine) void {
+            mapScattered(m, 0x40000, 2, 13);
+            mapScattered(m, 0x1_0004_0000, 2, 29);
+            m.regs.x[0] = 64;
+            m.regs.x[2] = 0xffff_ff00;
+            m.regs.x[20] = 0x40800;
+        }
+    }.f, 100_000);
+}
+
+test "a64 jit: an index set from another moving register is not a stride of its own" {
+    // ldr x5, [x20, x2]; add x9, x9, x5; add x3, x3, #16; add x2, x3, #8
+    const words = [_]u32{ 0xf862_6a85, 0x8b05_0129, 0x9100_4063, 0x9100_2062, 0xf100_0400, 0x54ff_ff61, svc };
+    try windowLockstep(&words, struct {
+        fn f(m: *Machine) void {
+            mapScattered(m, 0x40000, 4, 13);
+            m.regs.x[0] = 100;
+            m.regs.x[2] = 0;
+            m.regs.x[3] = 0x1000;
+            m.regs.x[20] = 0x40000;
+        }
+    }.f, 100_000);
+}
+
+test "a64 jit: LSR-shifted, 32-bit and SUB register forms give an address no page window" {
+    // add x10, x20, x2, lsr #1 / add w10, w20, w2 / sub x10, x20, x2; ldr x5, [x10]; add x9, x9, x5; add x2, x2, #8
+    for ([_]u32{ 0x8b42_068a, 0x0b02_028a, 0xcb02_028a }) |form| {
+        const words = [_]u32{ form, 0xf940_0145, 0x8b05_0129, 0x9100_2042, 0xf100_0400, 0x54ff_ff61, svc };
+        try windowLockstep(&words, struct {
+            fn f(m: *Machine) void {
+                mapScattered(m, 0x40000, 8, 13);
+                m.regs.x[0] = 300;
+                m.regs.x[2] = 0x2000;
+                m.regs.x[20] = 0x44000;
+            }
+        }.f, 100_000);
+    }
+}
+
+test "a64 jit: a store window over the loop's own code page rewrites the loop" {
+    // loop: str w5, [x19, x3, lsl #2]; sub x3, x3, #1; add x7, x7, #1; subs x0, x0, #1; b.ne loop
+    // x3 counts down from 40 to the add x7 (and then the sub): w5 = add x7, x7, #2.
+    const words = [_]u32{ 0xb823_7a65, 0xd100_0463, 0x9100_04e7, 0xf100_0400, 0x54ff_ff81, svc };
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    for (&ms) |*m| {
+        m.map(0x10000, m.frame(), 2 | 4 | 8);
+        for (0..1024) |i| std.mem.writeInt(u32, m.at(0x10000 + 4 * i)[0..4], svc, .little);
+        for (words, 0..) |w, i| std.mem.writeInt(u32, m.at(0x10000 + 4 * i)[0..4], w, .little);
+        m.regs.x[0] = 200;
+        m.regs.x[3] = 40;
+        m.regs.x[5] = 0x9100_08e7; // add x7, x7, #2
+        m.regs.x[19] = 0x10000;
+        m.regs.pc = 0x10000;
+    }
+    const et = ms[0].run(100_000);
+    const er = ms[1].runRef(100_000);
+    try t.expectEqual(er, et);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    try t.expect(std.mem.eql(u8, ms[0].at(0x10000)[0..4096], ms[1].at(0x10000)[0..4096]));
+}
+
+test "a64 jit: page windows of two store groups and a load group, the second store's pages faulting in" {
+    // ldr x6, [x22, x3, lsl #3]; str x6, [x21, x3, lsl #3]; str x3, [x23, x3, lsl #4]; add x3, x3, #1
+    const words = [_]u32{ 0xf863_7ac6, 0xf823_7aa6, 0xf823_7ae3 | (0 << 12), 0x9100_0463, 0xf100_0400, 0x54ff_ff61, svc };
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    var evs: [2]u32 = undefined;
+    for (&ms, 0..) |*m, i| {
+        mapScattered(m, 0x40000, 4, 13);
+        m.mapData(0x50000, 4);
+        m.code(0x10000, &words);
+        m.regs.x[0] = 1500;
+        m.regs.x[3] = 3;
+        m.regs.x[21] = 0x50008;
+        m.regs.x[22] = 0x40010;
+        m.regs.x[23] = 0x80004;
+        var faults: usize = 0;
+        while (true) {
+            const ev = if (i == 0) m.run(1_000_000) else m.runRef(1_000_000);
+            if (ev != mach.EV_FAULT) {
+                evs[i] = ev;
+                break;
+            }
+            faults += 1;
+            try t.expect(faults < 64);
+            m.mapData(m.cpu.priv.fault_addr & ~@as(u64, 4095), 1);
+        }
+    }
+    try t.expectEqual(evs[1], evs[0]);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+    try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+    for (0..4) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x50000 + 4096 * pg)[0..4096], ms[1].at(0x50000 + 4096 * pg)[0..4096]));
+    for (0..3) |pg| try t.expect(std.mem.eql(u8, ms[0].at(0x80000 + 4096 * pg)[0..4096], ms[1].at(0x80000 + 4096 * pg)[0..4096]));
+}
+
+test "a64 jit: a UXTW index of a 64-bit add wraps inside a page window's page" {
+    // ldr x5, [x20, w2, uxtw]; add x9, x9, x5; add x2, x2, #8
+    const words = [_]u32{ 0xf862_4a85, 0x8b05_0129, 0x9100_2042, 0xf100_0400, 0x54ff_ff81, svc };
+    try windowLockstep(&words, struct {
+        fn f(m: *Machine) void {
+            mapScattered(m, 0x40000, 2, 13);
+            mapScattered(m, 0x1_0004_0000, 2, 29);
+            m.regs.x[0] = 64;
+            m.regs.x[2] = 0xffff_ff00;
+            m.regs.x[20] = 0x40800;
+        }
+    }.f, 100_000);
+}
+
+/// FP self-loops over strided memory: page windows (mem.zig `loopHead`)
+/// and FP entry checks (emit.zig `fpEntry`) in one module. Data pages are
+/// mapped on first touch (a fault, then the program goes on) to frames that
+/// are not neighbours in host memory, each page's words its own.
+const FpStride = struct {
+    const load_va: u64 = 0x100000; // x20 + 8 * x2
+    const store_va: u64 = 0x200000; // x21 + 8 * x3, x21 + 16 * x3
+    const q_va: u64 = 0x300000; // x22, post-indexed by 16
+    const region_pages = 64;
+    const loads = [_]u32{
+        0xfc62_7a81, // ldr d1, [x20, x2, lsl #3]
+        0xf862_7a85, // ldr x5, [x20, x2, lsl #3]
+        0x3cc1_06c3, // ldr q3, [x22], #16
+        0xfd40_068e, // ldr d14, [x20, #8] (a hoisted base)
+    };
+    const stores = [_]u32{
+        0xfc23_7aa0, // str d0, [x21, x3, lsl #3]
+        0x3ca3_7aa4, // str q4, [x21, x3, lsl #4]
+    };
+    const fp = [_]u32{
+        0x1e61_2800, // fadd d0, d0, d1
+        0x1e66_0824, // fmul d4, d1, d6
+        0x1e61_18c7, // fdiv d7, d6, d1
+        0x1f46_0020, // fmadd d0, d1, d6, d0
+        0x6e69_dc68, // fmul v8.2d, v3.2d, v9.2d
+        0x4e63_d54a, // fadd v10.2d, v10.2d, v3.2d
+        0x1e61_c02b, // fsqrt d11, d1
+        0x1e61_384c, // fsub d12, d2, d1
+        0x1e62_402d, // fcvt s13, d1
+        0x1e2d_09b0, // fmul s16, s13, s13
+        0x1e66_882f, // fnmul d15, d1, d6
+        0x9e67_00a2, // fmov d2, x5
+    };
+    const steps = [_]i64{ 1, 3, -1, -2, 7, 64, 255 };
+    const fpcrs = [_]u32{ 0, 0, 0, 0, c.FPCR_FZ, 2 << c.FPCR_RMODE_SHIFT, c.FPCR_DN };
+    const fpsrs = [_]u32{ c.FPSR_IXC, c.FPSR_IXC, c.FPSR_CUMULATIVE, c.FPSR_CUMULATIVE, 0, c.FPSR_CUMULATIVE & ~c.FPSR_UFC, c.FPSR_CUMULATIVE & ~c.FPSR_IXC, c.FPSR_IXC | c.FPSR_QC | c.FPSR_IDC };
+    const counts = [_]u64{ 1, 2, 5, 7, 9, 40, 300, 1100, 3000 };
+    const budgets = [_]u64{ 1_000_000, 1_000_000, 977, 4093, 50_000 };
+
+    /// A program: the loop at 0x10000, its SVC, and SVC behind it.
+    const Prog = struct { words: [1024]u32, n: usize, step: i64, s_down: bool };
+
+    fn program(r: std.Random) Prog {
+        var p: Prog = .{ .words = @splat(svc), .n = 0, .step = steps[r.uintLessThan(usize, steps.len)], .s_down = r.uintLessThan(u32, 4) == 0 };
+        const w = &p.words;
+        var n: usize = 0;
+        // Op 0: a window site or an FP op.
+        w[n] = if (r.boolean()) loads[r.uintLessThan(usize, 2)] else fp[r.uintLessThan(usize, fp.len)];
+        n += 1;
+        const body = 2 + r.uintLessThan(usize, 8);
+        var x5 = w[0] == loads[1];
+        for (0..body) |_| {
+            switch (r.uintLessThan(u32, 10)) {
+                0, 1, 2 => w[n] = loads[r.uintLessThan(usize, loads.len)],
+                3, 4 => w[n] = stores[r.uintLessThan(usize, stores.len)],
+                5 => if (x5 and r.uintLessThan(u32, 3) == 0) {
+                    w[n] = 0xb400_2005; // cbz x5, +1024: a side exit into SVC
+                } else {
+                    w[n] = fp[r.uintLessThan(usize, fp.len)];
+                },
+                else => w[n] = fp[r.uintLessThan(usize, fp.len)],
+            }
+            if (w[n] == loads[1]) x5 = true;
+            n += 1;
+        }
+        // The index steps, anywhere after op 0.
+        const k = @abs(p.step);
+        const at = 1 + r.uintLessThan(usize, n);
+        std.mem.copyBackwards(u32, w[at + 2 .. n + 2], w[at..n]);
+        w[at] = (if (p.step > 0) @as(u32, 0x9100_0042) else 0xd100_0042) | (@as(u32, @intCast(k)) << 10); // add/sub x2, x2, #k
+        w[at + 1] = if (p.s_down) 0xd100_0463 else 0x9100_0463; // sub/add x3, x3, #1
+        n += 2;
+        w[n] = 0xf100_0400; // subs x0, x0, #1
+        n += 1;
+        w[n] = 0x5400_0001 | (@as(u32, @truncate((0 -% n) & 0x7ffff)) << 5); // b.ne 0x10000
+        n += 1;
+        p.n = n;
+        return p;
+    }
+
+    /// Bits of the double word at va: in [0.5, 2), and on one page in four
+    /// now and then a zero, a huge or tiny value, a NaN or an infinity (FP
+    /// hand-backs, which end a window early).
+    fn word(va: u64, salt: u64) u64 {
+        const h = std.hash.int(va ^ salt);
+        const edgy = std.hash.int((va >> 12) ^ salt) & 3 == 0;
+        return switch (if (edgy) h & 63 else 63) {
+            0 => 0,
+            1 => 0x7e37_e43c_8800_759c, // 1e300
+            2 => 0x01a5_6e1f_c2f8_f359, // 1e-300
+            3 => 0x7ff8_0000_0000_1234,
+            4 => 0x7ff0_0000_0000_0000,
+            else => (@as(u64, 0x3fe + (h >> 7 & 1)) << 52) | (h >> 12 & ((1 << 52) - 1)),
+        };
+    }
+
+    fn inRegion(va: u64) bool {
+        for ([_]u64{ load_va, store_va, q_va }) |base| if (va >= base and va < base + region_pages * 4096) return true;
+        return false;
+    }
+
+    /// Maps the page at va to a fresh frame, with a frame of other bytes
+    /// after it, and fills it.
+    fn mapPage(m: *Machine, va: u64, salt: u64) void {
+        const pa = m.frame();
+        @memset(m.bytes(m.frame()), 0xa5);
+        m.map(va, pa, 2 | 4);
+        const page = m.bytes(pa);
+        for (0..512) |i| std.mem.writeInt(u64, page[8 * i ..][0..8], word(va + 8 * i, salt), .little);
+    }
+
+    fn vreg(r: std.Random) u128 {
+        const d = [_]u64{ 0x3ff8_0000_0000_0000, 0x3fe0_0000_0000_0001, 0x4008_0000_0000_0000, 0, 0x7e37_e43c_8800_759c, 0x01a5_6e1f_c2f8_f359, 0xbff0_0000_0000_0000 };
+        const lo = if (r.uintLessThan(u32, 4) == 0) d[r.uintLessThan(usize, d.len)] else d[0];
+        const hi = if (r.uintLessThan(u32, 4) == 0) d[r.uintLessThan(usize, d.len)] else d[2];
+        return @as(u128, hi) << 64 | lo;
+    }
+
+    /// One entry's registers: counts and positions that keep every stream
+    /// in its region, FP state and FP operands.
+    fn entry(r: std.Random, p: *const Prog, regs: *c.Regs, fresh: bool) void {
+        regs.fpcr = fpcrs[r.uintLessThan(usize, fpcrs.len)];
+        regs.fpsr = fpsrs[r.uintLessThan(usize, fpsrs.len)];
+        if (!fresh) return; // stopped by the budget: go on with the loop
+        const k: u64 = @abs(p.step);
+        const words: u64 = region_pages * 512 - 2;
+        const n: u64 = @min(counts[r.uintLessThan(usize, counts.len)], words / k - 1, region_pages * 256 - 2);
+        regs.pc = 0x10000;
+        regs.x[0] = n;
+        const x2 = r.uintLessThan(u64, words - n * k);
+        regs.x[2] = if (p.step > 0) x2 else x2 + n * k;
+        const x3 = r.uintLessThan(u64, region_pages * 256 - 1 - n);
+        regs.x[3] = if (p.s_down) x3 + n else x3;
+        regs.x[20] = load_va;
+        regs.x[21] = store_va;
+        regs.x[22] = q_va + 16 * r.uintLessThan(u64, region_pages * 256 - n - 1);
+        regs.v[0] = vreg(r);
+        regs.v[6] = vreg(r);
+        regs.v[9] = vreg(r);
+        regs.v[10] = vreg(r);
+    }
+};
+
+test "a64 jit: FP self-loops over strided loads and stores match the interpreter at every FP level, across window misses, faults and FPCR/FPSR changes" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_f00d);
+    const r = prng.random();
+    var levels = [3]bool{ false, false, false };
+    for (0..64) |round| {
+        const p = FpStride.program(r);
+        const salt = r.int(u64);
+        var ms = [2]Machine{ try Machine.initSize(t.allocator, 4 << 20), try Machine.initSize(t.allocator, 4 << 20) };
+        defer for (&ms) |*m| m.deinit();
+        // Pages mapped on first touch, per machine: the same ones.
+        var mapped: [2][3 * FpStride.region_pages]u64 = undefined;
+        var nmapped = [2]usize{ 0, 0 };
+        for (&ms) |*m| m.code(0x10000, &p.words);
+        // Some pages mapped up front, the rest on first touch.
+        for ([_]u64{ FpStride.load_va, FpStride.store_va, FpStride.q_va }) |base| for (0..FpStride.region_pages) |pg| {
+            if (r.uintLessThan(u32, 3) != 0) continue;
+            for (&ms, 0..) |*m, i| {
+                FpStride.mapPage(m, base + 4096 * pg, salt);
+                mapped[i][nmapped[i]] = base + 4096 * pg;
+                nmapped[i] += 1;
+            }
+        };
+        // Some programs count down first, so short loops keep their
+        // per-access checks (jc.iv_trip_min).
+        if (jc.enabled and round % 3 == 0) ms[0].cpu.priv.jit.threshold = 200;
+        var regs: c.Regs = .{};
+        var fresh = true;
+        for (0..12) |e| {
+            FpStride.entry(r, &p, &regs, fresh);
+            if (e < 2) {
+                // Compile at level 1 or 2.
+                regs.fpcr = 0;
+                regs.fpsr = if (round % 2 == 0) c.FPSR_IXC else c.FPSR_CUMULATIVE;
+            }
+            const budget = FpStride.budgets[r.uintLessThan(usize, FpStride.budgets.len)];
+            var evs: [2]u32 = undefined;
+            for (&ms, 0..) |*m, i| {
+                m.regs = regs;
+                var faults: usize = 0;
+                while (true) {
+                    const ev = if (i == 0) m.run(budget) else m.runRef(budget);
+                    if (ev != mach.EV_FAULT) {
+                        evs[i] = ev;
+                        break;
+                    }
+                    const va = m.cpu.priv.fault_addr & ~@as(u64, 4095);
+                    try t.expect(FpStride.inRegion(va));
+                    faults += 1;
+                    try t.expect(faults <= 3 * FpStride.region_pages);
+                    FpStride.mapPage(m, va, salt);
+                    mapped[i][nmapped[i]] = va;
+                    nmapped[i] += 1;
+                }
+            }
+            if (jc.enabled and e == 0) levels[jitStats(&ms[0]).fp_emit_level] = true;
+            if (evs[0] != evs[1] or !std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)) or ms[0].cpu.icount != ms[1].cpu.icount) {
+                std.debug.print("round {d} entry {d}: event {d} (ref {d}), icount {d} (ref {d}), fpcr {x} fpsr {x} (ref {x})\n", .{ round, e, evs[0], evs[1], ms[0].cpu.icount, ms[1].cpu.icount, regs.fpcr, ms[0].regs.fpsr, ms[1].regs.fpsr });
+                for (p.words[0..p.n]) |x| std.debug.print("  {x:0>8}\n", .{x});
+                return error.TestUnexpectedResult;
+            }
+            try t.expect(evs[1] == mach.EV_SYSCALL or evs[1] == mach.EV_BUDGET);
+            regs = ms[1].regs;
+            fresh = evs[1] == mach.EV_SYSCALL;
+        }
+        try t.expectEqualSlices(u64, mapped[1][0..nmapped[1]], mapped[0][0..nmapped[0]]);
+        for (mapped[1][0..nmapped[1]]) |va| try t.expectEqualSlices(u8, ms[1].at(va)[0..4096], ms[0].at(va)[0..4096]);
+    }
+    if (jc.enabled and jc.simd_ok) try t.expect(levels[1] and levels[2]);
+}
+
+/// A loop of 4 passes over x20 + 8 * x2 whose op 0, the load, is a window
+/// site and whose FADD is behind the FP entry check.
+const short_fp_loop = [_]u32{
+    0xf862_7a85, // ldr x5, [x20, x2, lsl #3]
+    0x8b05_0129, // add x9, x9, x5
+    0x1e61_2800, // fadd d0, d0, d1
+    0x9100_0442, // add x2, x2, #1
+    0xf100_0400, // subs x0, x0, #1
+    0x54ff_ff61, // b.ne the ldr
+    svc,
+};
+
+test "a64 jit: failed FP entry checks at a short loop's window site do not count toward giving it page windows" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    if (!jc.simd_ok or !jc.table_ok) return error.SkipZigTest;
+    m.code(0x10000, &short_fp_loop);
+    m.mapData(0x40000, 24);
+    // Count 4 passes per entry before the compile: no windows, op 0 is a
+    // window site (PoolEntry.iv_sites).
+    m.cpu.priv.jit.threshold = 100;
+    var page: u64 = 0;
+    for (0..12) |_| {
+        m.regs.pc = 0x10000;
+        m.regs.x[0] = 4;
+        m.regs.x[2] = 0;
+        m.regs.x[20] = 0x40000;
+        m.regs.fpcr = 0;
+        m.regs.fpsr = c.FPSR_CUMULATIVE;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1000));
+    }
+    const st = jitStats(&m);
+    try t.expectEqual(@as(u64, 1), st.compiles);
+    try t.expectEqual(@as(u8, 2), st.fp_emit_level);
+    try t.expectEqual(@as(u64, 0), jc.ivFields(st, 0x10000) & jc.iv_force);
+    // 8 entries whose FP check fails at op 0 (FPSR.UFC clear), each one pass,
+    // and 8 whose load misses the TLB at op 0 (a page not touched before),
+    // alternating: only the misses count (jc.ivHandBack), 8 of iv_up_limit.
+    for (0..16) |i| {
+        m.regs.pc = 0x10000;
+        m.regs.x[0] = 1;
+        m.regs.x[2] = 0;
+        m.regs.fpcr = 0;
+        if (i % 2 == 0) {
+            m.regs.x[20] = 0x40000;
+            m.regs.fpsr = c.FPSR_CUMULATIVE & ~c.FPSR_UFC;
+        } else {
+            page += 1;
+            m.regs.x[20] = 0x40000 + 4096 * page;
+            m.regs.fpsr = c.FPSR_CUMULATIVE;
+        }
+        const hb = st.handbacks;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(1000));
+        try t.expectEqual(hb + 1, st.handbacks);
+    }
+    try t.expectEqual(@as(u64, 0), jc.ivFields(st, 0x10000) & jc.iv_force);
+    try t.expectEqual(@as(u64, 1), st.compiles);
+    try t.expectEqual(@as(u64, 0), st.frees);
+}
+
+test "a64 jit: page-window hand-backs do not lower a module's FP level, and FP and window failures bound its recompiles" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Two streams dtlb_n pages apart evict each other's TLB entry at every
+    // probe (the windows hand back), and an FADD behind the entry check.
+    const words = [_]u32{
+        0xf863_7ac6, // ldr x6, [x22, x3, lsl #3]
+        0xf863_7ae7, // ldr x7, [x23, x3, lsl #3]
+        0x9e67_00e1, // fmov d1, x7
+        0x1e61_2800, // fadd d0, d0, d1
+        0x8b06_0129, // add x9, x9, x6
+        0x9100_0463, // add x3, x3, #1
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff21, // b.ne the first ldr
+        svc,
+    };
+    const apart: u64 = kwemu.dtlb_n * 4096;
+    for ([_]bool{ false, true }) |fp_fails| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &words);
+            m.mapData(0x40000, 2);
+            m.mapData(0x40000 + apart, 2);
+            for (0..1024) |i| {
+                std.mem.writeInt(u64, m.at(0x40000 + 8 * i)[0..8], i *% 7 +% 1, .little);
+                std.mem.writeInt(u64, m.at(0x40000 + apart + 8 * i)[0..8], @as(u64, @bitCast(@as(f64, @floatFromInt(i)) * 0.25 + 1.0)), .little);
+            }
+        }
+        // 200 entries of 900 passes; with fp_fails every third one enters
+        // with FPSR.IXC clear, so its FP entry check fails.
+        for (0..200) |e| {
+            for (&ms) |*m| {
+                m.regs.pc = 0x10000;
+                m.regs.x[0] = 900;
+                m.regs.x[3] = 0;
+                m.regs.x[22] = 0x40000;
+                m.regs.x[23] = 0x40000 + apart;
+                m.regs.fpcr = 0;
+                m.regs.fpsr = if (fp_fails and e % 3 == 2) 0 else c.FPSR_CUMULATIVE;
+            }
+            try t.expectEqual(ms[1].runRef(100_000), ms[0].run(100_000));
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        }
+        if (!jc.simd_ok or !jc.table_ok) continue;
+        const st = jitStats(&ms[0]);
+        try t.expect(jc.ivFields(st, 0x10000) & jc.iv_no != 0);
+        if (!fp_fails) {
+            // Hundreds of window hand-backs, no failed FP check.
+            try t.expect(st.handbacks >= jc.iv_miss_limit);
+            try t.expectEqual(@as(u8, 2), jc.fpCap(ms[0].cpu, 0x10000));
+            try t.expectEqual(@as(u64, 1), st.frees);
+        } else {
+            try t.expect(jc.fpCap(ms[0].cpu, 0x10000) < 2);
+            // One free per step down of the FP level (2 to 1, 1 to 0) and
+            // one when the windows go: neither count undoes the other's
+            // step, so the loop's module is compiled at most 4 times.
+            try t.expect(st.frees <= 3);
+        }
+    }
+}
+
+test "a64 jit: FCMP/FCMPE/FCCMP/FCCMPE NaNs and FZ subnormal interaction" {
+    // Compare S/D pairs across qNaN, sNaN, subnormal, normal, zero with FPCR=0 and FPCR_FZ.
+    const insns = [_]u32{
+        0x1e22_2020, // fcmp s1, s2
+        0x1e22_2030, // fcmpe s1, s2
+        0x1e20_2028, // fcmp s1, #0.0
+        0x1e20_2038, // fcmpe s1, #0.0
+        0x1e62_2020, // fcmp d1, d2
+        0x1e62_2030, // fcmpe d1, d2
+        0x1e22_0425, // fccmp s1, s2, #5, eq
+        0x1e22_0435, // fccmpe s1, s2, #5, eq
+        0x1e62_0425, // fccmp d1, d2, #5, eq
+        0x1e62_0435, // fccmpe d1, d2, #5, eq
+    };
+    const vals_s = [_]u32{ 0, 1, 0x3f80_0000, 0x7fc0_0001, 0x7f80_0001 };
+    const vals_d = [_]u64{ 0, 1, 0x3ff0_0000_0000_0000, 0x7ff8_0000_0000_0001, 0x7ff0_0000_0000_0001 };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    for (insns, 0..) |insn, idx| {
+        const dbl = (insn >> 22) & 1 != 0;
+        const pc = 0x10000 + @as(u64, @intCast(idx)) * 0x1000;
+        m.code(pc, &.{ insn, svc });
+        for ([_]u32{ 0, c.FPCR_FZ }) |fpcr| {
+            for ([_]u32{ 0, c.Z }) |nzcv| {
+                const nvals = if (dbl) vals_d.len else vals_s.len;
+                for (0..nvals) |i| for (0..nvals) |j| {
+                    m.regs = std.mem.zeroes(@TypeOf(m.regs));
+                    m.regs.pc = pc;
+                    m.regs.fpcr = fpcr;
+                    m.regs.nzcv = nzcv;
+                    m.regs.v[1] = if (dbl) vals_d[i] else vals_s[i];
+                    m.regs.v[2] = if (dbl) vals_d[j] else vals_s[j];
+                    const saved = m.regs;
+                    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.runRef(100));
+                    const expected = m.regs;
+                    m.regs = saved;
+                    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+                    try t.expectEqual(expected.nzcv, m.regs.nzcv);
+                    try t.expectEqual(expected.fpsr, m.regs.fpsr);
+                };
+            }
+        }
+    }
+}
+
+/// The low 64 (double) or 32 (single) bits of v are a denormal.
+fn fpDenormal(v: u64, dbl: bool) bool {
+    return if (dbl) v << 1 >> 53 == 0 and v << 1 != 0 else v << 33 >> 56 == 0 and v << 33 != 0;
+}
+/// The low 64 (double) or 32 (single) bits of v are a NaN.
+fn fpNan(v: u64, dbl: bool) bool {
+    return if (dbl) v << 1 > 0xffe0_0000_0000_0000 else v << 33 > 0xff00_0000_0000_0000;
+}
+
+test "a64 jit: inline FCMP/FCCMP NaN compares match the interpreter and hand back only FZ denormals" {
+    // Executed compares with a NaN operand stay inline (NZCV = 0011; IOC for
+    // the E forms or a signalling NaN); with FPCR.FZ a denormal operand hands
+    // back, so that the interpreter raises IDC. Single operands carry other
+    // bits above bit 31, which the compare must ignore.
+    const Insn = struct { w: [6]u32, dbl: bool, zero: bool = false, cond: bool = false };
+    const one = struct {
+        fn of(w: u32, dbl: bool, zero: bool, cond: bool) Insn {
+            return .{ .w = .{ w, svc, 0, 0, 0, 0 }, .dbl = dbl, .zero = zero, .cond = cond };
+        }
+    }.of;
+    const insns = [_]Insn{
+        one(0x1e22_2020, false, false, false), // fcmp s1, s2
+        one(0x1e22_2030, false, false, false), // fcmpe s1, s2
+        one(0x1e20_2028, false, true, false), // fcmp s1, #0.0
+        one(0x1e20_2038, false, true, false), // fcmpe s1, #0.0
+        one(0x1e62_2020, true, false, false), // fcmp d1, d2
+        one(0x1e62_2030, true, false, false), // fcmpe d1, d2
+        one(0x1e60_2028, true, true, false), // fcmp d1, #0.0
+        one(0x1e60_2038, true, true, false), // fcmpe d1, #0.0
+        one(0x1e61_2020, true, false, false), // fcmp d1, d1
+        one(0x1e22_0425, false, false, true), // fccmp s1, s2, #5, eq
+        one(0x1e22_0435, false, false, true), // fccmpe s1, s2, #5, eq
+        one(0x1e62_0425, true, false, true), // fccmp d1, d2, #5, eq
+        one(0x1e62_0435, true, false, true), // fccmpe d1, d2, #5, eq
+        // fcmp d1, d2; cset x3, vs; fcmpe d2, #0.0; cset x4, hi; mrs x5, nzcv
+        .{ .w = .{ 0x1e62_2020, 0x9a9f_77e3, 0x1e60_2058, 0x9a9f_97e4, 0xd53b_4205, svc }, .dbl = true },
+    };
+    const vals_s = [_]u32{
+        0, 0x8000_0000, 1, 0x007f_ffff, 0x0080_0000, 0x3f80_0000, 0xbfc0_0000, 0x7f7f_ffff, // zeros, denormals, normals
+        0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x7fc1_2345, 0xffc0_0001, // infinities, quiet NaNs
+        0x7f80_0001, 0x7fbf_ffff, 0xff80_4321, // signalling NaNs
+    };
+    const vals_d = [_]u64{
+        0,                     0x8000_0000_0000_0000, 1,                     0x000f_ffff_ffff_ffff,
+        0x0010_0000_0000_0000, 0x3ff0_0000_0000_0000, 0xbff8_0000_0000_0000, 0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x7ff8_0000_0000_0000, 0x7ff8_0000_1234_5678,
+        0xfff8_0000_0000_0001, 0x7ff0_0000_0000_0001, 0x7ff7_ffff_ffff_ffff, 0xfff0_0000_8765_4321,
+    };
+    const hi: u128 = 0x0123_4567_89ab_cdef_0000_0000_0000_0000;
+    var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+    var inline_nan: u64 = 0;
+    for (insns, 0..) |in, idx| {
+        const pc = 0x10000 + @as(u64, @intCast(idx)) * 0x1000;
+        for (&ms) |*m| m.code(pc, &in.w);
+        const n = if (in.dbl) vals_d.len else vals_s.len;
+        for ([_]u32{ 0, c.FPCR_FZ, c.FPCR_FZ | c.FPCR_DN | (1 << c.FPCR_RMODE_SHIFT), 3 << c.FPCR_RMODE_SHIFT }) |fpcr| {
+            for ([_]u32{ 0, c.FPSR_IXC | c.FPSR_UFC, c.FPSR_IOC }) |fpsr| {
+                for ([_]u32{ 0, c.Z }) |nzcv| {
+                    if (nzcv != 0 and !in.cond) continue;
+                    for (0..n) |i| for (0..if (in.zero or idx == 8) 1 else n) |j| {
+                        const x: u64 = if (in.dbl) vals_d[i] else @as(u64, vals_s[i]) | 0xdead_beef_0000_0000;
+                        const y: u64 = if (in.dbl) vals_d[j] else @as(u64, vals_s[j]) | 0x0000_0001_0000_0000;
+                        for (&ms) |*m| {
+                            m.regs = std.mem.zeroes(@TypeOf(m.regs));
+                            m.regs.pc = pc;
+                            m.regs.fpcr = fpcr;
+                            m.regs.fpsr = fpsr;
+                            m.regs.nzcv = nzcv;
+                            m.regs.v[1] = hi | x;
+                            m.regs.v[2] = hi | y;
+                        }
+                        const entries, const handbacks = if (jc.enabled) .{ jitStats(&ms[0]).entries, jitStats(&ms[0]).handbacks } else .{ 0, 0 };
+                        const et = ms[0].run(100);
+                        try t.expectEqual(ms[1].runRef(100), et);
+                        try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+                        if (!jc.enabled) continue;
+                        // A compare runs unless FCCMP's condition (EQ) fails.
+                        const runs = !in.cond or nzcv == c.Z;
+                        const ym = if (in.zero) 0 else if (idx == 8) x else y;
+                        const fz_back = fpcr & c.FPCR_FZ != 0 and (fpDenormal(x, in.dbl) or fpDenormal(ym, in.dbl));
+                        const st = jitStats(&ms[0]);
+                        try t.expect(st.entries > entries);
+                        try t.expectEqual(@as(u64, @intFromBool(runs and fz_back)), st.handbacks - handbacks);
+                        if (runs and !fz_back and (fpNan(x, in.dbl) or fpNan(ym, in.dbl))) inline_nan += 1;
+                    };
+                }
+            }
+        }
+    }
+    if (jc.enabled) try t.expect(inline_nan > 1000);
 }

@@ -7,6 +7,10 @@ Subject: [PATCH] wasm: add kw_dax.config for XFS, FS_DAX, and kwdax
  arch/wasm/configs/kw_dax.config | 15 +++++++++++++++
  1 file changed, 15 insertions(+)
  create mode 100644 arch/wasm/configs/kw_dax.config
+---
+ arch/wasm/configs/kw_dax.config | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+ create mode 100644 arch/wasm/configs/kw_dax.config
 
 diff --git a/arch/wasm/configs/kw_dax.config b/arch/wasm/configs/kw_dax.config
 new file mode 100644

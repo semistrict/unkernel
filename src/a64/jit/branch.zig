@@ -615,9 +615,8 @@ const Pair = struct {
 /// Whether some module of m's CPU holds a region of several members.
 fn regionFormed(m: *Machine) bool {
     if (!jc.enabled) return false;
-    const st = &m.cpu.priv.jit;
-    for (st.owner, st.members) |o, ms| {
-        if (o != 0 and ms[1] != 0) return true;
+    for (jc.pool(m.cpu)) |e| {
+        if (e.owner != 0 and e.members[1] != 0) return true;
     }
     return false;
 }
@@ -837,13 +836,12 @@ const guest_loop: Loop = .{ .p0 = &(.{ movz(3, 3), encCbz(true, false, 9, 0x1000
 /// code copied into a module that is not its home).
 fn guestAt(m: *Machine, pc: u64) bool {
     if (!jc.enabled) return false;
-    const st = &m.cpu.priv.jit;
-    for (&m.cpu.priv.blocks, 0..) |*b, i| {
+    for (m.cpu.blocks(), 0..) |*b, i| {
         if (b.pc != pc or b.jx.st < jc.compiled) continue;
         const home = b.jx.st & 0xffff;
-        for (st.owner, st.members, 0..) |o, ms, s| {
-            if (o == 0 or s == home) continue;
-            for (ms) |x| if (x == i + 1) return true;
+        for (jc.pool(m.cpu), 0..) |e, s| {
+            if (e.owner == 0 or s == home) continue;
+            for (e.members) |x| if (x == i + 1) return true;
         }
     }
     return false;

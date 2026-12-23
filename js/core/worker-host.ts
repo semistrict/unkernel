@@ -567,6 +567,9 @@ export class WorkerKernel implements KernelHandle {
 		case "shm-read":
 			this.#shared?.shmAnswer(m.seq, m.ok ? m.data : null, m.ok ? null : new ShmError(m.code, m.message));
 			break;
+		case "irq-share":
+			this.#shared?.kickThrough(m.memory, m.irqWord);
+			break;
 		case "shm-share":
 			if (this.#shm && !this.#result) {
 				const ip = this.#shmInPlace = new ShmInPlace(m.memory, m.table);
@@ -1325,6 +1328,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			zswap: opts.zswap,
 			jit: opts.jit,
 			aslr: opts.aslr,
+			codeCacheMiB: opts.codeCacheMiB,
 			cpus: opts.cpus,
 			consoleSize: opts.consoleSize,
 			statsIntervalMs: STATS_INTERVAL_MS,

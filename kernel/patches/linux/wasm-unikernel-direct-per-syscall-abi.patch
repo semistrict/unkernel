@@ -12,6 +12,24 @@ end of a system call (task work, signals, a restart) is out of line.
 kw_uk_syscall(), for a number known only at run time, and sys_call_table are
 in objects of their own, linked only if something uses them.
 ---
+ arch/wasm/include/asm/syscall_wrapper.h |   19 +
+ arch/wasm/include/asm/uk_syscalls_se.h  |   72 ++
+ arch/wasm/include/asm/uk_syscalls_tbl.h |  348 ++++++
+ arch/wasm/kernel/Makefile               |    5 +-
+ arch/wasm/kernel/asm-offsets.c          |    1 +
+ arch/wasm/kernel/irq.c                  |    2 +-
+ arch/wasm/kernel/syscall_table.c        |    2 +-
+ arch/wasm/kernel/traps.c                |    4 +
+ arch/wasm/kernel/uk_dyn_syscall.c       |  175 +++
+ arch/wasm/kernel/uk_syscalls.S          |  555 +++++++++
+ arch/wasm/kernel/uk_syscalls_gen.c      |   44 +
+ arch/wasm/kernel/unikernel.c            | 1461 +++++++++++++++--------
+ 12 files changed, 2154 insertions(+), 534 deletions(-)
+ create mode 100644 arch/wasm/include/asm/uk_syscalls_se.h
+ create mode 100644 arch/wasm/include/asm/uk_syscalls_tbl.h
+ create mode 100644 arch/wasm/kernel/uk_dyn_syscall.c
+ create mode 100644 arch/wasm/kernel/uk_syscalls.S
+ create mode 100644 arch/wasm/kernel/uk_syscalls_gen.c
 
 diff --git a/arch/wasm/include/asm/syscall_wrapper.h b/arch/wasm/include/asm/syscall_wrapper.h
 --- a/arch/wasm/include/asm/syscall_wrapper.h
@@ -518,7 +536,7 @@ diff --git a/arch/wasm/kernel/asm-offsets.c b/arch/wasm/kernel/asm-offsets.c
 diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 --- a/arch/wasm/kernel/irq.c
 +++ b/arch/wasm/kernel/irq.c
-@@ -270,7 +270,7 @@ static noinline void kw_resched_take_irqs(void)
+@@ -274,7 +274,7 @@ static noinline void kw_resched_take_irqs(void)
   */
  #ifdef CONFIG_KW_UNIKERNEL
  #include <asm/unikernel.h>
@@ -542,7 +560,7 @@ diff --git a/arch/wasm/kernel/syscall_table.c b/arch/wasm/kernel/syscall_table.c
 diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 --- a/arch/wasm/kernel/traps.c
 +++ b/arch/wasm/kernel/traps.c
-@@ -64,6 +64,9 @@ static void do_syscall(struct pt_regs *regs)
+@@ -170,6 +170,9 @@ static void do_syscall(struct pt_regs *regs)
  		regs->user.x[0] = -ENOSYS;
  
  	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
@@ -552,7 +570,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
  	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
  	    nr != NO_SYSCALL) {
  		if (nr >= 0 && nr < NR_syscalls) {
-@@ -73,6 +76,7 @@ static void do_syscall(struct pt_regs *regs)
+@@ -179,6 +182,7 @@ static void do_syscall(struct pt_regs *regs)
  			regs->user.x[0] = -ENOSYS;
  		}
  	}

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cladefs Authors <cladefs@semistrict.com>
 Date: Sat, 19 Dec 2026 12:24:23 +0200
-Subject: [PATCH] wasm: unikernel: harden syscall pointer/length bounds and
+Subject: [PATCH] wasm: unikernel: harden syscall pointer/length bounds and 
  flush MAP_SHARED on exit
 
 Found by the hostile-syscall fuzzer (//gpl:fused_xfs_fuzz_test) and MAP_SHARED audit:
@@ -847,7 +847,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		return false;
  	memcpy(&fam, sa, sizeof(fam));
  	if (fam == AF_INET) {
-@@ -1981,7 +2319,9 @@ restart:
+@@ -1981,7 +2319,9 @@ static long uk_syscall_body(void *arg)
  	case __NR_bind: {
  		const struct sockaddr_in *sin = (const struct sockaddr_in *)u->a1;
  		if ((unsigned long)u->a0 < UK_HNET_MAX_FDS && sin &&

@@ -9,7 +9,6 @@ The hosts serve them with 9P over vsock (vm.mount()), as for kw_defconfig.
  1 file changed, 3 insertions(+)
 
 diff --git a/arch/wasm/configs/kw_unikernel_smp_defconfig b/arch/wasm/configs/kw_unikernel_smp_defconfig
-index 104999d..6ab0940 100644
 --- a/arch/wasm/configs/kw_unikernel_smp_defconfig
 +++ b/arch/wasm/configs/kw_unikernel_smp_defconfig
 @@ -47,6 +47,8 @@ CONFIG_NETDEVICES=y

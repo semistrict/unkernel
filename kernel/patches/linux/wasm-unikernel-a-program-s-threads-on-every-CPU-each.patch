@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cladefs Authors <cladefs@semistrict.com>
 Date: Sat, 19 Dec 2026 12:24:11 +0200
-Subject: [PATCH] wasm: unikernel: a program's threads on every CPU, each CPU
+Subject: [PATCH] wasm: unikernel: a program's threads on every CPU, each CPU 
  its own TLS
 
 cladefs's host runs each CPU of an SMP unikernel as a host thread, every CPU an instance of the

@@ -13,6 +13,16 @@ Subject: [PATCH] wasm: add SPARSEMEM, ZONE_DEVICE, and DAX memory layout
  arch/wasm/mm/init.c               | 15 ++++++++++++++
  7 files changed, 88 insertions(+), 3 deletions(-)
  create mode 100644 arch/wasm/include/asm/sparsemem.h
+---
+ arch/wasm/Kconfig                 | 10 ++++++++++
+ arch/wasm/include/asm/irq.h       |  1 +
+ arch/wasm/include/asm/page.h      | 10 +++++++++-
+ arch/wasm/include/asm/sparsemem.h | 11 +++++++++++
+ arch/wasm/kernel/park.c           | 11 +++++++++--
+ arch/wasm/kernel/setup.c          | 33 +++++++++++++++++++++++++++++++
+ arch/wasm/mm/init.c               | 15 ++++++++++++++
+ 7 files changed, 88 insertions(+), 3 deletions(-)
+ create mode 100644 arch/wasm/include/asm/sparsemem.h
 
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
@@ -23,9 +33,9 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
  	select HAVE_PAGE_SIZE_4KB
 +	select ARCH_ENABLE_MEMORY_HOTPLUG
  	select VMALLOC_FLAT
+ 	select CMA
  	select HAVE_ARCH_MMAP_RND_BITS
- 	select LOCK_MM_AND_FIND_VMA
-@@ -116,4 +117,13 @@ config PGTABLE_LEVELS
+@@ -117,4 +118,13 @@ config PGTABLE_LEVELS
  	int
  	default 4
  
@@ -53,7 +63,7 @@ diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
 diff --git a/arch/wasm/include/asm/page.h b/arch/wasm/include/asm/page.h
 --- a/arch/wasm/include/asm/page.h
 +++ b/arch/wasm/include/asm/page.h
-@@ -66,9 +66,17 @@ typedef struct page *pgtable_t;
+@@ -68,9 +68,17 @@ typedef struct page *pgtable_t;
  
  extern unsigned long memory_start;
  extern unsigned long memory_end;
@@ -70,8 +80,8 @@ diff --git a/arch/wasm/include/asm/page.h b/arch/wasm/include/asm/page.h
  				 (unsigned long)(kaddr) < memory_end)
 +#endif
  
- #include <asm-generic/memory_model.h>
- #include <asm-generic/getorder.h>
+ /* The heap and the stack execute only with READ_IMPLIES_EXEC, as on arm64. */
+ #define VMA_DATA_DEFAULT_FLAGS	VMA_DATA_FLAGS_TSK_EXEC
 diff --git a/arch/wasm/include/asm/sparsemem.h b/arch/wasm/include/asm/sparsemem.h
 new file mode 100644
 --- /dev/null
@@ -91,7 +101,7 @@ new file mode 100644
 diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 --- a/arch/wasm/kernel/park.c
 +++ b/arch/wasm/kernel/park.c
-@@ -603,6 +603,10 @@ static unsigned long kw_park_mark_free(void)
+@@ -677,6 +677,10 @@ static unsigned long kw_park_mark_free(void)
  	bitmap_zero(kw_park_free_map, kw_park_free_bits);
  	drain_local_pages(NULL);
  	for_each_populated_zone(zone) {
@@ -102,7 +112,7 @@ diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
  		spin_lock_irqsave(&zone->lock, flags);
  		for_each_free_list(list, zone, order) {
  			list_for_each_entry(page, list, buddy_list) {
-@@ -1187,8 +1191,11 @@ static int kw_parkd_fn(void *unused)
+@@ -1261,8 +1265,11 @@ static int kw_parkd_fn(void *unused)
  		WRITE_ONCE(kw_park_drop_req, 0);
  		if (kw_park_snap && !kw_park_free_map) {
  			/* Without it the host saves the free pages too. */
@@ -124,10 +134,10 @@ diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
  #include <linux/mm.h>
  #include <linux/sched/task.h>
 +#include <linux/sizes.h>
+ #include <asm/kwcpu.h>
  #include <asm/processor.h>
  #include <asm/random.h>
- #include <asm/sections.h>
-@@ -18,6 +19,30 @@ EXPORT_SYMBOL(memory_start);
+@@ -19,6 +20,30 @@ EXPORT_SYMBOL(memory_start);
  unsigned long memory_end;
  EXPORT_SYMBOL(memory_end);
  
@@ -158,7 +168,7 @@ diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
  __visible unsigned long wasm_memory_size(void)
  {
  	return __builtin_wasm_memory_size(0);
-@@ -34,10 +59,18 @@ void __init setup_arch(char **cmdline_p)
+@@ -35,10 +60,18 @@ void __init setup_arch(char **cmdline_p)
  
  	setup_initial_init_mm(_stext, _etext, _edata, _end);
  

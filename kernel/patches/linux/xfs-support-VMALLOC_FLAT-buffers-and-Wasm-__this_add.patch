@@ -19,7 +19,7 @@ use _THIS_IP_ instead.
 diff --git a/fs/xfs/xfs_buf.c b/fs/xfs/xfs_buf.c
 --- a/fs/xfs/xfs_buf.c
 +++ b/fs/xfs/xfs_buf.c
-@@ -211,6 +211,8 @@ xfs_buf_alloc_vmalloc(
+@@ -212,6 +212,8 @@ xfs_buf_alloc_vmalloc(
  		memalloc_retry_wait(gfp_mask);
  	}
  
@@ -31,7 +31,7 @@ diff --git a/fs/xfs/xfs_buf.c b/fs/xfs/xfs_buf.c
 diff --git a/fs/xfs/xfs_platform.h b/fs/xfs/xfs_platform.h
 --- a/fs/xfs/xfs_platform.h
 +++ b/fs/xfs/xfs_platform.h
-@@ -141,7 +141,11 @@ typedef __u32			xfs_nlink_t;
+@@ -138,7 +138,11 @@ typedef __u32			xfs_nlink_t;
   * won't reorder code to refactor the error jumpouts into a single
   * return, which throws off the reported address.
   */

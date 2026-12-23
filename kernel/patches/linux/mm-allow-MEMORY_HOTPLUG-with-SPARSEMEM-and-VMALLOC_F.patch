@@ -15,13 +15,13 @@ sparse_add_section() and sparse_remove_section() in mm/sparse.c for
 alloc_pages_exact_nid().
 ---
  mm/Kconfig  |  2 +-
- mm/sparse.c | 94 ++++++++++++++++++++++++++++++++++++++++++++++++++++-
- 2 files changed, 94 insertions(+), 2 deletions(-)
+ mm/sparse.c | 92 +++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 93 insertions(+), 1 deletion(-)
 
 diff --git a/mm/Kconfig b/mm/Kconfig
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
-@@ -514,7 +514,7 @@ config ARCH_ENABLE_MEMORY_HOTPLUG
+@@ -509,7 +509,7 @@ config ARCH_ENABLE_MEMORY_HOTPLUG
  menuconfig MEMORY_HOTPLUG
  	bool "Memory hotplug"
  	select MEMORY_ISOLATION
@@ -33,16 +33,7 @@ diff --git a/mm/Kconfig b/mm/Kconfig
 diff --git a/mm/sparse.c b/mm/sparse.c
 --- a/mm/sparse.c
 +++ b/mm/sparse.c
-@@ -220,7 +220,7 @@ unsigned long __init section_map_size(void)
- }
- 
- #else
--unsigned long __init section_map_size(void)
-+unsigned long section_map_size(void)
- {
- 	return PAGE_ALIGN(sizeof(struct page) * PAGES_PER_SECTION);
- }
-@@ -352,3 +352,95 @@ void __init sparse_init(void)
+@@ -286,3 +286,95 @@ void __init sparse_init(void)
  	sparse_init_subsection_map();
  	vmemmap_populate_print_last();
  }
@@ -77,7 +68,7 @@ diff --git a/mm/sparse.c b/mm/sparse.c
 +		struct dev_pagemap *pgmap)
 +{
 +	unsigned long section_nr = pfn_to_section_nr(start_pfn);
-+	unsigned long size = section_map_size();
++	unsigned long size = PAGE_ALIGN(sizeof(struct page) * PAGES_PER_SECTION);
 +	struct mem_section_usage *usage;
 +	struct mem_section *ms;
 +	struct page *memmap;
@@ -105,8 +96,8 @@ diff --git a/mm/sparse.c b/mm/sparse.c
 +	page_init_poison(memmap + (start_pfn - section_nr_to_pfn(section_nr)),
 +			 sizeof(struct page) * nr_pages);
 +
-+	__section_mark_present(ms, section_nr);
-+	sparse_init_one_section(ms, section_nr, memmap, usage, 0);
++	__highest_used_section_nr = max(section_nr, __highest_used_section_nr);
++	sparse_init_one_section(ms, section_nr, memmap, usage);
 +	return 0;
 +}
 +
@@ -129,7 +120,7 @@ diff --git a/mm/sparse.c b/mm/sparse.c
 +	}
 +
 +	if (!early_section(ms)) {
-+		unsigned long size = section_map_size();
++		unsigned long size = PAGE_ALIGN(sizeof(struct page) * PAGES_PER_SECTION);
 +
 +		free_pages_exact(memmap, size);
 +		memmap_pages_add(-(long)(size >> PAGE_SHIFT));

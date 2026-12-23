@@ -663,6 +663,57 @@ test "a64 tier: kernel rewrite + flush, COW copy, set_pgd, and a rewrite made vi
     try t.expectEqual(@as(u64, 5), try go(&m));
 }
 
+test "a64 tier: a flush of everything drops every exec-TLB entry, whether its fill log holds them or overflowed" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    // Frame A at 303 pages, the last three 4 MiB above the first three
+    // (second ways of their exec-TLB sets); frame B replaces one of them.
+    const pa = m.frame();
+    const pb = m.frame();
+    const va = struct {
+        fn f(i: usize) u64 {
+            return if (i < 300) 0x10000 + @as(u64, i) * 0x1000 else 0x410000 + @as(u64, i - 300) * 0x1000;
+        }
+    }.f;
+    for (0..303) |i| m.map(va(i), pa, R | X);
+    const put = struct {
+        fn f(mm: *Machine, frame: u64, imm: u32) void {
+            const w = [_]u32{ A.addi(0, 0, imm), A.svc };
+            @memcpy(mm.bytes(frame)[0..8], std.mem.sliceAsBytes(&w));
+        }
+    }.f;
+    const go = struct {
+        fn f(mm: *Machine, pc: u64) !u64 {
+            mm.regs.x[0] = 0;
+            mm.regs.pc = pc;
+            try expectEv(mm, mach.EV_SYSCALL, mm.run(100));
+            return mm.regs.x[0];
+        }
+    }.f;
+    put(&m, pb, 99);
+    // Pages run before the flush: two ways of one set and another set;
+    // as many sets as the log holds; one more; all; a few after an overflow.
+    var all: [303]usize = undefined;
+    for (&all, 0..) |*p, i| p.* = i;
+    const rounds = [_][]const usize{ &.{ 302, 2, 301 }, all[0..kwemu.xlog_len], all[0 .. kwemu.xlog_len + 1], &all, &.{ 5, 300, 0 } };
+    var imm: u32 = 1;
+    for (rounds) |pages| {
+        put(&m, pa, imm);
+        kwemu.setPgd(m.cpu, m.root);
+        for (pages) |p| try t.expectEqual(@as(u64, imm), try go(&m, va(p)));
+        // Rewritten behind kwemu's back: the blocks stay trusted.
+        put(&m, pa, imm + 1);
+        try t.expectEqual(@as(u64, imm), try go(&m, va(pages[0])));
+        // The first page now maps frame B (a map flushes everything): an
+        // entry that survived would run frame A there (its translation),
+        // or the old block elsewhere (its generation).
+        m.map(va(pages[0]), pb, R | X);
+        for (0..303) |i| try t.expectEqual(@as(u64, if (i == pages[0]) 99 else imm + 1), try go(&m, va(i)));
+        m.map(va(pages[0]), pa, R | X);
+        imm += 2;
+    }
+}
+
 test "a64 tier: IC IVAU on another CPU makes this CPU's decoded code stale (code epoch)" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();

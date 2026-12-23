@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cladefs Authors <cladefs@semistrict.com>
 Date: Sat, 19 Dec 2026 12:24:15 +0200
-Subject: [PATCH] wasm: unikernel: run the task's work as its system calls
+Subject: [PATCH] wasm: unikernel: run the task's work as its system calls 
  return
 
 A unikernel program's system call returns to it from uk_syscall_body(), not through the exit to
@@ -28,7 +28,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  #include <linux/time64.h>
  #include <linux/uaccess.h>
  #include <linux/uio.h>
-@@ -2073,6 +2074,13 @@ restart:
+@@ -2073,6 +2074,13 @@ static long uk_syscall_body(void *arg)
  	ret = ((uk_sys_fn_t)sys_call_table[nr])(&regs);
  
  out:

@@ -7,6 +7,8 @@ The buffers of a unikernel task are kernel addresses, which have no user
 pages for netfs to pin. Do unbuffered reads and writes through a kernel
 buffer.
 ---
+ fs/9p/vfs_file.c | 54 ++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 52 insertions(+), 2 deletions(-)
 
 diff --git a/fs/9p/vfs_file.c b/fs/9p/vfs_file.c
 --- a/fs/9p/vfs_file.c

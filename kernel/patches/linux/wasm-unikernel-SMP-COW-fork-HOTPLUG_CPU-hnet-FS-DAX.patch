@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ramon Nogueira <ramon@echophase.com>
 Date: Sat, 19 Dec 2026 12:24:09 +0200
-Subject: [PATCH] wasm: unikernel: SMP COW fork, HOTPLUG_CPU, hnet, FS-DAX
+Subject: [PATCH] wasm: unikernel: SMP COW fork, HOTPLUG_CPU, hnet, FS-DAX 
  mmap, and post-boot snapshot hooks
 
 ---
@@ -35,12 +35,43 @@ Subject: [PATCH] wasm: unikernel: SMP COW fork, HOTPLUG_CPU, hnet, FS-DAX
  net/vmw_vsock/kwvsock.c                      |   17 +-
  28 files changed, 2340 insertions(+), 193 deletions(-)
  create mode 100644 arch/wasm/configs/kw_unikernel_smp_defconfig
+---
+ arch/wasm/Kconfig                            |   14 +-
+ arch/wasm/configs/kw_unikernel_smp_defconfig |   74 +
+ arch/wasm/include/asm/park.h                 |    2 +
+ arch/wasm/include/asm/processor.h            |    2 +
+ arch/wasm/include/asm/smp.h                  |    5 +
+ arch/wasm/include/asm/thread_info.h          |    2 +-
+ arch/wasm/include/asm/wasm.h                 |   48 +
+ arch/wasm/kernel/entry.S                     |   26 +
+ arch/wasm/kernel/irq.c                       |   29 +
+ arch/wasm/kernel/park.c                      |    8 +
+ arch/wasm/kernel/process.c                   |   25 +-
+ arch/wasm/kernel/setup.c                     |   13 +
+ arch/wasm/kernel/smp.c                       |   71 +-
+ arch/wasm/kernel/time.c                      |    4 +
+ arch/wasm/kernel/unikernel.c                 | 1910 ++++++++++++++++--
+ arch/wasm/kernel/vmlinux.lds.S               |    2 +-
+ arch/wasm/kernel/wasi.c                      |   40 +
+ arch/wasm/mm/fault.c                         |   12 +-
+ arch/wasm/mm/tlb.c                           |    4 +
+ drivers/block/kwblk.c                        |   18 +
+ drivers/block/kwdax.c                        |   91 +-
+ fs/eventpoll.c                               |    6 +
+ kernel/cpu.c                                 |   15 +
+ kernel/fork.c                                |   58 +
+ kernel/kthread.c                             |    2 +-
+ kernel/sched/core.c                          |   32 +
+ kernel/time/timer.c                          |    1 +
+ net/vmw_vsock/kwvsock.c                      |   33 +-
+ 28 files changed, 2357 insertions(+), 190 deletions(-)
+ create mode 100644 arch/wasm/configs/kw_unikernel_smp_defconfig
 
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -44,9 +44,12 @@ config WASM
- 	select VMALLOC_FLAT
+@@ -45,9 +45,12 @@ config WASM
+ 	select CMA
  	select HAVE_ARCH_MMAP_RND_BITS
  	select LOCK_MM_AND_FIND_VMA
 +	select ARCH_ENABLE_MEMORY_HOTPLUG
@@ -52,7 +83,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
  
  # arm64 ELF userspace runs on the kwemu software CPU with real page tables
  # (fork, mmap, copy-on-write). The original linux-wasm NOMMU mode (programs
-@@ -96,9 +99,14 @@ config HZ
+@@ -97,9 +100,14 @@ config HZ
  	default 100
  
  config NR_CPUS
@@ -183,7 +214,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
 diff --git a/arch/wasm/include/asm/smp.h b/arch/wasm/include/asm/smp.h
 --- a/arch/wasm/include/asm/smp.h
 +++ b/arch/wasm/include/asm/smp.h
-@@ -52,6 +52,11 @@ asmlinkage void __noreturn kw_secondary_restart(void);
+@@ -54,6 +54,11 @@ asmlinkage void __noreturn kw_secondary_restart(void);
  void kw_stack_drops_reset(void);
  /* ... and every other CPU's pending interrupts (irq.c). */
  void kw_irq_words_reset(void);
@@ -337,7 +368,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
  }
  
  /*
-@@ -258,17 +270,34 @@ static noinline void kw_resched_take_irqs(void)
+@@ -262,17 +274,34 @@ static noinline void kw_resched_take_irqs(void)
   */
  #ifdef CONFIG_KW_UNIKERNEL
  #include <asm/unikernel.h>
@@ -375,7 +406,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 --- a/arch/wasm/kernel/park.c
 +++ b/arch/wasm/kernel/park.c
-@@ -1210,6 +1210,14 @@ void kw_park_request(void)
+@@ -1284,6 +1284,14 @@ void kw_park_request(void)
  	wake_up(&kw_park_wait);
  }
  
@@ -444,7 +475,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  /*
   * A kthread is about to sleep with nothing on its stack that it needs
   * again (a new one waiting for its first wakeup, a park before its
-@@ -375,6 +379,9 @@ void arch_kthread_move(int cpu, int (*fn)(void *), void *arg)
+@@ -395,6 +399,9 @@ void arch_kthread_move(int cpu, int (*fn)(void *), void *arg)
  	}
  	p->thread.restart_fn = NULL;
  }
@@ -454,7 +485,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
  #endif
  
  /*
-@@ -386,7 +393,7 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+@@ -406,7 +413,7 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
  {
  	struct pt_regs *regs = current_pt_regs();
  
@@ -466,7 +497,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
 --- a/arch/wasm/kernel/setup.c
 +++ b/arch/wasm/kernel/setup.c
-@@ -73,6 +73,19 @@ void __init setup_arch(char **cmdline_p)
+@@ -74,6 +74,19 @@ void __init setup_arch(char **cmdline_p)
  
  	memblock_add(memory_start, memory_end - memory_start);
  	memblock_reserve(memory_start, kernel_end - memory_start);
@@ -517,13 +548,13 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
  	unsigned int cpu;
  	int ret;
  
-@@ -143,12 +155,13 @@ void __init kw_smp_init_cpus(void)
+@@ -143,12 +155,14 @@ void __init kw_smp_init_cpus(void)
  	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
  
  	for (cpu = 1; cpu < n; cpu++) {
--		/* kwemu's state (KW_CPU_SIZE, 9 MiB) for each further CPU. */
 +#ifndef CONFIG_KW_UNIKERNEL
- 		kw_cpus[cpu] = memblock_alloc_raw(KW_CPU_SIZE, SMP_CACHE_BYTES);
+ 		/* kwemu's state (kw_cpu_size) for each further CPU. */
+ 		kw_cpus[cpu] = kw_cpu_alloc();
  		if (!kw_cpus[cpu]) {
  			pr_warn("smp: no memory for CPU%d's kwemu state\n", cpu);
  			break;
@@ -532,7 +563,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
  		set_cpu_possible(cpu, true);
  		set_cpu_present(cpu, true);
  	}
-@@ -167,18 +180,27 @@ void __init smp_cpus_done(unsigned int max_cpus)
+@@ -167,18 +181,27 @@ void __init smp_cpus_done(unsigned int max_cpus)
  {
  }
  
@@ -563,7 +594,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
  	if (!cpu_online(cpu)) {
  		pr_crit("CPU%u: failed to come online\n", cpu);
  		return -EIO;
-@@ -198,9 +220,12 @@ asmlinkage void __noreturn kw_secondary_start(void)
+@@ -198,9 +221,12 @@ asmlinkage void __noreturn kw_secondary_start(void)
  	struct mm_struct *mm = &init_mm;
  
  	kw_irq_word_set(kw_irq_word_of(cpu));
@@ -576,7 +607,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
  	kw_cpu_start();
  
  	mmgrab(mm);
-@@ -209,7 +234,7 @@ asmlinkage void __noreturn kw_secondary_start(void)
+@@ -209,7 +235,7 @@ asmlinkage void __noreturn kw_secondary_start(void)
  	notify_cpu_starting(cpu);
  	kw_timer_start_cpu();
  	set_cpu_online(cpu, true);
@@ -585,7 +616,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
  
  	local_irq_enable();
  	cpu_startup_entry(CPUHP_AP_ONLINE_IDLE);
-@@ -312,3 +337,38 @@ void smp_send_stop(void)
+@@ -312,3 +338,38 @@ void smp_send_stop(void)
  		pr_warn("smp: failed to stop secondary CPUs %*pbl\n",
  			cpumask_pr_args(cpu_online_mask));
  }
@@ -627,7 +658,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
 diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
 --- a/arch/wasm/kernel/time.c
 +++ b/arch/wasm/kernel/time.c
-@@ -88,6 +88,10 @@ void kw_timer_start_cpu(void)
+@@ -89,6 +89,10 @@ void kw_timer_start_cpu(void)
  {
  	struct clock_event_device *ce = this_cpu_ptr(&wasm_clockevent);
  
@@ -2856,7 +2887,7 @@ diff --git a/arch/wasm/kernel/vmlinux.lds.S b/arch/wasm/kernel/vmlinux.lds.S
 diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
 --- a/arch/wasm/kernel/wasi.c
 +++ b/arch/wasm/kernel/wasi.c
-@@ -76,6 +76,13 @@ static bool wasi_low(const void *p, size_t len)
+@@ -83,6 +83,13 @@ static bool wasi_low(const void *p, size_t len)
  
  static u64 notrace wasi_clock(u32 id)
  {
@@ -2870,7 +2901,7 @@ diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
  	if (wasi_clock_time_get(id, 1, wasi_ptr(&wasi_time)))
  		return 0;
  	return READ_ONCE(wasi_time);
-@@ -300,6 +307,39 @@ void __init wasm_setup_cmdline(void)
+@@ -307,6 +314,39 @@ void __init wasm_setup_cmdline(void)
  			COMMAND_LINE_SIZE - 1);
  }
  
@@ -2937,7 +2968,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 --- a/arch/wasm/mm/tlb.c
 +++ b/arch/wasm/mm/tlb.c
-@@ -72,6 +72,10 @@ early_initcall(kw_cpu_setup);
+@@ -215,6 +215,10 @@ early_initcall(kw_cpu_setup);
  /* A secondary CPU sets up its kwemu (smp.c), with the ISA CPU 0 enabled. */
  void kw_cpu_start(void)
  {
@@ -2947,7 +2978,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 +#endif
  	struct kw_cpu *cpu = wasm_kw_cpu;
  
- 	kw_cpu_init(cpu);
+ 	kw_cpu_init(cpu, kw_cpu_size);
 diff --git a/drivers/block/kwblk.c b/drivers/block/kwblk.c
 --- a/drivers/block/kwblk.c
 +++ b/drivers/block/kwblk.c
@@ -3227,7 +3258,7 @@ diff --git a/fs/eventpoll.c b/fs/eventpoll.c
 diff --git a/kernel/cpu.c b/kernel/cpu.c
 --- a/kernel/cpu.c
 +++ b/kernel/cpu.c
-@@ -3337,3 +3337,18 @@ static int __init mitigations_parse_cmdline(char *arg)
+@@ -3343,3 +3343,18 @@ static int __init mitigations_parse_cmdline(char *arg)
  }
  #endif
  early_param("mitigations", mitigations_parse_cmdline);
@@ -3249,7 +3280,7 @@ diff --git a/kernel/cpu.c b/kernel/cpu.c
 diff --git a/kernel/fork.c b/kernel/fork.c
 --- a/kernel/fork.c
 +++ b/kernel/fork.c
-@@ -3461,3 +3461,61 @@ static int __init init_fork_sysctl(void)
+@@ -3417,3 +3417,61 @@ static int __init init_fork_sysctl(void)
  }
  
  subsys_initcall(init_fork_sysctl);
@@ -3326,7 +3357,7 @@ diff --git a/kernel/kthread.c b/kernel/kthread.c
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -2538,6 +2538,14 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
+@@ -2586,6 +2586,14 @@ static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
  	if (kthread_is_per_cpu(p))
  		return cpu_online(cpu);
  
@@ -3341,25 +3372,24 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  	/* Regular kernel threads don't get to stay during offline. */
  	if (cpu_dying(cpu))
  		return false;
-@@ -3749,6 +3757,17 @@ static int select_fallback_rq(int cpu, struct task_struct *p)
+@@ -3786,6 +3794,16 @@ static int __select_fallback_rq(int cpu, struct task_struct *p)
  			}
  			fallthrough;
  		case possible:
 +#if defined(CONFIG_ARCH_TASKS_STAY_ON_CPU) && defined(CONFIG_HOTPLUG_CPU)
 +			if (is_migration_disabled(p) && !cpu_online(cpu)) {
-+				scoped_guard (__task_rq_lock, p) {
-+					struct rq *old_rq = task_rq(p);
-+					if (old_rq->nr_pinned > 0)
-+						old_rq->nr_pinned--;
-+					p->migration_disabled = 0;
-+					p->cpus_ptr = &p->cpus_mask;
-+				}
++				struct rq *old_rq = task_rq(p);
++
++				if (old_rq->nr_pinned > 0)
++					old_rq->nr_pinned--;
++				p->migration_disabled = 0;
++				p->cpus_ptr = &p->cpus_mask;
 +			}
 +#endif
- 			set_cpus_allowed_force(p, task_cpu_fallback_mask(p));
+ 			__set_cpus_allowed_force(p, task_cpu_fallback_mask(p));
  			state = fail;
  			break;
-@@ -8808,8 +8827,12 @@ static void balance_push(struct rq *rq)
+@@ -8767,8 +8785,12 @@ static void balance_push(struct rq *rq)
  		 * pinned and scheduled out tasks on the runqueue. They
  		 * need to leave the migrate disabled section first.
  		 */
@@ -3372,7 +3402,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  			raw_spin_rq_unlock(rq);
  			rcuwait_wake_up(&rq->hotplug_wait);
  			raw_spin_rq_lock(rq);
-@@ -8860,9 +8883,15 @@ static void balance_hotplug_wait(void)
+@@ -8819,9 +8841,15 @@ static void balance_hotplug_wait(void)
  {
  	struct rq *rq = this_rq();
  
@@ -3388,7 +3418,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
  }
  
  #else /* !CONFIG_HOTPLUG_CPU: */
-@@ -9174,7 +9203,11 @@ int sched_cpu_dying(unsigned int cpu)
+@@ -9146,7 +9174,11 @@ int sched_cpu_dying(unsigned int cpu)
  
  	rq_lock_irqsave(rq, &rf);
  	update_rq_clock(rq);
@@ -3414,14 +3444,13 @@ diff --git a/kernel/time/timer.c b/kernel/time/timer.c
 diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
 --- a/net/vmw_vsock/kwvsock.c
 +++ b/net/vmw_vsock/kwvsock.c
-@@ -161,16 +161,35 @@ static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
- 	 * cannot race the work item); else in order behind the waiting
+@@ -191,15 +191,34 @@ static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
  	 * packets.
  	 */
  #ifdef CONFIG_SMP
 -	if (smp_processor_id()) {
 -		virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
--		queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
+-		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
 -		return len;
 +	{
 +		extern char __uk_cow_start[] __weak;
@@ -3429,13 +3458,13 @@ diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
 +		if (!__uk_cow_start) {
 +			if (smp_processor_id()) {
 +				virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
-+				queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
++				kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
 +				return len;
 +			}
 +			if (skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb))
 +				return len;
 +			virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
-+			queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
++			kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
 +			return len;
 +		}
  	}

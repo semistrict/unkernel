@@ -37,7 +37,7 @@ without kwemu AArch64 emulation:
 diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 --- a/arch/wasm/Kconfig
 +++ b/arch/wasm/Kconfig
-@@ -72,6 +72,17 @@ config SMP
+@@ -73,6 +73,17 @@ config SMP
  	  (KW_PARK) work on SMP too; a snapshot restores only with the
  	  CPU count it was saved with.
  
@@ -197,7 +197,7 @@ diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
 diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 --- a/arch/wasm/kernel/irq.c
 +++ b/arch/wasm/kernel/irq.c
-@@ -256,6 +256,22 @@ static noinline void kw_resched_take_irqs(void)
+@@ -260,6 +260,22 @@ static noinline void kw_resched_take_irqs(void)
   * victim has exited, and a GFP_NOFS stall retries until another task's
   * GFP_KERNEL allocation triggers the OOM killer.
   */
@@ -1135,19 +1135,20 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 --- a/arch/wasm/mm/tlb.c
 +++ b/arch/wasm/mm/tlb.c
-@@ -28,7 +28,11 @@
- #include <asm/tlbflush.h>
- #include <asm/wasm.h>
+@@ -77,8 +77,12 @@ static unsigned long __init kw_cache_default(void)
  
+ struct kw_cpu *__init kw_cpu_alloc(void)
+ {
 +#ifdef CONFIG_KW_UNIKERNEL
-+static u64 kw_cpu_storage[DIV_ROUND_UP(sizeof(struct kw_cpu), sizeof(u64))] __aligned(64);
++	return memblock_alloc_raw(sizeof(struct kw_cpu), 64);
 +#else
- static u64 kw_cpu_storage[KW_CPU_SIZE / sizeof(u64)] __aligned(64);
+ 	/* Whole pageblocks of it can be a CMA area (kw_cache_lend()). */
+ 	return memblock_alloc_raw(kw_cpu_size, CMA_MIN_ALIGNMENT_BYTES);
 +#endif
+ }
  
  #ifdef CONFIG_SMP
- struct kw_cpu *kw_cpus[NR_CPUS] = { (struct kw_cpu *)kw_cpu_storage };
-@@ -47,6 +51,10 @@ static int __init kw_cpu_setup(void)
+@@ -186,6 +190,10 @@ static int __init kw_cpu_setup(void)
  {
  	struct kw_cpu *cpu = wasm_kw_cpu;
  
@@ -1161,7 +1162,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 diff --git a/init/main.c b/init/main.c
 --- a/init/main.c
 +++ b/init/main.c
-@@ -1587,6 +1587,14 @@ static int __ref kernel_init(void *unused)
+@@ -1657,6 +1657,14 @@ static int __ref kernel_init(void *unused)
  
  	do_sysctl_args();
  
@@ -1176,7 +1177,7 @@ diff --git a/init/main.c b/init/main.c
  	if (ramdisk_execute_command) {
  		ret = run_init_process(ramdisk_execute_command);
  		if (!ret)
-@@ -1685,7 +1693,7 @@ static noinline void __init kernel_init_freeable(void)
+@@ -1755,7 +1763,7 @@ static noinline void __init kernel_init_freeable(void)
  	 */
  	int ramdisk_command_access;
  	ramdisk_command_access = init_eaccess(ramdisk_execute_command);

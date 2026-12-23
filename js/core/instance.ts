@@ -55,7 +55,8 @@ export type BootProgress =
 export interface CreateKernelOptions {
 	/**
 	 * Resume a snapshot (KernelInstance.snapshot()) instead of booting: the
-	 * same kernel build; initrd, cmdline and memoryMiB are ignored. In
+	 * same kernel build; initrd, cmdline, memoryMiB and codeCacheMiB are
+	 * ignored. In
 	 * worker mode the memory is copied to the worker (see
 	 * WorkerOption.transferRestore). `disks` must be the snapshot's disks,
 	 * unchanged since it was taken, or CowDisks over the same base images if
@@ -196,6 +197,18 @@ export interface CreateKernelOptions {
 	 * bundled initramfs keeps Linux's default (on).
 	 */
 	aslr?: boolean;
+	/**
+	 * The most kwemu's caches of decoded and compiled guest code may
+	 * grow to, in MiB per guest CPU: a whole number from 9 to 24, which
+	 * appends `kw.cache=` to the command line. Default: the kernel's, 24
+	 * unless the guest's memory is small for its CPUs. They start at 9,
+	 * and a CPU whose program keeps compiling code they have just dropped
+	 * (a compiler) takes the rest; 9 keeps them as they start. The memory
+	 * is part of the guest's (`memoryMiB`), which uses it for files and
+	 * programs until a CPU grows; a CPU that grew also keeps more compiled
+	 * code in the host (docs/1.sdk/16.options.md, Code cache).
+	 */
+	codeCacheMiB?: number;
 	/**
 	 * CPUs to give an SMP kernel (a kernel built with CONFIG_SMP; kernel.md,
 	 * SMP): each runs in its own thread on a shared memory, so it needs a
@@ -748,6 +761,23 @@ function swapArgs(opts: Pick<CreateKernelOptions, "zram" | "zswap">): string {
 	return zram ? ` kw.zram=${zram}` : zswap ? ` zswap.enabled=1 kw.swapfile=${zswap}` : "";
 }
 
+/** The sizes `kw.cache=` takes (the kernel's KW_CPU_SIZE and KW_CPU_SIZE_MAX, in MiB). */
+const CODE_CACHE_MIB = { min: 9, max: 24 };
+
+/** The command line's argument for CreateKernelOptions.codeCacheMiB, or "" for the kernel's default. */
+function codeCacheArg(mib: number | undefined): string {
+	if (mib === undefined) return "";
+	if (!Number.isInteger(mib) || mib < CODE_CACHE_MIB.min || mib > CODE_CACHE_MIB.max)
+		throw new BootError("boot", `codeCacheMiB: ${mib} is not a whole number from ${CODE_CACHE_MIB.min} to ${CODE_CACHE_MIB.max}`);
+	return ` kw.cache=${mib}`;
+}
+
+/** `cmdline` with `arg` (led by a space) as its last kernel argument: what follows a ` -- ` is init's, and the kernel does not parse it. */
+function kernelArg(cmdline: string, arg: string): string {
+	const init = arg ? /(?:^|\s)--(?:\s|$)/.exec(cmdline) : null;
+	return init ? `${cmdline.slice(0, init.index)}${arg} ${cmdline.slice(init.index).trimStart()}` : cmdline + arg;
+}
+
 /** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). */
 async function closeDisk(d: BlockDevice): Promise<void> {
 	try {
@@ -1246,6 +1276,7 @@ export function prepareKernelBoot<T extends CreateKernelOptions>(opts: T): BootC
 	if (typeof WebAssembly !== "object" || typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")
 		throw new BootError("support", "This engine has no JSPI (WebAssembly.Suspending / WebAssembly.promising), which the kernel needs");
 	swapArgs(opts); // zram and zswap together reject before anything is built
+	codeCacheArg(opts.codeCacheMiB); // and so does a size the kernel does not take
 	const restoring = opts.restore;
 	// transferRestore hands a snapshot's memory to one restore: detached, or left empty when shared.
 	if (restoring && !restoring.memory.byteLength && !restoring.memory.buffer.byteLength)
@@ -1321,9 +1352,10 @@ export async function bootLocalKernel(
 		await Promise.all(owned.map(closeDisk));
 		throw new BootError("boot", `disks: ${disks.length} disks${distro ? " (the distro image included)" : ""}, and the kernel takes at most ${MAX_DEVS}`);
 	}
-	const cmdline = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
+	const initArgs = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts)
 		+ (opts.aslr ? " kw.aslr=1" : "");
+	const cmdline = kernelArg(initArgs, codeCacheArg(opts.codeCacheMiB));
 
 	let tailscale: TailscaleClient | undefined;
 	let net: NetDevice | undefined;

@@ -58,7 +58,6 @@ Wasm's own: they share the memory.
  create mode 100644 arch/wasm/kernel/uk_exec.c
 
 diff --git a/arch/wasm/configs/kw_unikernel_smp_defconfig b/arch/wasm/configs/kw_unikernel_smp_defconfig
-index 94a623d..104999d 100644
 --- a/arch/wasm/configs/kw_unikernel_smp_defconfig
 +++ b/arch/wasm/configs/kw_unikernel_smp_defconfig
 @@ -34,8 +34,8 @@ CONFIG_EXPERT=y
@@ -73,7 +72,6 @@ index 94a623d..104999d 100644
  CONFIG_UNIX=y
  CONFIG_INET=y
 diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
-index 75a439b..e90e5d6 100644
 --- a/arch/wasm/include/asm/mmu.h
 +++ b/arch/wasm/include/asm/mmu.h
 @@ -3,8 +3,13 @@
@@ -91,7 +89,6 @@ index 75a439b..e90e5d6 100644
  
  #endif /* _ASM_WASM_MMU_H */
 diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_context.h
-index b89ef7b..0d8e643 100644
 --- a/arch/wasm/include/asm/mmu_context.h
 +++ b/arch/wasm/include/asm/mmu_context.h
 @@ -4,7 +4,37 @@
@@ -133,7 +130,6 @@ index b89ef7b..0d8e643 100644
  void switch_mm(struct mm_struct *prev, struct mm_struct *next,
  	       struct task_struct *task);
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
-index 42be3d7..24a5453 100644
 --- a/arch/wasm/include/asm/processor.h
 +++ b/arch/wasm/include/asm/processor.h
 @@ -46,6 +46,8 @@ void kw_cpu_relax(void);
@@ -155,7 +151,6 @@ index 42be3d7..24a5453 100644
  	size_t uk_stack_size;
  	int __user *uk_clear_child_tid;
 diff --git a/arch/wasm/include/asm/uk_syscalls_tbl.h b/arch/wasm/include/asm/uk_syscalls_tbl.h
-index b216f5f..75c8ab6 100644
 --- a/arch/wasm/include/asm/uk_syscalls_tbl.h
 +++ b/arch/wasm/include/asm/uk_syscalls_tbl.h
 @@ -147,7 +147,7 @@ UK_SYS_DIRECT(130, tkill, tkill, 2)
@@ -186,7 +181,6 @@ index b216f5f..75c8ab6 100644
  UK_SYS_FAST(283, membarrier, membarrier, 3)
  UK_SYS_DIRECT(284, mlock2, mlock2, 3)
 diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
-index 6121c86..cc689fe 100644
 --- a/arch/wasm/include/asm/unikernel.h
 +++ b/arch/wasm/include/asm/unikernel.h
 @@ -3,6 +3,10 @@
@@ -260,7 +254,6 @@ index 6121c86..cc689fe 100644
  
  #endif /* _ASM_WASM_UNIKERNEL_H */
 diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
-index e9974d8..d363f32 100644
 --- a/arch/wasm/include/asm/wasm.h
 +++ b/arch/wasm/include/asm/wasm.h
 @@ -139,18 +139,46 @@ void wasm_uk_cpu_dead(int cpu)
@@ -322,7 +315,6 @@ index e9974d8..d363f32 100644
  	__unkernel_import(wasm_hnet_claim_port);
  int wasm_hnet_accept(int listen_hfd, void *peer_out, unsigned int nonblock)
 diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
-index 0d996fb..d0a26c6 100644
 --- a/arch/wasm/kernel/Makefile
 +++ b/arch/wasm/kernel/Makefile
 @@ -24,7 +24,7 @@ endif
@@ -335,7 +327,6 @@ index 0d996fb..d0a26c6 100644
  
  # The kwemu guest CPU: linked from the unkernel Zig build when KWEMU= is
 diff --git a/arch/wasm/kernel/asm-offsets.c b/arch/wasm/kernel/asm-offsets.c
-index 33f2b92..2845aaa 100644
 --- a/arch/wasm/kernel/asm-offsets.c
 +++ b/arch/wasm/kernel/asm-offsets.c
 @@ -2,6 +2,7 @@
@@ -359,7 +350,6 @@ index 33f2b92..2845aaa 100644
  	DEFINE(THREAD_STACK_START,
  	       ALIGN_DOWN(THREAD_SIZE - sizeof(struct pt_regs), STACK_ALIGN));
 diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
-index 8514fdc..01f7634 100644
 --- a/arch/wasm/kernel/entry.S
 +++ b/arch/wasm/kernel/entry.S
 @@ -235,6 +235,30 @@ kw_uk_call_on_stack:
@@ -394,10 +384,9 @@ index 8514fdc..01f7634 100644
  kw_uk_exit_on_kstack:
  	.functype kw_uk_exit_on_kstack(iLONG, iLONG) -> ()
 diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
-index b500de9..a2287a9 100644
 --- a/arch/wasm/kernel/irq.c
 +++ b/arch/wasm/kernel/irq.c
-@@ -301,13 +301,12 @@ void kw_poll_now(void)
+@@ -305,13 +305,12 @@ void kw_poll_now(void)
  }
  #endif
  
@@ -413,7 +402,7 @@ index b500de9..a2287a9 100644
  		return;
  
  	now = wasm_cpu_clock_get_monotonic();
-@@ -328,6 +327,12 @@ void kw_cond_resched_poll(void)
+@@ -332,6 +331,12 @@ void kw_cond_resched_poll(void)
  #endif
  }
  
@@ -427,10 +416,9 @@ index b500de9..a2287a9 100644
   * CPU 0 has nothing to run: sleep in the host until @timeout (ns, -1: none)
   * or a host event. Once init runs, the first long enough idle brings up
 diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
-index 428fac4..d4e2520 100644
 --- a/arch/wasm/kernel/process.c
 +++ b/arch/wasm/kernel/process.c
-@@ -428,6 +428,10 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+@@ -448,6 +448,10 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
  		current->thread.fn = NULL;
  	}
  
@@ -441,7 +429,7 @@ index 428fac4..d4e2520 100644
  	syscall_exit_to_user_mode(regs);
  	user_mode_loop(regs);
  }
-@@ -440,6 +444,12 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+@@ -460,6 +464,12 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
  {
  	struct pt_regs *childregs = task_pt_regs(p);
  
@@ -455,10 +443,9 @@ index 428fac4..d4e2520 100644
  
  	if (unlikely(args->fn)) {
 diff --git a/arch/wasm/kernel/uk_dyn_syscall.c b/arch/wasm/kernel/uk_dyn_syscall.c
-index 326f1be..9a2d214 100644
 --- a/arch/wasm/kernel/uk_dyn_syscall.c
 +++ b/arch/wasm/kernel/uk_dyn_syscall.c
-@@ -113,6 +113,10 @@ restart:
+@@ -113,6 +113,10 @@ static long __section(".text.uk_syscall_body") uk_syscall_body(void *arg)
  		return kw_sys_set_tid_address(u->a0);
  	case __NR_rt_sigaction:
  		return __uk_kstack_rt_sigaction(u->a0, u->a1, u->a2, u->a3);
@@ -488,7 +475,6 @@ index 326f1be..9a2d214 100644
  }
 diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
 new file mode 100644
-index 0000000..715871c
 --- /dev/null
 +++ b/arch/wasm/kernel/uk_exec.c
 @@ -0,0 +1,318 @@
@@ -811,7 +797,6 @@ index 0000000..715871c
 +}
 +late_initcall(uk_exec_init);
 diff --git a/arch/wasm/kernel/uk_syscalls.S b/arch/wasm/kernel/uk_syscalls.S
-index d091a6e..eaf4f8e 100644
 --- a/arch/wasm/kernel/uk_syscalls.S
 +++ b/arch/wasm/kernel/uk_syscalls.S
 @@ -4,42 +4,75 @@
@@ -1115,7 +1100,6 @@ index d091a6e..eaf4f8e 100644
 +/* Not a system call: what a loop of a program calls now and then (unikernel.c). */
 +UK_KSTACK_WRAP0 kw_uk_preempt, __uk_kstack_preempt
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
-index 2e10b87..c691299 100644
 --- a/arch/wasm/kernel/unikernel.c
 +++ b/arch/wasm/kernel/unikernel.c
 @@ -56,6 +56,7 @@
@@ -2007,7 +1991,7 @@ index 2e10b87..c691299 100644
  /* ---- Tier 1: Pure user-stack fast-path syscalls (zero kstack switch) ---- */
  
  long __section(".text.kw_sys_getpid") kw_sys_getpid(void)
-@@ -3308,18 +3540,6 @@ restart:
+@@ -3308,18 +3540,6 @@ __uk_kstack_futex(long a0, long a1, long a2, long a3, long a4, long a5)
  	UK_KSTACK_EPILOGUE(ret, restart);
  }
  
@@ -2037,10 +2021,9 @@ index 2e10b87..c691299 100644
  	kw_uk_exit_on_kstack(NULL, 0);
  }
 diff --git a/kernel/fork.c b/kernel/fork.c
-index ab5d1d4..153205a 100644
 --- a/kernel/fork.c
 +++ b/kernel/fork.c
-@@ -3501,6 +3501,7 @@ void kw_uk_fork_wake(struct task_struct *p)
+@@ -3457,6 +3457,7 @@ void kw_uk_fork_wake(struct task_struct *p)
  pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
  			 int *parent_tid, int *child_tid)
  {
@@ -2048,7 +2031,7 @@ index ab5d1d4..153205a 100644
  	struct task_struct *p;
  	pid_t nr;
  
-@@ -3528,7 +3529,14 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
+@@ -3484,7 +3485,14 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
  		smp_store_release(parent_tid, nr);
  	if (child_tid)
  		smp_store_release(child_tid, nr);

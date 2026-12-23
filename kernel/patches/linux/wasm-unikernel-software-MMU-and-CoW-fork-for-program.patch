@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: unkernel contributors <unkernel@localhost>
 Date: Wed, 23 Dec 2026 17:25:08 +0000
-Subject: [PATCH] wasm: unikernel: software MMU and CoW fork() for programs
+Subject: [PATCH] wasm: unikernel: software MMU and CoW fork() for programs 
  from files
 
 Run position-independent wasm64 programs instrumented with the software
@@ -21,24 +21,24 @@ memory copying.
  arch/wasm/include/asm/processor.h       |  15 +
  arch/wasm/include/asm/uk_syscalls_tbl.h |   2 +-
  arch/wasm/include/asm/unikernel.h       |  47 +++
- arch/wasm/include/asm/wasm.h            |  37 ++-
+ arch/wasm/include/asm/wasm.h            |  37 +-
  arch/wasm/kernel/Makefile               |   2 +-
  arch/wasm/kernel/asm-offsets.c          |   1 +
  arch/wasm/kernel/entry.S                |   8 +
  arch/wasm/kernel/process.c              |   3 +
  arch/wasm/kernel/smp.c                  |   4 +-
  arch/wasm/kernel/uk_dyn_syscall.c       |  33 +-
- arch/wasm/kernel/uk_exec.c              |  78 ++++-
- arch/wasm/kernel/uk_mmu.c               | 516 ++++++++++++++++++++++++++++++++
- arch/wasm/kernel/uk_syscalls.S          |  85 ++++--
- arch/wasm/kernel/unikernel.c            | 383 ++++++++++++++++++++----
- arch/wasm/mm/fault.c                    |  72 ++++-
- arch/wasm/mm/tlb.c                      |  42 ++-
+ arch/wasm/kernel/uk_exec.c              |  78 +++-
+ arch/wasm/kernel/uk_mmu.c               | 516 ++++++++++++++++++++++++
+ arch/wasm/kernel/uk_syscalls.S          |  85 ++--
+ arch/wasm/kernel/unikernel.c            | 383 +++++++++++++++---
+ arch/wasm/mm/fault.c                    |  72 +++-
+ arch/wasm/mm/tlb.c                      |  42 +-
  kernel/fork.c                           |  16 +-
  17 files changed, 1231 insertions(+), 113 deletions(-)
+ create mode 100644 arch/wasm/kernel/uk_mmu.c
 
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
-index a785b778b..24b0f67bc 100644
 --- a/arch/wasm/include/asm/processor.h
 +++ b/arch/wasm/include/asm/processor.h
 @@ -23,6 +23,17 @@
@@ -71,7 +71,6 @@ index a785b778b..24b0f67bc 100644
  	struct uk_signal_frame *uk_frame; /* a handler to run on the way out of it */
  	unsigned long uk_in_handler; /* signal handlers run (uk_run_signal_handlers()) */
 diff --git a/arch/wasm/include/asm/uk_syscalls_tbl.h b/arch/wasm/include/asm/uk_syscalls_tbl.h
-index 75c8ab69e..48846d23c 100644
 --- a/arch/wasm/include/asm/uk_syscalls_tbl.h
 +++ b/arch/wasm/include/asm/uk_syscalls_tbl.h
 @@ -239,7 +239,7 @@ UK_SYS_CUSTOM(222, mmap, mmap, 6)
@@ -84,7 +83,6 @@ index 75c8ab69e..48846d23c 100644
  UK_SYS_DIRECT(228, mlock, mlock, 2)
  UK_SYS_DIRECT(229, munlock, munlock, 2)
 diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
-index 893b999d9..a7e860626 100644
 --- a/arch/wasm/include/asm/unikernel.h
 +++ b/arch/wasm/include/asm/unikernel.h
 @@ -8,6 +8,7 @@
@@ -178,7 +176,6 @@ index 893b999d9..a7e860626 100644
  
  #endif /* _ASM_WASM_UNIKERNEL_H */
 diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
-index d363f3211..f3ccf4056 100644
 --- a/arch/wasm/include/asm/wasm.h
 +++ b/arch/wasm/include/asm/wasm.h
 @@ -146,11 +146,21 @@ int wasm_uk_cpu_is_dead(int cpu)
@@ -237,7 +234,6 @@ index d363f3211..f3ccf4056 100644
  int wasm_hnet_claim_port(unsigned int guest_port)
  	__unkernel_import(wasm_hnet_claim_port);
 diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
-index 65941e515..156918145 100644
 --- a/arch/wasm/kernel/Makefile
 +++ b/arch/wasm/kernel/Makefile
 @@ -24,7 +24,7 @@ endif
@@ -250,7 +246,6 @@ index 65941e515..156918145 100644
  AFLAGS_uk_syscalls.o += -mexception-handling -mreference-types
  extra-$(CONFIG_KW_UNIKERNEL) += uk_dyn_syscall.o syscall_table.o
 diff --git a/arch/wasm/kernel/asm-offsets.c b/arch/wasm/kernel/asm-offsets.c
-index e2bcae452..5bd8df93c 100644
 --- a/arch/wasm/kernel/asm-offsets.c
 +++ b/arch/wasm/kernel/asm-offsets.c
 @@ -19,6 +19,7 @@ void asm_offsets(void)
@@ -262,7 +257,6 @@ index e2bcae452..5bd8df93c 100644
  #endif
  	/* Kernel C stack starts below pt_regs at the top of the stack area. */
 diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
-index 01f7634a3..6f2139d65 100644
 --- a/arch/wasm/kernel/entry.S
 +++ b/arch/wasm/kernel/entry.S
 @@ -32,6 +32,14 @@ kw_irq_word:
@@ -281,7 +275,6 @@ index 01f7634a3..6f2139d65 100644
  
  .section .text,"",@
 diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
-index d4e2520ca..b6ec6fbc0 100644
 --- a/arch/wasm/kernel/process.c
 +++ b/arch/wasm/kernel/process.c
 @@ -217,11 +217,14 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
@@ -300,7 +293,6 @@ index d4e2520ca..b6ec6fbc0 100644
  	}
  #else
 diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
-index bc8626602..6f0e3bf2c 100644
 --- a/arch/wasm/kernel/smp.c
 +++ b/arch/wasm/kernel/smp.c
 @@ -81,7 +81,9 @@ early_param("kw.smp", kw_smp_param);
@@ -315,7 +307,6 @@ index bc8626602..6f0e3bf2c 100644
  	unsigned int cpu;
  	int ret;
 diff --git a/arch/wasm/kernel/uk_dyn_syscall.c b/arch/wasm/kernel/uk_dyn_syscall.c
-index 9a2d21442..7a529a566 100644
 --- a/arch/wasm/kernel/uk_dyn_syscall.c
 +++ b/arch/wasm/kernel/uk_dyn_syscall.c
 @@ -97,6 +97,7 @@ static long __section(".text.uk_syscall_body") uk_syscall_body(void *arg)
@@ -378,7 +369,6 @@ index 9a2d21442..7a529a566 100644
  	return ret;
  }
 diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
-index 34f13cadd..d5241b45c 100644
 --- a/arch/wasm/kernel/uk_exec.c
 +++ b/arch/wasm/kernel/uk_exec.c
 @@ -45,6 +45,8 @@
@@ -519,7 +509,6 @@ index 34f13cadd..d5241b45c 100644
  	set_binfmt(&uk_format);
 diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
 new file mode 100644
-index 000000000..87e6bb913
 --- /dev/null
 +++ b/arch/wasm/kernel/uk_mmu.c
 @@ -0,0 +1,516 @@
@@ -1040,7 +1029,6 @@ index 000000000..87e6bb913
 +		work_on_cpu(prog->cpu, uk_mmu_close_local, prog);
 +}
 diff --git a/arch/wasm/kernel/uk_syscalls.S b/arch/wasm/kernel/uk_syscalls.S
-index c0a699b80..2da696fdb 100644
 --- a/arch/wasm/kernel/uk_syscalls.S
 +++ b/arch/wasm/kernel/uk_syscalls.S
 @@ -13,7 +13,13 @@
@@ -1245,7 +1233,6 @@ index c0a699b80..2da696fdb 100644
 +	local.get 3
 +	end_function
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
-index eb8e1f97a..8d7832504 100644
 --- a/arch/wasm/kernel/unikernel.c
 +++ b/arch/wasm/kernel/unikernel.c
 @@ -1616,6 +1616,8 @@ struct uk_signal_frame {
@@ -1838,7 +1825,6 @@ index eb8e1f97a..8d7832504 100644
  }
  
 diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
-index cb307568d..d02879707 100644
 --- a/arch/wasm/mm/fault.c
 +++ b/arch/wasm/mm/fault.c
 @@ -20,6 +20,9 @@
@@ -1932,10 +1918,9 @@ index cb307568d..d02879707 100644
 +}
 +#endif
 diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
-index ea6a1476b..9ece8bf50 100644
 --- a/arch/wasm/mm/tlb.c
 +++ b/arch/wasm/mm/tlb.c
-@@ -180,7 +180,7 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+@@ -327,7 +327,7 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
  #endif
  	kw_loaded_mm = next;
  #ifdef CONFIG_KW_UNIKERNEL
@@ -1944,7 +1929,7 @@ index ea6a1476b..9ece8bf50 100644
  		uk_program_switch_in(next->context.program);
  #endif
  }
-@@ -279,17 +279,29 @@ void flush_tlb_all(void)
+@@ -436,17 +436,29 @@ void flush_tlb_all(void)
  
  void flush_tlb_mm(struct mm_struct *mm)
  {
@@ -1974,7 +1959,7 @@ index ea6a1476b..9ece8bf50 100644
  	kw_flush_mm(vma->vm_mm, start, end);
  }
  
-@@ -306,6 +318,14 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+@@ -463,6 +475,14 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
  void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
  			    unsigned long addr, pte_t *ptep, unsigned int nr)
  {
@@ -1989,7 +1974,7 @@ index ea6a1476b..9ece8bf50 100644
  	if (vma->vm_mm == kw_loaded_mm)
  		kw_flush_tlb_range(wasm_kw_cpu, addr,
  				   addr + (unsigned long)nr * PAGE_SIZE);
-@@ -344,12 +364,20 @@ void flush_tlb_all(void)
+@@ -501,12 +521,20 @@ void flush_tlb_all(void)
  
  void flush_tlb_mm(struct mm_struct *mm)
  {
@@ -2010,7 +1995,7 @@ index ea6a1476b..9ece8bf50 100644
  	if (vma->vm_mm == kw_loaded_mm)
  		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
  				   (addr & PAGE_MASK) + PAGE_SIZE);
-@@ -358,6 +386,10 @@ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+@@ -515,6 +543,10 @@ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
  void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
  		     unsigned long end)
  {
@@ -2021,7 +2006,7 @@ index ea6a1476b..9ece8bf50 100644
  	if (vma->vm_mm == kw_loaded_mm)
  		kw_flush_tlb_range(wasm_kw_cpu, start, end);
  }
-@@ -365,6 +397,14 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+@@ -522,6 +554,14 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
  void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
  			    unsigned long addr, pte_t *ptep, unsigned int nr)
  {
@@ -2037,10 +2022,9 @@ index ea6a1476b..9ece8bf50 100644
  		kw_flush_tlb_range(wasm_kw_cpu, addr,
  				   addr + (unsigned long)nr * PAGE_SIZE);
 diff --git a/kernel/fork.c b/kernel/fork.c
-index 153205a65..2f4404c83 100644
 --- a/kernel/fork.c
 +++ b/kernel/fork.c
-@@ -3525,10 +3525,18 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
+@@ -3481,10 +3481,18 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
  	 * corrupting the thread list, or causing a post-exit UAF write by
  	 * the parent.
  	 */

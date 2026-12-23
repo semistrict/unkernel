@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cladefs Authors <cladefs@semistrict.com>
 Date: Sat, 19 Dec 2026 12:24:25 +0200
-Subject: [PATCH] wasm: unikernel: publish clone tid before wake and unmap
+Subject: [PATCH] wasm: unikernel: publish clone tid before wake and unmap 
  before clear_child_tid
 
 Found by multi-CPU ABI torture under host preemption (taskset -c 0 on 4 vCPUs):
@@ -150,7 +150,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
 diff --git a/kernel/fork.c b/kernel/fork.c
 --- a/kernel/fork.c
 +++ b/kernel/fork.c
-@@ -3498,7 +3498,8 @@ void kw_uk_fork_wake(struct task_struct *p)
+@@ -3454,7 +3454,8 @@ void kw_uk_fork_wake(struct task_struct *p)
  	wake_up_new_task(p);
  }
  
@@ -160,7 +160,7 @@ diff --git a/kernel/fork.c b/kernel/fork.c
  {
  	struct task_struct *p;
  	pid_t nr;
-@@ -3515,6 +3516,18 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu)
+@@ -3471,6 +3472,18 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu)
  	}
  #endif
  	nr = task_pid_vnr(p);

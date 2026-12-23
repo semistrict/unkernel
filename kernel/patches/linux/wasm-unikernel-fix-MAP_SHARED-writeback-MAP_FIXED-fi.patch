@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: cladefs Authors <cladefs@semistrict.com>
 Date: Sat, 19 Dec 2026 12:24:19 +0200
-Subject: [PATCH] wasm: unikernel: fix MAP_SHARED writeback, MAP_FIXED file
+Subject: [PATCH] wasm: unikernel: fix MAP_SHARED writeback, MAP_FIXED file 
  mmap, partial munmap, and MADV_DONTNEED
 
 Found by the native-vs-fused differential ABI test (//gpl:fused_diff_test) and the reflink stress
@@ -364,7 +364,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  static long uk_sys_mremap(unsigned long old_addr, unsigned long old_len,
  			  unsigned long new_len, unsigned long flags)
  {
-@@ -2030,16 +2263,12 @@ restart:
+@@ -2030,16 +2263,12 @@ static long uk_syscall_body(void *arg)
  		ret = uk_sys_mremap(u->a0, u->a1, u->a2, u->a3);
  		goto out;
  	case __NR_msync:

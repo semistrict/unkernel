@@ -1752,14 +1752,20 @@ export class Kernel {
 		}
 
 		// The kernel copies the initrd into memory it allocates (top-down);
-		// refuse to boot early if that cannot leave the kernel 32 MiB.
+		// refuse to boot early if that cannot leave the kernel 32 MiB beside
+		// CPU 0's kwemu state (the last kw.cache= the kernel takes; without one
+		// 9 MiB: the kernel's default is more only where far more is free).
 		if (initrd?.length) {
-			const kernelEnd = getKernelEnd();
+			const kernelArgs = cmdline.split(/\s+/);
+			if (kernelArgs.includes("--")) kernelArgs.length = kernelArgs.indexOf("--");
+			const caches = kernelArgs.filter((a) => /^kw\.cache=\d+$/.test(a)).map((a) => Number(a.slice(9))).filter((mib) => mib >= 9 && mib <= 24);
+			const spare = (32 + (caches.at(-1) ?? 9)) * 1024 * 1024;
 			const memSize = this.ramBytes;
 			const start = Math.floor((memSize - initrd.length) / 4096) * 4096;
-			if (start < kernelEnd + 32 * 1024 * 1024)
+			const kernelEnd = getKernelEnd();
+			if (start < kernelEnd + spare)
 				throw new Error(`not enough memory for the ${(initrd.length / 1048576).toFixed(1)} MiB initrd ` +
-					`(have ${memSize / 1048576} MiB, need at least ${Math.ceil((kernelEnd + 32 * 1048576 + initrd.length) / 1048576) + 1} MiB)`);
+					`(have ${memSize / 1048576} MiB, need at least ${Math.ceil((kernelEnd + spare + initrd.length) / 1048576) + 1} MiB)`);
 		}
 
 		this.retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as Kernel["retFromFork"];

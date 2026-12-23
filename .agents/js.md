@@ -736,9 +736,13 @@ parts that are easy to get wrong.
   single-producer rings, in order. `SharedServer` is `Kernel.poller`: `wasi.ts` calls
   `poll()` in every monotonic `clock_time_get`, which the kernel reads at
   each slice end just before `wasm_poll_irqs` (kernel.md, IRQs and time),
-  so input lands in the same slice. Idle: `poll_oneoff` calls `idle()`
-  (sets IDLE, then checks the doorbell; the owner bumps the doorbell, then
-  checks IDLE, both seq-cst) and the owner posts one `kick` per idle wait.
+  so input lands in the same slice. On an SMP kernel with more than one
+  CPU the owner also sets the kick bit in CPU 0's pending word after a
+  write while the kernel runs (the worker posts the memory and the word's
+  address, "irq-share"), which ends CPU 0's user code at its next block
+  end. Idle: `poll_oneoff` calls `idle()` (sets IDLE, then checks the
+  doorbell; the owner bumps the doorbell, then checks IDLE, both seq-cst)
+  and the owner posts one `kick` per idle wait.
   Frames: a SharedArrayBuffer per display size, three slots as a
   triple buffer (the worker never touches the front slot). A failed
   allocation falls back to credits. shm reads go through a third ring
@@ -789,10 +793,11 @@ parts that are easy to get wrong.
     `TextDecoder.decode` and `crypto.getRandomValues`. A seqlock over one
     frame buffer forces retries, since the owner converts while the worker
     copies the next frame. The SMP kernel's memory is shared anyway; the
-    owner holds it only for shm reads in place (shm, below). Running the
-    SMP kernel on one CPU to get that on the page's default was not taken:
-    it would change what every one-CPU page runs, for a read the ring now
-    serves in about 1 ms.
+    owner holds it only for shm reads in place (shm, below), and to kick
+    CPU 0 with the shared transport and more than one CPU. Running the SMP
+    kernel on one CPU to get shm reads in place on the page's default was
+    not taken: it would change what every one-CPU page runs, for a read
+    the ring now serves in about 1 ms.
 - vsock in a worker: the protocol (VsockHost) runs on the owner, so
   `WorkerKernel.vsock` is the same object as inline; the worker's kernel
   only passes packets (`bootWorkerKernel` with `vsock: { raw }`), in order.
@@ -965,8 +970,9 @@ parts that are easy to get wrong.
   (`DirectBlocks`), and the host reads and writes
   their memory (block data, pixels, shm pages, PCM) while other CPUs run.
   Every IRQ bit goes through `Kernel.setIrqBits` (`BlockHost.raise()`
-  too): a plain read-modify-write of `wasm_host_irqs` would drop an IPI
-  another CPU sets meanwhile. Copies already guard the APIs that refuse a
+  too), and the owner's kick bit through `Atomics.or` (worker-shared.ts):
+  a plain read-modify-write of `wasm_host_irqs` would drop an IPI another
+  CPU sets meanwhile. Copies already guard the APIs that refuse a
   shared view in browsers (`TextDecoder`, `getRandomValues`, the JIT's
   `WebAssembly.Module`); the device paths hand on copies too (block
   writes gather into a new buffer, PCM chunks and worker frames are
@@ -2320,12 +2326,10 @@ parts that are easy to get wrong.
   kernel.
 - http: only. The connection always goes to the guest's 127.0.0.1 at the
   URL's port (default 80); the hostname goes only into `Host` (`url.host`,
-  so `localhost:8000`; Vite checks it). A caller's `Host` header wins where
-  the platform lets one through.
+  so `localhost:8000`; Vite checks it). A caller's `Host` header wins.
 - One connection per request, `Connection: close`, no redirects followed,
-  `Accept-Encoding: identity` unless the caller set one (browsers drop a
-  caller's, so it is always identity there). Hop-by-hop request headers
-  are dropped and set by the client.
+  `Accept-Encoding: identity` unless the caller set one (the body is not
+  decoded). Hop-by-hop request headers are dropped and set by the client.
 - Request bodies: an `init.body` of known length (string, buffer, view,
   Blob, URLSearchParams, FormData) and a Request's own body are read in
   full and sent with Content-Length; any other `init.body` (a
@@ -2346,9 +2350,11 @@ parts that are easy to get wrong.
   errors the body stream.
 - The body stream has highWaterMark 0 and reads the connection only on a
   pull, so vsock credit follows the consumer. Keep it that way.
-- Browsers drop `Set-Cookie` from a constructed Response (the "response"
-  header guard), and `res.url` is empty; Node keeps `Set-Cookie`
-  (`headers.getSetCookie()`).
+- Browsers drop `Cookie`, `Host` and others from a constructed Request and
+  `Set-Cookie` from a Response (their header guards), so `init.headers` are
+  sent as given and the Response's `headers` is replaced by a plain
+  `Headers`. A Request passed as `input` has already lost them, and a
+  `clone()` of the Response loses `Set-Cookie`. `res.url` is empty.
 
 ## Network (`js/core/net.ts`, `net-wisp.ts`, `js/node/net.ts`)
 

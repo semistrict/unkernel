@@ -6,6 +6,9 @@ Subject: [PATCH] xfs: add kthread park points for ARCH_TASKS_STAY
 ---
  fs/xfs/xfs_trans_ail.c | 28 +++++++++++++++++++++++-----
  1 file changed, 23 insertions(+), 5 deletions(-)
+---
+ fs/xfs/xfs_trans_ail.c | 28 +++++++++++++++++++++++-----
+ 1 file changed, 23 insertions(+), 5 deletions(-)
 
 diff --git a/fs/xfs/xfs_trans_ail.c b/fs/xfs/xfs_trans_ail.c
 --- a/fs/xfs/xfs_trans_ail.c
@@ -18,7 +21,7 @@ diff --git a/fs/xfs/xfs_trans_ail.c b/fs/xfs/xfs_trans_ail.c
  #include "xfs_log_priv.h"
  
  #ifdef DEBUG
-@@ -652,17 +653,15 @@ out_done:
+@@ -652,17 +653,15 @@ xfsaild_push(
  }
  
  static int

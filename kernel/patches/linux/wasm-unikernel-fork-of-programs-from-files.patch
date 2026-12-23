@@ -31,7 +31,6 @@ if it may fork: not where frames of the kernel are in its call stack.
  create mode 100644 arch/wasm/kernel/uk_fork.c
 
 diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_context.h
-index 0d8e643..557f42c 100644
 --- a/arch/wasm/include/asm/mmu_context.h
 +++ b/arch/wasm/include/asm/mmu_context.h
 @@ -7,10 +7,11 @@
@@ -57,7 +56,6 @@ index 0d8e643..557f42c 100644
  static inline int init_new_context(struct task_struct *tsk, struct mm_struct *mm)
  {
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
-index 24a5453..a785b77 100644
 --- a/arch/wasm/include/asm/processor.h
 +++ b/arch/wasm/include/asm/processor.h
 @@ -60,6 +60,7 @@ struct thread_struct {
@@ -69,7 +67,6 @@ index 24a5453..a785b77 100644
  	size_t uk_stack_size;
  	int __user *uk_clear_child_tid;
 diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
-index cc689fe..893b999 100644
 --- a/arch/wasm/include/asm/unikernel.h
 +++ b/arch/wasm/include/asm/unikernel.h
 @@ -5,6 +5,7 @@
@@ -139,7 +136,6 @@ index cc689fe..893b999 100644
  
  #endif /* _ASM_WASM_UNIKERNEL_H */
 diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
-index d0a26c6..65941e5 100644
 --- a/arch/wasm/kernel/Makefile
 +++ b/arch/wasm/kernel/Makefile
 @@ -24,7 +24,9 @@ endif
@@ -154,7 +150,6 @@ index d0a26c6..65941e5 100644
  
  # The kwemu guest CPU: linked from the unkernel Zig build when KWEMU= is
 diff --git a/arch/wasm/kernel/asm-offsets.c b/arch/wasm/kernel/asm-offsets.c
-index 2845aaa..e2bcae4 100644
 --- a/arch/wasm/kernel/asm-offsets.c
 +++ b/arch/wasm/kernel/asm-offsets.c
 @@ -18,6 +18,7 @@ void asm_offsets(void)
@@ -166,7 +161,6 @@ index 2845aaa..e2bcae4 100644
  #endif
  	/* Kernel C stack starts below pt_regs at the top of the stack area. */
 diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
-index 715871c..46cdebc 100644
 --- a/arch/wasm/kernel/uk_exec.c
 +++ b/arch/wasm/kernel/uk_exec.c
 @@ -136,25 +136,35 @@ static size_t uk_strings_len(struct linux_binprm *bprm)
@@ -311,7 +305,6 @@ index 715871c..46cdebc 100644
  /*
 diff --git a/arch/wasm/kernel/uk_fork.c b/arch/wasm/kernel/uk_fork.c
 new file mode 100644
-index 0000000..7406f51
 --- /dev/null
 +++ b/arch/wasm/kernel/uk_fork.c
 @@ -0,0 +1,249 @@
@@ -565,7 +558,6 @@ index 0000000..7406f51
 +	return users;
 +}
 diff --git a/arch/wasm/kernel/uk_syscalls.S b/arch/wasm/kernel/uk_syscalls.S
-index eaf4f8e..c0a699b 100644
 --- a/arch/wasm/kernel/uk_syscalls.S
 +++ b/arch/wasm/kernel/uk_syscalls.S
 @@ -59,7 +59,39 @@
@@ -616,7 +608,6 @@ index eaf4f8e..c0a699b 100644
 +/* Nor this: what fork() asks (unikernel.c). */
 +UK_KSTACK_WRAP0 kw_uk_fork_stack, __uk_kstack_fork_stack
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
-index c691299..fd42841 100644
 --- a/arch/wasm/kernel/unikernel.c
 +++ b/arch/wasm/kernel/unikernel.c
 @@ -218,10 +218,12 @@ struct uk_alloc {
@@ -1002,18 +993,17 @@ index c691299..fd42841 100644
  __uk_kstack_execve(long a0, long a1, long a2)
  {
 diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
-index 5639764..ea6a147 100644
 --- a/arch/wasm/mm/tlb.c
 +++ b/arch/wasm/mm/tlb.c
-@@ -27,6 +27,7 @@
+@@ -30,6 +30,7 @@
  #include <asm/mmu_context.h>
  #include <asm/tlbflush.h>
  #include <asm/wasm.h>
 +#include <asm/unikernel.h>
  
- #ifdef CONFIG_KW_UNIKERNEL
- static u64 kw_cpu_storage[DIV_ROUND_UP(sizeof(struct kw_cpu), sizeof(u64))] __aligned(64);
-@@ -178,6 +179,10 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ /* 0 until kw_cpu_alloc_boot() when the command line has no kw.cache=. */
+ unsigned long kw_cpu_size;
+@@ -325,6 +326,10 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
  	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
  #endif
  	kw_loaded_mm = next;

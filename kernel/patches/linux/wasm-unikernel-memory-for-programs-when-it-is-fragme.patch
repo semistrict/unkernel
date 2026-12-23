@@ -14,7 +14,6 @@ caches and compact memory before it gives up.
  2 files changed, 12 insertions(+), 4 deletions(-)
 
 diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
-index 46cdebc..34f13ca 100644
 --- a/arch/wasm/kernel/uk_exec.c
 +++ b/arch/wasm/kernel/uk_exec.c
 @@ -35,8 +35,13 @@
@@ -45,7 +44,6 @@ index 46cdebc..34f13ca 100644
  	if (!stack)
  		goto free_space;
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
-index fd42841..eb8e1f9 100644
 --- a/arch/wasm/kernel/unikernel.c
 +++ b/arch/wasm/kernel/unikernel.c
 @@ -260,7 +260,9 @@ static void *uk_alloc_pages_raw(size_t size, bool *exact_out)
