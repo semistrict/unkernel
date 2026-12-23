@@ -8,7 +8,7 @@
 extern long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
 			int *ptid, void *tls, int *ctid);
 extern int __uk_clone_fork_wrap(int (*fn)(void *), void *stack, int flags, void *arg,
-				int *ptid, void *tls, int *ctid) __attribute__((weak));
+				int *ptid, void *tls, int *ctid) __attribute__((__weak__));
 
 int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 {
