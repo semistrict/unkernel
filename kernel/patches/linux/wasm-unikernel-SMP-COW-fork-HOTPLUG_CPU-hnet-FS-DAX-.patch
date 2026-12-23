@@ -3414,28 +3414,46 @@ diff --git a/kernel/time/timer.c b/kernel/time/timer.c
 diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
 --- a/net/vmw_vsock/kwvsock.c
 +++ b/net/vmw_vsock/kwvsock.c
-@@ -161,16 +161,15 @@ static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
+@@ -161,16 +161,35 @@ static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
  	 * cannot race the work item); else in order behind the waiting
  	 * packets.
  	 */
--#ifdef CONFIG_SMP
+ #ifdef CONFIG_SMP
 -	if (smp_processor_id()) {
-+static DEFINE_SPINLOCK(kwvsock_tx_lock);
-+	unsigned long tx_flags;
-+	bool sent;
-+
-+	spin_lock_irqsave(&kwvsock_tx_lock, tx_flags);
-+	sent = skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb);
-+	if (!sent)
- 		virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
+-		virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
 -		queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
 -		return len;
--	}
--#endif
++	{
++		extern char __uk_cow_start[] __weak;
++
++		if (!__uk_cow_start) {
++			if (smp_processor_id()) {
++				virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
++				queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
++				return len;
++			}
++			if (skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb))
++				return len;
++			virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
++			queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
++			return len;
++		}
+ 	}
+ #endif
 -	if (skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb))
 -		return len;
 -	virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
-+	spin_unlock_irqrestore(&kwvsock_tx_lock, tx_flags);
++	{
++		static DEFINE_SPINLOCK(kwvsock_tx_lock);
++		unsigned long tx_flags;
++		bool sent;
++
++		spin_lock_irqsave(&kwvsock_tx_lock, tx_flags);
++		sent = skb_queue_empty_lockless(&kwvsock.tx_queue) && kwvsock_xmit(skb);
++		if (!sent)
++			virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
++		spin_unlock_irqrestore(&kwvsock_tx_lock, tx_flags);
++	}
  	return len;
  }
  
