@@ -57,6 +57,8 @@ patch(
 
 # Variadic arguments have the size of their type on wasm64, not of a register, so what the caller
 # passes as an int cannot be read as a long. Where the command tells which it is, read that.
+# A call with zero variadic arguments (e.g. fcntl(fd, F_GETFL)) passes a NULL va_list on wasm64,
+# so guard the read with `if (ap)` to avoid dereferencing address 0 under memory protection.
 ints = {
     "fcntl": ["F_DUPFD", "F_DUPFD_CLOEXEC", "F_SETFD", "F_SETFL", "F_SETOWN", "F_SETSIG", "F_SETLEASE",
               "F_NOTIFY", "F_SETPIPE_SZ", "F_ADD_SEALS"],
@@ -64,11 +66,11 @@ ints = {
 }
 for path, command, type_ in ("src/fcntl/fcntl.c", "cmd", "unsigned long"), ("src/misc/ioctl.c", "req", "void *"):
     read = f"\targ = va_arg(ap, {type_});\n"
-    cases = "".join(f"\tcase {name}:\n" for name in ints[pathlib.Path(path).stem])
+    cases = "".join(f"\t\tcase {name}:\n" for name in ints[pathlib.Path(path).stem])
     patch(path, "va_arg(ap, int)", (
         read,
-        f"\tswitch ({command}) {{\n{cases}\t\targ = ({type_})(long)va_arg(ap, int);\n\t\tbreak;\n"
-        f"\tdefault:\n\t{read}\t}}\n",
+        f"\targ = 0;\n\tif (ap) {{\n\t\tswitch ({command}) {{\n{cases}\t\t\targ = ({type_})(long)va_arg(ap, int);\n\t\t\tbreak;\n"
+        f"\t\tdefault:\n\t\t{read}\t\t}}\n\t}}\n",
     ))
 
 # syscall() and prctl() can only be told by their caller: the headers convert each argument and call

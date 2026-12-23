@@ -343,9 +343,31 @@ static __attribute__((noinline)) void jump_back(int n)
 	longjmp(jump, n);
 }
 
+/* fork() and then longjmp() inside a callee without returning to the setjmp() frame. */
+static __attribute__((noinline)) void fork_and_jump(volatile pid_t *out_pid, int val)
+{
+	*out_pid = fork();
+	longjmp(jump, val);
+}
+
+/* Indirect call returning pointer/i64 (aliases table index spill slot) that forks. */
+static __attribute__((noinline)) long indirect_fork_callee(int tag)
+{
+	pid_t pid = fork();
+	if (pid < 0)
+		return -1;
+	if (!pid)
+		_exit(tag == 42 ? 0 : 96);
+	return failed(pid) ? -1 : (long)tag + 100;
+}
+
 /* fork() between setjmp() and longjmp(). */
 static int test_setjmp(void)
 {
+	/* Verify call_indirect returning i64 preserves callee index across fork() rewind! */
+	long (*volatile fn)(int) = indirect_fork_callee;
+	CHECK(fn(42) == 142);
+
 	volatile int turns = 0;
 	volatile pid_t pid = -1;
 	int n = setjmp(jump);
@@ -361,6 +383,19 @@ static int test_setjmp(void)
 	if (!pid)
 		_exit(turns == 3 ? 0 : 94);
 	CHECK(turns == 3 && !failed(pid));
+
+	/* Also verify longjmp() thrown directly from a callee that forked! */
+	volatile pid_t cpid = -1;
+	volatile int landed = 0;
+	int m = setjmp(jump);
+	if (m == 0) {
+		fork_and_jump(&cpid, 77);
+		return 1;
+	}
+	landed = m;
+	if (!cpid)
+		_exit(landed == 77 ? 0 : 95);
+	CHECK(cpid > 0 && landed == 77 && !failed(cpid));
 	return 0;
 }
 

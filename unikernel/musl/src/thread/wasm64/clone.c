@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 
+#define _GNU_SOURCE
+#include <sched.h>
 #include <stdarg.h>
 
 extern long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
@@ -13,11 +15,24 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 	void *tls = 0;
 	int *ctid = 0;
 
-	va_start(ap, arg);
-	ptid = va_arg(ap, int *);
-	tls = va_arg(ap, void *);
-	ctid = va_arg(ap, int *);
-	va_end(ap);
+	/*
+	 * Callers such as posix_spawn() and vfork_call() pass only four
+	 * arguments. On wasm64, a variadic call with zero varargs passes a
+	 * NULL varargs pointer, so only read optional arguments when the
+	 * CLONE_* flags say the caller supplied them.
+	 */
+	if (flags & (CLONE_PARENT_SETTID | CLONE_PIDFD | CLONE_SETTLS |
+		     CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) {
+		va_start(ap, arg);
+		if (ap) {
+			ptid = va_arg(ap, int *);
+			if (flags & (CLONE_SETTLS | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID))
+				tls = va_arg(ap, void *);
+			if (flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID))
+				ctid = va_arg(ap, int *);
+		}
+		va_end(ap);
+	}
 
 	return (int)kw_uk_clone(func, stack, flags, arg, ptid, tls, ctid);
 }

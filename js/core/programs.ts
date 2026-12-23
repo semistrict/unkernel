@@ -47,6 +47,16 @@ const WASM_SYMBOL_BINDING_WEAK = 1;
 const ENTRY = "_rk_start";
 /** Relocates its data; only a module that has any has it. */
 const RELOCATE = "__wasm_apply_data_relocs";
+/** Software-MMU program marker and deferred init / private-table trampolines (rekernel's wasm_mmu.zig). */
+const MMU_SECTION = "rekernel.mmu";
+const MMU_INIT_DATA = "__rk_init_data";
+const MMU_CALL_CLONE = "_rk_call_clone";
+const MMU_CALL_SIGHANDLER = "_rk_call_sighandler";
+const MMU_CALL_SIGACTION = "_rk_call_sigaction";
+const WASM_PROG_MMU = 1;
+const MMU_PT_PAGES = 128; // 8 MiB: 4 MiB pt_read + 4 MiB pt_write
+const MMU_VPN_COUNT = 0x100000; // 4 GiB / 4 KiB
+const MMU_CHUNK_SHIFT = 14; // 16384 entries = 64 KiB per chunk (64 chunks)
 
 /** A compiled program, or one being read or compiled. */
 interface Program {
@@ -60,6 +70,8 @@ interface Program {
 	status?: number;
 	module?: WebAssembly.Module;
 	layout?: DylinkInfo;
+	/** Software-MMU isolated program (custom section "rekernel.mmu"). */
+	mmu?: boolean;
 	/** Imports for the weak symbols that the kernel does not have. */
 	missing?: WebAssembly.Imports;
 }
@@ -68,6 +80,18 @@ interface Program {
 interface Running {
 	program: Program;
 	slots?: { start: number; count: number };
+}
+
+/** Per-mm 8 MiB flat 4 KiB page table (memory 1: pt_read + pt_write). */
+interface PtTable {
+	memory: WebAssembly.Memory;
+	i32: Int32Array;
+	u32: Uint32Array;
+	/** 64-bit bitmasks of touched 64 KiB chunks so full flushes stay lazy. */
+	rMaskLo: number;
+	rMaskHi: number;
+	wMaskLo: number;
+	wMaskHi: number;
 }
 
 /** What a module asks of its loader (its "dylink.0" section). */
@@ -246,6 +270,8 @@ export class ProgramHost {
 	#cache = new Map<string, Program>();
 	#running = new Map<number, Running>();
 	#nextHandle = 1;
+	#pts = new Map<number, PtTable>();
+	#nextPt = 1;
 	/** What every program may import, from this CPU's kernel instance. Undefined: this kernel runs none. */
 	#env: Record<string, unknown> | undefined;
 	#slots: TableSlots | undefined;
@@ -284,6 +310,7 @@ export class ProgramHost {
 			v.setBigUint64(0, BigInt(p.layout?.memSize ?? 0), true);
 			v.setBigUint64(8, BigInt(p.layout?.memAlign ?? 1), true);
 			v.setUint32(16, p.bytes && !p.compiling ? 0 : 1, true);
+			v.setUint32(20, p.mmu ? WASM_PROG_MMU : 0, true);
 		};
 		return {
 			wasm_program_open: (key: bigint, keyLen: bigint, size: bigint, info: bigint): number => {
@@ -329,6 +356,93 @@ export class ProgramHost {
 				this.#running.delete(handle);
 				if (slots) this.#slots!.free(slots.start, slots.count);
 			},
+			wasm_program_clone: (parentHandle: number): number => {
+				const parent = this.#running.get(parentHandle);
+				if (!parent?.program.module) return EINVAL;
+				const handle = this.#nextHandle++;
+				this.#running.set(handle, { program: parent.program });
+				return handle;
+			},
+			wasm_program_start_mmu: (handle: number, ptHandle: number, memBase: bigint, exportsOut: bigint): number => {
+				try {
+					return this.#startMmu(this.#running.get(handle)!, ptHandle, memBase, exportsOut);
+				} catch (e: unknown) {
+					this.#opts.log?.(`[host] cannot start an MMU program: ${(e as Error)?.message ?? e}`);
+					return e instanceof RangeError ? ENOMEM : ENOEXEC;
+				}
+			},
+			wasm_mmu_create: (): number => {
+				try {
+					const memory = new WebAssembly.Memory({ initial: MMU_PT_PAGES, maximum: MMU_PT_PAGES, shared: true });
+					const id = this.#nextPt++;
+					this.#pts.set(id, {
+						memory,
+						i32: new Int32Array(memory.buffer),
+						u32: new Uint32Array(memory.buffer),
+						rMaskLo: 0,
+						rMaskHi: 0,
+						wMaskLo: 0,
+						wMaskHi: 0,
+					});
+					return id;
+				} catch {
+					return ENOMEM;
+				}
+			},
+			wasm_mmu_destroy: (ptHandle: number): void => {
+				this.#pts.delete(ptHandle);
+			},
+			wasm_mmu_set_pte: (ptHandle: number, vpn: number, rEntry: number, wEntry: number): void => {
+				const pt = this.#pts.get(ptHandle);
+				const idx = vpn >>> 0;
+				if (!pt || idx >= MMU_VPN_COUNT) return;
+				Atomics.store(pt.i32, idx, rEntry | 0);
+				Atomics.store(pt.i32, MMU_VPN_COUNT + idx, wEntry | 0);
+				const chunk = idx >>> MMU_CHUNK_SHIFT;
+				if (rEntry) {
+					if (chunk < 32) pt.rMaskLo |= 1 << chunk;
+					else pt.rMaskHi |= 1 << (chunk - 32);
+				}
+				if (wEntry) {
+					if (chunk < 32) pt.wMaskLo |= 1 << chunk;
+					else pt.wMaskHi |= 1 << (chunk - 32);
+				}
+			},
+			wasm_mmu_clear_range: (ptHandle: number, vpn: number, count: number, writeOnly: number): void => {
+				const pt = this.#pts.get(ptHandle);
+				if (!pt) return;
+				const start = Math.min(vpn >>> 0, MMU_VPN_COUNT);
+				const end = count === 0 ? MMU_VPN_COUNT : Math.min(start + (count >>> 0), MMU_VPN_COUNT);
+				if (start >= end) return;
+				const c0 = start >>> MMU_CHUNK_SHIFT;
+				const c1 = (end - 1) >>> MMU_CHUNK_SHIFT;
+				for (let c = c0; c <= c1; c++) {
+					const bit = 1 << (c & 31);
+					const cStart = c << MMU_CHUNK_SHIFT;
+					const cEnd = cStart + (1 << MMU_CHUNK_SHIFT);
+					const lo = Math.max(start, cStart);
+					const hi = Math.min(end, cEnd);
+					const full = lo === cStart && hi === cEnd;
+					if (!writeOnly) {
+						const hasR = c < 32 ? (pt.rMaskLo & bit) !== 0 : (pt.rMaskHi & bit) !== 0;
+						if (hasR) {
+							pt.u32.fill(0, lo, hi);
+							if (full) {
+								if (c < 32) pt.rMaskLo &= ~bit;
+								else pt.rMaskHi &= ~bit;
+							}
+						}
+					}
+					const hasW = c < 32 ? (pt.wMaskLo & bit) !== 0 : (pt.wMaskHi & bit) !== 0;
+					if (hasW) {
+						pt.u32.fill(0, MMU_VPN_COUNT + lo, MMU_VPN_COUNT + hi);
+						if (full) {
+							if (c < 32) pt.wMaskLo &= ~bit;
+							else pt.wMaskHi &= ~bit;
+						}
+					}
+				}
+			},
 		};
 	}
 
@@ -339,10 +453,18 @@ export class ProgramHost {
 			const section = WebAssembly.Module.customSections(module, "dylink.0")[0];
 			const layout = section && parseDylink(new Uint8Array(section));
 			if (!layout) throw new Error("it is not position-independent");
-			const missing = missingSymbols(module, layout, (name) => name in this.#env! || name === "__memory_base" || name === "__table_base");
-			if (!WebAssembly.Module.exports(module).some((x) => x.name === ENTRY)) throw new Error(`it has no ${ENTRY}`);
+			const mmu = WebAssembly.Module.customSections(module, MMU_SECTION).length > 0;
+			const missing = missingSymbols(module, layout, (name) => name in this.#env! || name === "__memory_base" || name === "__table_base" || (mmu && name === "pt"));
+			const exports = WebAssembly.Module.exports(module);
+			if (!exports.some((x) => x.name === ENTRY)) throw new Error(`it has no ${ENTRY}`);
+			if (mmu) {
+				for (const req of [MMU_INIT_DATA, MMU_CALL_CLONE, MMU_CALL_SIGHANDLER, MMU_CALL_SIGACTION]) {
+					if (!exports.some((x) => x.name === req)) throw new Error(`MMU program has no ${req}`);
+				}
+			}
 			program.module = module;
 			program.layout = layout;
+			program.mmu = mmu;
 			program.missing = missing;
 			program.status = 0;
 		} catch (e) {
@@ -388,5 +510,39 @@ export class ProgramHost {
 		const entry = BigInt(start + tableSize);
 		(this.#env!.__indirect_function_table as { set(index: bigint, f: unknown): void }).set(entry, instance.exports[ENTRY]);
 		return entry;
+	}
+
+	#startMmu(running: Running, ptHandle: number, memBase: bigint, exportsOut: bigint): number {
+		const { program } = running;
+		const pt = this.#pts.get(ptHandle);
+		if (!pt || !program.mmu) return EINVAL;
+		const usp = this.#env?.kw_uk_usp;
+		if (!(usp instanceof WebAssembly.Global)) throw new Error("kernel has no kw_uk_usp");
+		if (this.#cache.delete(program.key)) this.#cache.set(program.key, program);
+		// Private table 0 holds the program's own functions; we only need 5 slots in the kernel table.
+		const start = this.#slots!.alloc(5, 1);
+		if (start === undefined) throw new RangeError("the function table is full");
+		running.slots = { start, count: 5 };
+		const tableBase = BigInt(Math.max(program.layout!.tableAlign, 1));
+		const instance = new WebAssembly.Instance(program.module!, {
+			...program.missing,
+			env: {
+				...program.missing!.env,
+				...this.#env,
+				pt: pt.memory,
+				__stack_pointer: usp,
+				__memory_base: new WebAssembly.Global({ value: "i64" }, memBase),
+				__table_base: new WebAssembly.Global({ value: "i64" }, tableBase),
+			} as WebAssembly.ModuleImports,
+		});
+		const ktable = this.#env!.__indirect_function_table as { set(index: bigint, f: unknown): void };
+		const names = [ENTRY, MMU_INIT_DATA, MMU_CALL_CLONE, MMU_CALL_SIGHANDLER, MMU_CALL_SIGACTION] as const;
+		const dv = new DataView(this.#opts.memory().buffer, Number(exportsOut), 40);
+		for (let i = 0; i < names.length; i++) {
+			const slot = BigInt(start + i);
+			ktable.set(slot, instance.exports[names[i]!]);
+			dv.setBigUint64(i * 8, slot, true);
+		}
+		return 0;
 	}
 }

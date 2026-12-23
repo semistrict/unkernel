@@ -70,3 +70,4 @@ wasm-unikernel-run-position-independent-programs-fro.patch
 wasm-unikernel-mount-directories-of-the-host.patch
 wasm-unikernel-fork-of-programs-from-files.patch
 wasm-unikernel-memory-for-programs-when-fragmented.patch
+wasm-unikernel-mmu-programs.patch

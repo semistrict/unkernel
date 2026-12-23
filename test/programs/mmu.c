@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 unkernel contributors
+// Software-MMU isolated wasm64 program (pic-fork-mmu) testing memory
+// protection, demand paging, mprotect/munmap, MAP_SHARED, unaligned cross-page
+// accesses across non-contiguous CoW physical pages, signals/siglongjmp,
+// pthreads, and Copy-on-Write fork().
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static char why[256];
+
+static int fail(const char *format, ...)
+{
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(why, sizeof(why), format, ap);
+	va_end(ap);
+	return 1;
+}
+
+#define CHECK(cond) do { if (!(cond)) return fail("line %d: %s (errno %d)", __LINE__, #cond, errno); } while (0)
+#define CHILD_CHECK(cond) do { if (!(cond)) { \
+	fprintf(stderr, "mmu child line %d: %s (errno %d)\n", __LINE__, #cond, errno); _exit(99); } } while (0)
+
+static int status_of(pid_t pid)
+{
+	int status = -1;
+
+	while (waitpid(pid, &status, 0) != pid)
+		if (errno != EINTR)
+			return -1;
+	return status;
+}
+
+static int global_data = 0x12345678;
+static int global_bss[1024];
+static _Thread_local int tls_var = 77;
+static int ctor_ran;
+
+__attribute__((constructor)) static void init_ctor(void)
+{
+	ctor_ran = 1;
+}
+
+static int expect_segv(void (*fn)(void))
+{
+	pid_t pid = fork();
+
+	CHECK(pid >= 0);
+	if (!pid) {
+		fn();
+		_exit(0);
+	}
+	int st = status_of(pid);
+	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+	return 0;
+}
+
+/* 1. Virtual address layout, constructors, TLS, brk/malloc, mmap < 4 GiB. */
+static int test_layout(void)
+{
+	int local = 42;
+	uintptr_t data_va = (uintptr_t)&global_data;
+	uintptr_t stack_va = (uintptr_t)&local;
+	void *p = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	char *h = malloc(128 * 1024);
+
+	CHECK(ctor_ran == 1 && global_data == 0x12345678 && global_bss[1023] == 0 && tls_var == 77);
+	CHECK(data_va >= 0x00100000UL && data_va < 0x10000000UL);
+	CHECK(stack_va > 0xE0000000UL && stack_va < 0xF0000000UL);
+	CHECK(p != MAP_FAILED && (uintptr_t)p < (1ULL << 32));
+	CHECK(h && (uintptr_t)h < (1ULL << 32));
+	memset(p, 0x5a, 65536);
+	memset(h, 0x3c, 128 * 1024);
+	CHECK(((unsigned char *)p)[65535] == 0x5a && h[128 * 1024 - 1] == 0x3c);
+	free(h);
+	CHECK(munmap(p, 65536) == 0);
+	return 0;
+}
+
+/* 2. Fault isolation: NULL, unmapped, high >= 4 GiB, and low kernel addresses. */
+static void deref_null_read(void)
+{
+	volatile int *p = NULL;
+	(void)*p;
+}
+
+static void deref_null_write(void)
+{
+	volatile int *p = NULL;
+	*p = 1;
+}
+
+static void deref_unmapped(void)
+{
+	volatile int *p = (volatile int *)0x50000000UL;
+	(void)*p;
+}
+
+static void deref_above_4g(void)
+{
+	volatile int *p = (volatile int *)0x100100000ULL;
+	(void)*p;
+}
+
+static void deref_neg_one(void)
+{
+	volatile char *p = (volatile char *)MAP_FAILED;
+	(void)*p;
+}
+
+static void deref_kernel_low(void)
+{
+	volatile int *p = (volatile int *)0x10000UL;
+	*p = 0xdeadbeef;
+}
+
+static int test_fault_isolation(void)
+{
+	CHECK(expect_segv(deref_null_read) == 0);
+	CHECK(expect_segv(deref_null_write) == 0);
+	CHECK(expect_segv(deref_unmapped) == 0);
+	CHECK(expect_segv(deref_above_4g) == 0);
+	CHECK(expect_segv(deref_neg_one) == 0);
+	CHECK(expect_segv(deref_kernel_low) == 0);
+	/* Parent state is completely intact after 6 child crashes. */
+	CHECK(global_data == 0x12345678);
+	return 0;
+}
+
+/* 3. mprotect(PROT_READ / PROT_NONE / PROT_READ|PROT_WRITE) & munmap enforcement
+ *    in the SAME address space with pre-warmed host page table entries. */
+static volatile char *g_prot_page;
+
+static void warm_and_mprotect_ro_write(void)
+{
+	/* Populate both pt_read and pt_write for page 0 in this child's own mm. */
+	g_prot_page[123] = 77;
+	if (g_prot_page[123] != 77)
+		_exit(91);
+	if (mprotect((void *)g_prot_page, 4096, PROT_READ) != 0)
+		_exit(92);
+	/* Read must still succeed; write must trap via invalidated pt_write! */
+	if (g_prot_page[123] != 77)
+		_exit(93);
+	g_prot_page[123] = 9;
+}
+
+static void warm_and_mprotect_none_read(void)
+{
+	g_prot_page[123] = 77;
+	if (g_prot_page[123] != 77)
+		_exit(91);
+	if (mprotect((void *)g_prot_page, 4096, PROT_NONE) != 0)
+		_exit(92);
+	/* Read must trap via invalidated pt_read! */
+	(void)g_prot_page[123];
+}
+
+static void warm_and_munmap_read(void)
+{
+	g_prot_page[123] = 77;
+	if (g_prot_page[123] != 77)
+		_exit(91);
+	if (munmap((void *)g_prot_page, 4096) != 0)
+		_exit(92);
+	/* Read must trap via invalidated pt_read! */
+	(void)g_prot_page[123];
+}
+
+static int test_mprotect_munmap(void)
+{
+	char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	CHECK(p != MAP_FAILED);
+	p[123] = 77;
+	p[4096 + 123] = 88;
+	g_prot_page = p;
+
+	/* Same-mm invalidation: each child warms its own host PT before mprotect/munmap. */
+	CHECK(expect_segv(warm_and_mprotect_ro_write) == 0);
+	CHECK(expect_segv(warm_and_mprotect_none_read) == 0);
+	CHECK(expect_segv(warm_and_munmap_read) == 0);
+
+	/* Also check parent mprotect transitions & restore RW preserves contents. */
+	CHECK(mprotect(p, 4096, PROT_READ) == 0);
+	CHECK(p[123] == 77);
+	p[4096 + 123] = 89;
+	CHECK(mprotect(p, 4096, PROT_NONE) == 0);
+	CHECK(mprotect(p, 4096, PROT_READ | PROT_WRITE) == 0);
+	CHECK(p[123] == 77);
+	p[123] = 78;
+	CHECK(p[123] == 78 && p[4096 + 123] == 89);
+
+	CHECK(munmap(p, 4096) == 0);
+	CHECK(p[4096 + 123] == 89);
+	CHECK(munmap(p + 4096, 4096) == 0);
+	return 0;
+}
+
+/* 4. Real Copy-on-Write fork() over 16 MiB private mapping. */
+static int test_cow_fork(void)
+{
+	const size_t n_pages = 4096; /* 16 MiB */
+	const size_t total = n_pages * 4096;
+	unsigned char *buf = mmap(NULL, total, PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int to_parent[2], to_child[2];
+	char c;
+
+	CHECK(buf != MAP_FAILED && !pipe(to_parent) && !pipe(to_child));
+	for (size_t i = 0; i < n_pages; i++)
+		buf[i * 4096] = (unsigned char)((i * 31 + 7) & 0xff);
+
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		/* Read all 16 MiB without breaking CoW. */
+		for (size_t i = 0; i < n_pages; i++)
+			CHILD_CHECK(buf[i * 4096] == (unsigned char)((i * 31 + 7) & 0xff));
+		/* Write only 2 pages (CoW copies only those 2 pages). */
+		buf[0] = 0xAA;
+		buf[(n_pages - 1) * 4096] = 0xBB;
+		global_data = 0xCAFEBABE;
+		CHILD_CHECK(write(to_parent[1], "1", 1) == 1);
+		CHILD_CHECK(read(to_child[0], &c, 1) == 1);
+		/* Parent mutated page 100 and global_data; child must not see parent's writes. */
+		CHILD_CHECK(buf[0] == 0xAA);
+		CHILD_CHECK(buf[100 * 4096] == (unsigned char)((100 * 31 + 7) & 0xff));
+		CHILD_CHECK(buf[(n_pages - 1) * 4096] == 0xBB);
+		CHILD_CHECK(global_data == (int)0xCAFEBABE);
+		_exit(0);
+	}
+
+	CHECK(read(to_parent[0], &c, 1) == 1);
+	/* Parent must still see original bytes everywhere. */
+	for (size_t i = 0; i < n_pages; i++)
+		CHECK(buf[i * 4096] == (unsigned char)((i * 31 + 7) & 0xff));
+	CHECK(global_data == 0x12345678);
+	/* Mutate page 100 in parent. */
+	buf[100 * 4096] = 0xCC;
+	CHECK(write(to_child[1], "2", 1) == 1);
+	CHECK(status_of(pid) == 0);
+	CHECK(buf[0] == (unsigned char)7 && buf[100 * 4096] == 0xCC);
+	close(to_parent[0]), close(to_parent[1]), close(to_child[0]), close(to_child[1]);
+	CHECK(munmap(buf, total) == 0);
+	return 0;
+}
+
+/* 5. MAP_SHARED across fork(). */
+static int test_map_shared(void)
+{
+	volatile uint32_t *sh = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	int p1[2], p2[2];
+	char c;
+
+	CHECK(sh != MAP_FAILED && !pipe(p1) && !pipe(p2));
+	sh[0] = 111;
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		CHILD_CHECK(sh[0] == 111);
+		sh[0] = 222;
+		sh[1] = 333;
+		CHILD_CHECK(write(p1[1], "a", 1) == 1);
+		CHILD_CHECK(read(p2[0], &c, 1) == 1);
+		CHILD_CHECK(sh[0] == 444 && sh[1] == 333);
+		_exit(0);
+	}
+	CHECK(read(p1[0], &c, 1) == 1);
+	CHECK(sh[0] == 222 && sh[1] == 333);
+	sh[0] = 444;
+	CHECK(write(p2[1], "b", 1) == 1);
+	CHECK(status_of(pid) == 0);
+	close(p1[0]), close(p1[1]), close(p2[0]), close(p2[1]);
+	CHECK(munmap((void *)sh, 4096) == 0);
+	return 0;
+}
+
+/* 6. File-backed mmap (demand-paged reads, MAP_SHARED writeback, MAP_PRIVATE CoW). */
+static int test_file_mmap(void)
+{
+	const char *path = "/tmp/mmu-file-test";
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	char init[8192];
+
+	CHECK(fd >= 0);
+	for (int i = 0; i < (int)sizeof(init); i++)
+		init[i] = (char)((i * 13 + 3) & 0xff);
+	CHECK(write(fd, init, sizeof(init)) == (ssize_t)sizeof(init));
+
+	/* MAP_PRIVATE: reads file, writes do not modify file. */
+	char *priv = mmap(NULL, sizeof(init), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	CHECK(priv != MAP_FAILED);
+	CHECK(memcmp(priv, init, sizeof(init)) == 0);
+	priv[4096] ^= 0xff;
+	CHECK(munmap(priv, sizeof(init)) == 0);
+
+	/* MAP_SHARED: reads original file, writes persist to file. */
+	char *sh = mmap(NULL, sizeof(init), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(sh != MAP_FAILED);
+	CHECK(sh[4096] == init[4096]);
+	memcpy(sh + 4090, "MMU_SHARED_OK!", 14);
+	CHECK(msync(sh, sizeof(init), MS_SYNC) == 0);
+	CHECK(munmap(sh, sizeof(init)) == 0);
+
+	char verify[14] = { 0 };
+	CHECK(pread(fd, verify, 14, 4090) == 14);
+	CHECK(memcmp(verify, "MMU_SHARED_OK!", 14) == 0);
+	close(fd);
+	unlink(path);
+	return 0;
+}
+
+/* 7. Unaligned loads/stores & overlapping memcpy/memmove across non-contiguous CoW pages. */
+static int test_cross_page(void)
+{
+	unsigned char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(p != MAP_FAILED);
+	for (int i = 0; i < 8192; i++)
+		p[i] = (unsigned char)(i & 0xff);
+
+	/* Fork and break CoW on page 1 ONLY in child, so page 0 and page 1 have non-contiguous PAs! */
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		/* Break CoW on page 1 only (page 0 stays shared read-only initially, then break CoW on page 0 too -> two different newly allocated physical pages). */
+		p[4096 + 100] = 0x77;
+		/* Unaligned u16/u32/u64 reads across 4096 boundary! */
+		uint16_t v16;
+		uint32_t v32;
+		uint64_t v64;
+		memcpy(&v16, p + 4095, 2);
+		CHILD_CHECK(v16 == (uint16_t)(0xff | (0x00 << 8)));
+		memcpy(&v32, p + 4094, 4);
+		CHILD_CHECK(v32 == 0x0100fffeU);
+		memcpy(&v64, p + 4092, 8);
+		CHILD_CHECK(v64 == 0x03020100fffefdfcULL);
+
+		/* Unaligned stores across 4096 boundary (also triggers CoW on page 0!). */
+		uint64_t w64 = 0x1122334455667788ULL;
+		memcpy(p + 4093, &w64, 8);
+		uint64_t r64 = 0;
+		memcpy(&r64, p + 4093, 8);
+		CHILD_CHECK(r64 == w64);
+		CHILD_CHECK(p[4093] == 0x88 && p[4096] == 0x55 && p[4100] == 0x11);
+
+		/* Overlapping memmove forward & backward across page boundary. */
+		for (int i = 0; i < 8192; i++)
+			p[i] = (unsigned char)((i * 7 + 1) & 0xff);
+		memmove(p + 4000, p + 3900, 300); /* dst > src, crosses 4096 */
+		for (int i = 0; i < 300; i++)
+			CHILD_CHECK(p[4000 + i] == (unsigned char)(((3900 + i) * 7 + 1) & 0xff));
+		memmove(p + 3950, p + 4000, 300); /* dst < src, crosses 4096 */
+		for (int i = 0; i < 300; i++)
+			CHILD_CHECK(p[3950 + i] == (unsigned char)(((3900 + i) * 7 + 1) & 0xff));
+		_exit(0);
+	}
+	CHECK(status_of(pid) == 0);
+	/* Parent untouched! */
+	CHECK(p[4093] == (4093 & 0xff) && p[4096 + 100] == ((4096 + 100) & 0xff));
+	CHECK(munmap(p, 8192) == 0);
+	return 0;
+}
+
+/* 8. Signals, SA_SIGINFO, siglongjmp (100x to verify zero kernel stack leak), and fork() after siglongjmp. */
+static sigjmp_buf g_jmp;
+static volatile int g_sig_got;
+static volatile int g_sig_si_signo;
+
+static void siginfo_handler(int sig, siginfo_t *si, void *uc)
+{
+	(void)uc;
+	g_sig_got = sig;
+	g_sig_si_signo = si ? si->si_signo : -1;
+	siglongjmp(g_jmp, 1);
+}
+
+static int test_signals_and_longjmp(void)
+{
+	struct sigaction sa = { 0 };
+	sa.sa_sigaction = siginfo_handler;
+	sa.sa_flags = SA_SIGINFO;
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+
+	for (int i = 0; i < 100; i++) {
+		g_sig_got = 0;
+		g_sig_si_signo = 0;
+		if (sigsetjmp(g_jmp, 1) == 0) {
+			raise(SIGUSR1);
+			return fail("siglongjmp did not jump on iter %d", i);
+		}
+		CHECK(g_sig_got == SIGUSR1 && g_sig_si_signo == SIGUSR1);
+	}
+	/* Sustained dynamic syscall() + siglongjmp() must leak 0 bytes of kernel stack. */
+	pid_t me = getpid();
+	for (int i = 0; i < 1024; i++) {
+		g_sig_got = 0;
+		if (sigsetjmp(g_jmp, 1) == 0) {
+			syscall(SYS_tgkill, me, me, SIGUSR1);
+			return fail("dynamic syscall siglongjmp did not jump on iter %d", i);
+		}
+		CHECK(g_sig_got == SIGUSR1);
+	}
+	signal(SIGUSR1, SIG_DFL);
+
+	/* fork() must still work after siglongjmp()! */
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid)
+		_exit(42);
+	CHECK(status_of(pid) == (42 << 8));
+	return 0;
+}
+
+/* 9. Multithreading (pthreads + real Linux futex + per-thread kw_uk_usp and kw_uk_tls). */
+static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int g_shared_sum;
+
+static void *worker_fn(void *arg)
+{
+	int id = (int)(intptr_t)arg;
+	volatile int stack_buf[64];
+
+	tls_var = 1000 + id;
+	for (int i = 0; i < 64; i++)
+		stack_buf[i] = id * 100 + i;
+	for (int i = 0; i < 500; i++) {
+		pthread_mutex_lock(&g_mtx);
+		g_shared_sum += id;
+		pthread_mutex_unlock(&g_mtx);
+	}
+	for (int i = 0; i < 64; i++)
+		if (stack_buf[i] != id * 100 + i)
+			return (void *)(intptr_t)-1;
+	if (tls_var != 1000 + id)
+		return (void *)(intptr_t)-2;
+	return (void *)(intptr_t)(id * 10);
+}
+
+static int test_threads(void)
+{
+	pthread_t th[4];
+	void *ret;
+
+	g_shared_sum = 0;
+	for (int i = 0; i < 4; i++)
+		CHECK(pthread_create(&th[i], NULL, worker_fn, (void *)(intptr_t)(i + 1)) == 0);
+	for (int i = 0; i < 4; i++) {
+		CHECK(pthread_join(th[i], &ret) == 0);
+		CHECK((intptr_t)ret == (i + 1) * 10);
+	}
+	CHECK(g_shared_sum == (1 + 2 + 3 + 4) * 500);
+	CHECK(tls_var == 77);
+	return 0;
+}
+
+/* 10. Multi-generation fork() + orphan outliving parent. */
+static int test_generations_and_orphan(void)
+{
+	int p[2];
+	char c;
+
+	CHECK(!pipe(p));
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		/* Child forks grandchild, then exits immediately so grandchild is orphaned. */
+		pid_t gc = fork();
+		CHILD_CHECK(gc >= 0);
+		if (gc)
+			_exit(0);
+		for (int n = 0; n < 500 && getppid() != 1; n++)
+			usleep(1000);
+		CHILD_CHECK(global_data == 0x12345678);
+		global_data = 999;
+		CHILD_CHECK(write(p[1], "G", 1) == 1);
+		_exit(0);
+	}
+	CHECK(status_of(pid) == 0);
+	CHECK(read(p[0], &c, 1) == 1 && c == 'G');
+	CHECK(global_data == 0x12345678);
+	close(p[0]), close(p[1]);
+	return 0;
+}
+
+/* Read -> CoW write via alias -> read in one non-inlined function (no stale read group!). */
+__attribute__((noinline))
+static uint32_t cow_read_write_read(volatile uint32_t *r, volatile uint32_t *w, uint32_t val)
+{
+	uint32_t before = r[0] + r[1];
+	w[0] = val;
+	uint32_t after = r[0] + r[1];
+	return before ^ after;
+}
+
+/* Unaligned access through naturally-aligned pointer types (align=4/8 hints in Wasm!). */
+__attribute__((noinline))
+static uint32_t load_u32_nat(const void *p)
+{
+	return *(const volatile uint32_t *)p;
+}
+
+__attribute__((noinline))
+static void store_u32_nat(void *p, uint32_t v)
+{
+	*(volatile uint32_t *)p = v;
+}
+
+static int test_cow_cache_and_nat_unaligned(void)
+{
+	unsigned char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(p != MAP_FAILED);
+	uint32_t *u = (uint32_t *)p;
+	u[0] = 0x1000;
+	u[1] = 0x0023;
+	p[4094] = 0x11;
+	p[4095] = 0x22;
+	p[4096] = 0x33;
+	p[4097] = 0x44;
+
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		/* Break CoW on page 1 first so page 0 and page 1 have non-contiguous PAs. */
+		p[4096 + 100] = 0x99;
+		/* Read -> CoW store -> read on page 0 in one basic block. */
+		uint32_t x = cow_read_write_read(u, u, 0x5000);
+		CHILD_CHECK(x == ((0x1023U) ^ (0x5023U)));
+		CHILD_CHECK(u[0] == 0x5000);
+		/* Cross-page access through a naturally-aligned uint32_t* at offset 4094. */
+		CHILD_CHECK(load_u32_nat(p + 4094) == 0x44332211U);
+		store_u32_nat(p + 4094, 0xdeadbeefU);
+		CHILD_CHECK(load_u32_nat(p + 4094) == 0xdeadbeefU);
+		CHILD_CHECK(p[4094] == 0xef && p[4095] == 0xbe && p[4096] == 0xad && p[4097] == 0xde);
+		_exit(0);
+	}
+	CHECK(status_of(pid) == 0);
+	CHECK(u[0] == 0x1000 && p[4094] == 0x11 && p[4096] == 0x33);
+	CHECK(munmap(p, 8192) == 0);
+	return 0;
+}
+
+static volatile int g_restart_sig;
+static void restart_handler(int sig)
+{
+	g_restart_sig = sig;
+}
+
+/* Restarted blocking read() must restore uk_in_user so a later NULL deref traps as SIGSEGV. */
+static int test_restart_then_trap(void)
+{
+	int fds[2], ready[2];
+	char c;
+
+	CHECK(!pipe(fds) && !pipe(ready));
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		close(fds[1]);
+		close(ready[0]);
+		struct sigaction sa = { 0 };
+		sa.sa_handler = restart_handler;
+		sa.sa_flags = SA_RESTART;
+		CHILD_CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+		CHILD_CHECK(write(ready[1], "R", 1) == 1);
+		char ch = 0;
+		ssize_t n = read(fds[0], &ch, 1);
+		CHILD_CHECK(n == 1 && ch == 'X' && g_restart_sig == SIGUSR1);
+		/* Now trap via Wasm `unreachable` -> __kw_uk_trap(SIGILL, sp), which checks uk_in_user == 1! */
+		__builtin_trap();
+		_exit(0);
+	}
+	close(fds[0]);
+	close(ready[1]);
+	CHECK(read(ready[0], &c, 1) == 1);
+	usleep(10000);
+	CHECK(kill(pid, SIGUSR1) == 0);
+	usleep(10000);
+	CHECK(write(fds[1], "X", 1) == 1);
+	int st = status_of(pid);
+	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGILL);
+	close(fds[1]);
+	close(ready[0]);
+	return 0;
+}
+
+static const struct {
+	const char *name;
+	int (*fn)(void);
+} tests[] = {
+	{ "layout", test_layout },
+	{ "fault_isolation", test_fault_isolation },
+	{ "mprotect_munmap", test_mprotect_munmap },
+	{ "cow_fork", test_cow_fork },
+	{ "map_shared", test_map_shared },
+	{ "file_mmap", test_file_mmap },
+	{ "cross_page", test_cross_page },
+	{ "cow_cache_and_nat_unaligned", test_cow_cache_and_nat_unaligned },
+	{ "signals_and_longjmp", test_signals_and_longjmp },
+	{ "restart_then_trap", test_restart_then_trap },
+	{ "threads", test_threads },
+	{ "generations_and_orphan", test_generations_and_orphan },
+};
+
+int main(int argc, char **argv)
+{
+	int failed = 0;
+	(void)argc;
+	(void)argv;
+
+	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+		why[0] = 0;
+		if (tests[i].fn()) {
+			printf("not ok %s: %s\n", tests[i].name, why);
+			failed++;
+		} else {
+			printf("ok %s\n", tests[i].name);
+		}
+		fflush(stdout);
+	}
+	return failed ? 1 : 0;
+}
