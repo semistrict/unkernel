@@ -6,12 +6,23 @@
 
 import { parentPort } from "node:worker_threads";
 import { runCpu, type CpuInit } from "../core/cpu.ts";
+import type { SharedProgMsg } from "../core/programs.ts";
 import { readFd } from "./fd-read.ts";
 
 const port = parentPort;
 if (!port) throw new Error("unkernel: a CPU runs only in a worker thread (cpu.ts)");
 port.once("message", (init: CpuInit) => {
-	void runCpu(init, { post: (msg, transfer) => port.postMessage(msg, transfer) }, {
+	let progHandler: ((msg: SharedProgMsg) => void) | undefined;
+	const queued: SharedProgMsg[] = [];
+	port.on("message", (msg: SharedProgMsg) => {
+		if (progHandler) progHandler(msg);
+		else queued.push(msg);
+	});
+	const onProg = (fn: (msg: SharedProgMsg) => void) => {
+		progHandler = fn;
+		for (const msg of queued.splice(0)) fn(msg);
+	};
+	void runCpu(init, { post: (msg, transfer) => port.postMessage(msg, transfer), onProg }, {
 		openDirectRead: (spec) => (spec.kind === "fd" ? (off, views) => readFd(spec.fd, off, views) : undefined),
 	});
 });

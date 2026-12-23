@@ -264,13 +264,17 @@ export interface ProgramHostOptions {
 	/** The kernel's memory, read at call time (boot may switch memory types). */
 	memory: () => WebAssembly.Memory;
 	log?: (msg: string) => void;
-	/** Optional BroadcastChannel name shared by all CPUs of this VM for zero-copy module sharing on SMP fork(). */
-	channel?: string;
 }
 
-type SharedMsg =
+/** Cross-CPU program module sharing message (sent over Worker MessagePort, never BroadcastChannel). */
+export type SharedProgMsg =
 	| { t: "mod"; id: bigint; key: string; size: number; module: WebAssembly.Module; layout: DylinkInfo; mmu: boolean }
 	| { t: "drop"; id: bigint };
+
+/** Bidirectional peer handle (CPU 0 <-> secondary CPU worker). */
+export interface ProgPeer {
+	post(msg: SharedProgMsg): void;
+}
 
 export class ProgramHost {
 	#opts: ProgramHostOptions;
@@ -280,8 +284,8 @@ export class ProgramHost {
 	#nextHandle = 1;
 	#pts = new Map<number, PtTable>();
 	#nextPt = 1;
-	/** Modules published by any CPU of this VM for immutable cross-CPU SMP fork(). */
-	#bc: BroadcastChannel | undefined;
+	/** Connected CPU worker peers for zero-copy WebAssembly.Module sharing on SMP fork(). */
+	#peers = new Set<ProgPeer>();
 	#shared = new Map<bigint, Program>();
 	#waiters = new Map<bigint, Array<(p: Program | undefined) => void>>();
 	/** What every program may import, from this CPU's kernel instance. Undefined: this kernel runs none. */
@@ -291,46 +295,75 @@ export class ProgramHost {
 
 	constructor(opts: ProgramHostOptions) {
 		this.#opts = opts;
-		if (opts.channel && typeof BroadcastChannel === "function") {
-			const bc = new BroadcastChannel(opts.channel);
-			(bc as unknown as { unref?: () => void }).unref?.();
-			bc.onmessage = (ev: MessageEvent<SharedMsg>) => {
-				const msg = ev.data;
-				if (!msg || typeof msg !== "object") return;
-				if (msg.t === "mod") {
-					const program: Program = {
-						key: msg.key,
-						size: msg.size,
-						status: 0,
-						module: msg.module,
-						layout: msg.layout,
-						mmu: msg.mmu,
-					};
-					this.#shared.set(msg.id, program);
-					const ws = this.#waiters.get(msg.id);
-					if (ws) {
-						this.#waiters.delete(msg.id);
-						for (const resolve of ws) resolve(program);
-					}
-				} else if (msg.t === "drop") {
-					this.#shared.delete(msg.id);
-					const ws = this.#waiters.get(msg.id);
-					if (ws) {
-						this.#waiters.delete(msg.id);
-						for (const resolve of ws) resolve(undefined);
-					}
-				}
-			};
-			this.#bc = bc;
+	}
+
+	#postPeer(peer: ProgPeer, msg: SharedProgMsg): void {
+		try {
+			peer.post(msg);
+		} catch {
+			this.#peers.delete(peer);
 		}
 	}
 
-	/** Release the shared BroadcastChannel when the VM or CPU stops. */
-	close(): void {
-		if (this.#bc) {
-			this.#bc.close();
-			this.#bc = undefined;
+	/** Register a connected CPU worker peer and replay live shared modules to it. */
+	addPeer(peer: ProgPeer): void {
+		this.#peers.add(peer);
+		for (const [id, p] of this.#shared) {
+			if (!p.module || !p.layout) continue;
+			this.#postPeer(peer, {
+				t: "mod",
+				id,
+				key: p.key,
+				size: p.size,
+				module: p.module,
+				layout: p.layout,
+				mmu: !!p.mmu,
+			});
 		}
+	}
+
+	/** Remove a disconnected CPU worker peer. */
+	removePeer(peer: ProgPeer): void {
+		this.#peers.delete(peer);
+	}
+
+	/** Handle an incoming module-sharing message from a peer and relay to other peers (star hub on CPU 0). */
+	onPeerMessage(msg: SharedProgMsg, from: ProgPeer): void {
+		if (!msg || typeof msg !== "object") return;
+		if (msg.t === "mod") {
+			if (!(msg.module instanceof WebAssembly.Module)) return;
+			const program: Program = {
+				key: msg.key,
+				size: msg.size,
+				status: 0,
+				module: msg.module,
+				layout: msg.layout,
+				mmu: msg.mmu,
+			};
+			this.#shared.set(msg.id, program);
+			const ws = this.#waiters.get(msg.id);
+			if (ws) {
+				this.#waiters.delete(msg.id);
+				for (const resolve of ws) resolve(program);
+			}
+		} else if (msg.t === "drop") {
+			this.#shared.delete(msg.id);
+			const ws = this.#waiters.get(msg.id);
+			if (ws) {
+				this.#waiters.delete(msg.id);
+				for (const resolve of ws) resolve(undefined);
+			}
+		} else {
+			return;
+		}
+		for (const peer of Array.from(this.#peers)) {
+			if (peer !== from) this.#postPeer(peer, msg);
+		}
+	}
+
+	/** Release peers and wake any pending waiters when the VM or CPU stops. */
+	close(): void {
+		this.#peers.clear();
 		for (const ws of this.#waiters.values()) {
 			for (const resolve of ws) resolve(undefined);
 		}
@@ -428,11 +461,11 @@ export class ProgramHost {
 				return handle;
 			},
 			wasm_program_publish: (handle: number, shareId: bigint): number => {
-				if (!this.#bc) return ENOSYS;
+				if (!this.#peers.size) return ENOSYS;
 				const p = this.#running.get(handle)?.program;
 				if (!p?.module || !p.layout) return EINVAL;
 				this.#shared.set(shareId, p);
-				this.#bc.postMessage({
+				const msg: SharedProgMsg = {
 					t: "mod",
 					id: shareId,
 					key: p.key,
@@ -440,7 +473,8 @@ export class ProgramHost {
 					module: p.module,
 					layout: p.layout,
 					mmu: !!p.mmu,
-				} satisfies SharedMsg);
+				};
+				for (const peer of Array.from(this.#peers)) this.#postPeer(peer, msg);
 				return 0;
 			},
 			wasm_program_import: new WebAssembly.Suspending((shareId: bigint): number | Promise<number> => {
@@ -464,7 +498,7 @@ export class ProgramHost {
 				};
 				const existing = this.#shared.get(shareId);
 				if (existing) return bind(existing);
-				if (!this.#bc) return ENOSYS;
+				if (!this.#peers.size) return ENOSYS;
 				return new Promise<number>((resolve) => {
 					const timer = setTimeout(() => {
 						const ws = this.#waiters.get(shareId);
@@ -489,7 +523,8 @@ export class ProgramHost {
 			}),
 			wasm_program_unpublish: (shareId: bigint): void => {
 				this.#shared.delete(shareId);
-				this.#bc?.postMessage({ t: "drop", id: shareId } satisfies SharedMsg);
+				const msg: SharedProgMsg = { t: "drop", id: shareId };
+				for (const peer of Array.from(this.#peers)) this.#postPeer(peer, msg);
 			},
 			wasm_program_start_mmu: (handle: number, ptHandle: number, memBase: bigint, exportsOut: bigint): number => {
 				try {

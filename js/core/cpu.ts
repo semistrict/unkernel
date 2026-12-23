@@ -24,7 +24,7 @@
 import { DirectBlocks, type DirectDisk, type DirectReader, type DirectReadSpec } from "./block.ts";
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
-import { ProgramHost } from "./programs.ts";
+import { ProgramHost, type ProgPeer, type SharedProgMsg } from "./programs.ts";
 import { ERRNO, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
@@ -119,8 +119,6 @@ export interface CpuInit {
 	blocks?: DirectDisk[];
 	/** Where this CPU counts those reads (DIRECT_COUNTER_WORDS on a SharedArrayBuffer), for CPU 0's stats. */
 	blockCounters?: Float64Array;
-	/** Per-VM BroadcastChannel name for sharing compiled program modules across CPUs on SMP fork(). */
-	progChannel?: string;
 }
 
 /** What the platform's CPU entry adds (Node: cpu-entry.ts). */
@@ -139,17 +137,20 @@ export type CpuMessage =
 	| { t: "log"; msg: string }
 	| { t: "exit"; code: number }
 	| { t: "fatal"; msg: string }
-	| { t: "trap"; error: string };
+	| { t: "trap"; error: string }
+	| { t: "prog"; msg: SharedProgMsg };
 
 /** CPU 0's handle on a started CPU (Platform.spawnCpu). */
 export interface CpuEndpoint {
 	listen(h: { message: (msg: CpuMessage) => void; error: (e: unknown) => void }): void;
+	post(msg: SharedProgMsg): void;
 	terminate(): void;
 }
 
 /** This CPU's way to CPU 0's host. */
 export interface CpuPort {
 	post(msg: CpuMessage, transfer?: ArrayBuffer[]): void;
+	onProg?(handler: (msg: SharedProgMsg) => void): void;
 }
 
 /**
@@ -336,8 +337,10 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	programs = new ProgramHost({
 		memory: () => memory,
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
-		channel: init.progChannel,
 	});
+	const progPeer: ProgPeer = { post: (msg) => port.post({ t: "prog", msg }) };
+	programs.addPeer(progPeer);
+	port.onProg?.((msg) => programs!.onPeerMessage(msg, progPeer));
 	const stackEnded = (e: unknown) => programs!.stackEnded(e, trap);
 	const unkernel: Record<string, unknown> = {
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
