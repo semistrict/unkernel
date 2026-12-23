@@ -21,6 +21,7 @@
 import { STACK_DROPPED } from "./wasi.ts";
 
 // The kernel's, not WASI's.
+const ENOENT = -2;
 const ENOEXEC = -8;
 const EAGAIN = -11;
 const ENOMEM = -12;
@@ -263,7 +264,13 @@ export interface ProgramHostOptions {
 	/** The kernel's memory, read at call time (boot may switch memory types). */
 	memory: () => WebAssembly.Memory;
 	log?: (msg: string) => void;
+	/** Optional BroadcastChannel name shared by all CPUs of this VM for zero-copy module sharing on SMP fork(). */
+	channel?: string;
 }
+
+type SharedMsg =
+	| { t: "mod"; id: bigint; key: string; size: number; module: WebAssembly.Module; layout: DylinkInfo; mmu: boolean }
+	| { t: "drop"; id: bigint };
 
 export class ProgramHost {
 	#opts: ProgramHostOptions;
@@ -273,6 +280,10 @@ export class ProgramHost {
 	#nextHandle = 1;
 	#pts = new Map<number, PtTable>();
 	#nextPt = 1;
+	/** Modules published by any CPU of this VM for immutable cross-CPU SMP fork(). */
+	#bc: BroadcastChannel | undefined;
+	#shared = new Map<bigint, Program>();
+	#waiters = new Map<bigint, Array<(p: Program | undefined) => void>>();
 	/** What every program may import, from this CPU's kernel instance. Undefined: this kernel runs none. */
 	#env: Record<string, unknown> | undefined;
 	#slots: TableSlots | undefined;
@@ -280,6 +291,51 @@ export class ProgramHost {
 
 	constructor(opts: ProgramHostOptions) {
 		this.#opts = opts;
+		if (opts.channel && typeof BroadcastChannel === "function") {
+			const bc = new BroadcastChannel(opts.channel);
+			(bc as unknown as { unref?: () => void }).unref?.();
+			bc.onmessage = (ev: MessageEvent<SharedMsg>) => {
+				const msg = ev.data;
+				if (!msg || typeof msg !== "object") return;
+				if (msg.t === "mod") {
+					const program: Program = {
+						key: msg.key,
+						size: msg.size,
+						status: 0,
+						module: msg.module,
+						layout: msg.layout,
+						mmu: msg.mmu,
+					};
+					this.#shared.set(msg.id, program);
+					const ws = this.#waiters.get(msg.id);
+					if (ws) {
+						this.#waiters.delete(msg.id);
+						for (const resolve of ws) resolve(program);
+					}
+				} else if (msg.t === "drop") {
+					this.#shared.delete(msg.id);
+					const ws = this.#waiters.get(msg.id);
+					if (ws) {
+						this.#waiters.delete(msg.id);
+						for (const resolve of ws) resolve(undefined);
+					}
+				}
+			};
+			this.#bc = bc;
+		}
+	}
+
+	/** Release the shared BroadcastChannel when the VM or CPU stops. */
+	close(): void {
+		if (this.#bc) {
+			this.#bc.close();
+			this.#bc = undefined;
+		}
+		for (const ws of this.#waiters.values()) {
+			for (const resolve of ws) resolve(undefined);
+		}
+		this.#waiters.clear();
+		this.#shared.clear();
 	}
 
 	/** The kernel's instance, before it runs. */
@@ -363,6 +419,70 @@ export class ProgramHost {
 				const handle = this.#nextHandle++;
 				this.#running.set(handle, { program: parent.program });
 				return handle;
+			},
+			wasm_program_publish: (handle: number, shareId: bigint): number => {
+				if (!this.#bc) return ENOSYS;
+				const p = this.#running.get(handle)?.program;
+				if (!p?.module || !p.layout) return EINVAL;
+				this.#shared.set(shareId, p);
+				this.#bc.postMessage({
+					t: "mod",
+					id: shareId,
+					key: p.key,
+					size: p.size,
+					module: p.module,
+					layout: p.layout,
+					mmu: !!p.mmu,
+				} satisfies SharedMsg);
+				return 0;
+			},
+			wasm_program_import: new WebAssembly.Suspending((shareId: bigint): number | Promise<number> => {
+				if (!this.#env) return ENOSYS;
+				const bind = (p: Program | undefined): number => {
+					if (!p?.module || !p.layout) return ENOENT;
+					if (!p.missing) {
+						try {
+							p.missing = missingSymbols(
+								p.module,
+								p.layout,
+								(name) => name in this.#env! || name === "__memory_base" || name === "__table_base" || (!!p.mmu && name === "pt"),
+							);
+						} catch {
+							return ENOEXEC;
+						}
+					}
+					const handle = this.#nextHandle++;
+					this.#running.set(handle, { program: p });
+					return handle;
+				};
+				const existing = this.#shared.get(shareId);
+				if (existing) return bind(existing);
+				if (!this.#bc) return ENOSYS;
+				return new Promise<number>((resolve) => {
+					const timer = setTimeout(() => {
+						const ws = this.#waiters.get(shareId);
+						if (ws) {
+							const i = ws.indexOf(onReady);
+							if (i >= 0) ws.splice(i, 1);
+							if (!ws.length) this.#waiters.delete(shareId);
+						}
+						resolve(ENOENT);
+					}, 5000);
+					const onReady = (p: Program | undefined) => {
+						clearTimeout(timer);
+						resolve(bind(p));
+					};
+					let ws = this.#waiters.get(shareId);
+					if (!ws) {
+						ws = [];
+						this.#waiters.set(shareId, ws);
+					}
+					ws.push(onReady);
+				});
+			}),
+			wasm_program_unpublish: (shareId: bigint): void => {
+				this.#shared.delete(shareId);
+				this.#bc?.postMessage({ t: "drop", id: shareId } satisfies SharedMsg);
 			},
 			wasm_program_start_mmu: (handle: number, ptHandle: number, memBase: bigint, exportsOut: bigint): number => {
 				try {

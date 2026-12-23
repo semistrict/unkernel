@@ -119,6 +119,8 @@ export interface CpuInit {
 	blocks?: DirectDisk[];
 	/** Where this CPU counts those reads (DIRECT_COUNTER_WORDS on a SharedArrayBuffer), for CPU 0's stats. */
 	blockCounters?: Float64Array;
+	/** Per-VM BroadcastChannel name for sharing compiled program modules across CPUs on SMP fork(). */
+	progChannel?: string;
 }
 
 /** What the platform's CPU entry adds (Node: cpu-entry.ts). */
@@ -254,10 +256,12 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	// "post": a batch out of the full ring, for CPU 0's host (transferred).
 	const postBatch = (b: ConsoleBatch) => port.post({ t: "out", seq: b.seq, bytes: b.bytes }, [b.bytes.buffer as ArrayBuffer]);
 	let exited = false;
+	let programs: ProgramHost | undefined;
 	let retFromFork!: (prev: bigint, next: bigint) => Promise<unknown>;
 	const trap = (e: unknown) => {
 		if (exited) return;
 		exited = true;
+		programs?.close();
 		port.post({ t: "trap", error: `CPU ${cpu}: ${errorText(e)}` });
 		stopCpu0();
 	};
@@ -314,6 +318,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		proc_exit: new WebAssembly.Suspending((code: number) => {
 			if (!exited) {
 				exited = true;
+				programs?.close();
 				port.post({ t: "exit", code });
 				stopCpu0();
 			}
@@ -328,8 +333,12 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		enabled: init.jit, memory: () => memory, memory64: () => init.memory64, mirror: init.jitMirror,
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
 	});
-	const programs = new ProgramHost({ memory: () => memory, log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }) });
-	const stackEnded = (e: unknown) => programs.stackEnded(e, trap);
+	programs = new ProgramHost({
+		memory: () => memory,
+		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
+		channel: init.progChannel,
+	});
+	const stackEnded = (e: unknown) => programs!.stackEnded(e, trap);
 	const unkernel: Record<string, unknown> = {
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		wasm_cpu_count: (): number => init.cpus,

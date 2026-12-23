@@ -487,6 +487,7 @@ export class Kernel {
 	jit: JitHost;
 	/** Native wasm64 programs that this CPU runs (wasm_program_* imports). */
 	programs: ProgramHost;
+	private progChannel: string | undefined;
 	netRx: Uint8Array[];
 	/** kwfb's host side: where the guest's pixels are, if anywhere. */
 	display: DisplayHost;
@@ -648,10 +649,13 @@ export class Kernel {
 		}
 		if (limit) this.cpuLimit = { requested: cpus, reason: limit };
 		if (this.cpus > 1) this.initConsoleRing();
+		this.progChannel = this.cpus > 1 && typeof BroadcastChannel === "function"
+			? `unkernel-prog-${crypto.randomUUID()}`
+			: undefined;
 		// Memory and its type are read at call time: boot() may retry with
 		// the other memory type. Another CPU's host has a JitHost of its own
 		// (cpu.ts), which mirrors its counters (jitMirrors).
-		this.programs = new ProgramHost({ memory: () => this.memory, log: this.log });
+		this.programs = new ProgramHost({ memory: () => this.memory, log: this.log, channel: this.progChannel });
 		this.jit = new JitHost({ enabled: opts.jit, memory: () => this.memory, memory64: () => this.memory64, log: this.log });
 		this.netRx = [];
 		this.display = new DisplayHost({ enabled: opts.display, memory: () => this.memory, onChange: opts.onDisplay, log: this.log });
@@ -675,6 +679,7 @@ export class Kernel {
 			this.gpu = gpu;
 		}
 		void this.exited.then(() => {
+			this.programs.close();
 			this.vsock.close();
 			this.shm.close();
 			this.dax.close();
@@ -827,6 +832,7 @@ export class Kernel {
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
 				blocks: this.block.directDisks(), blockCounters,
+				progChannel: this.progChannel,
 			});
 		} catch (e) {
 			if (log) this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);

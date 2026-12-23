@@ -39,9 +39,9 @@ extern long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
 extern long kw_sys_sched_yield(void);
 extern void __uk_run_program(long *sp);
 
-/* Of the stack: at least so much for the saved locals, and so much between them and what is in use. */
-#define MIN_SAVED	16384
-#define GAP		4096
+/* Dedicated private unwind buffer so fork() never clobbers thread stacks or shared VMAs. */
+#define FORK_UNWIND_BYTES	65536
+static unsigned char fork_unwind_buf[FORK_UNWIND_BYTES] __attribute__((aligned(16)));
 
 struct thread_ctx {
 	int (*fn)(void *);
@@ -68,6 +68,25 @@ static inline void *stack_pointer(void)
 	return sp;
 }
 
+/*
+ * Pre-fault every page of fork_unwind_buf (and saved) before entering
+ * unwind/rewind so a multi-threaded parent can never sleep in handle_mm_fault()
+ * while the shared Wasm unwind/rewind state is active.
+ */
+static inline void prefault_unwind_buf(bool for_write)
+{
+	volatile unsigned char *p = fork_unwind_buf;
+
+	for (size_t off = 0; off < FORK_UNWIND_BYTES; off += 4096) {
+		if (for_write)
+			p[off] = 0;
+		else
+			(void)p[off];
+	}
+	if (!for_write)
+		saved.pos = saved.pos;
+}
+
 /* The program unwound to its caller here. */
 static inline void clone_program(void)
 {
@@ -79,6 +98,8 @@ static inline void clone_program(void)
 static inline __attribute__((always_inline)) void go_on(void)
 {
 	for (;;) {
+		if (pid != 0)
+			prefault_unwind_buf(false);
 		rewinding = true;
 		asyncify_start_rewind(&saved);
 		__uk_run_program(NULL);
@@ -109,6 +130,8 @@ static inline __attribute__((always_inline)) int thread_go_on(struct thread_ctx 
 	int r;
 
 	for (;;) {
+		if (pid != 0)
+			prefault_unwind_buf(false);
 		rewinding = true;
 		asyncify_start_rewind(&saved);
 		r = tctx->fn(tctx->arg);
@@ -158,7 +181,7 @@ int __uk_clone_fork_wrap(int (*fn)(void *), void *stack, int flags, void *arg,
 long __uk_fork(void)
 {
 	void *sp = stack_pointer();
-	long stack;
+	long ok;
 
 	if (rewinding && sp == fork_owner_sp) {
 		long ret = pid;
@@ -171,17 +194,14 @@ long __uk_fork(void)
 	}
 	while (__sync_lock_test_and_set(&fork_lock, 1))
 		kw_sys_sched_yield();
-	stack = kw_uk_fork_stack();
-	if (stack < 0) {
+	ok = kw_uk_fork_stack();
+	if (ok < 0) {
 		__sync_lock_release(&fork_lock);
-		return stack;
+		return ok;
 	}
-	saved.pos = (char *)stack;
-	saved.end = (char *)sp - GAP;
-	if (saved.end - saved.pos < MIN_SAVED) {
-		__sync_lock_release(&fork_lock);
-		return -ENOMEM;
-	}
+	prefault_unwind_buf(true);
+	saved.pos = (char *)fork_unwind_buf;
+	saved.end = (char *)fork_unwind_buf + FORK_UNWIND_BYTES;
 	fork_owner_sp = sp;
 	unwinding = true;
 	asyncify_start_unwind(&saved);

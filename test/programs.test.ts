@@ -28,7 +28,7 @@ async function boot(command: string, cpus: number, worker: boolean, disk?: strin
 	const vm = await createKernel({
 		kernel, cpus, worker, memoryMiB: 256,
 		disks: disk ? [worker ? { kind: "file", path: disk } : new FileDisk(disk)] : [],
-		cmdline: `console=hvc0 quiet run=${command}`,
+		cmdline: `console=hvc0 quiet${cpus > 1 ? " kw.smp=boot" : ""} run=${command}`,
 		log: (m) => logs.push(m),
 		onOutput: (bytes) => { output += decoder.decode(bytes, { stream: true }); },
 	});
@@ -47,7 +47,7 @@ describe("native wasm64 programs", { skip, concurrency: true }, () => {
 		for (const { what, command, tests } of [
 			{ what: "run, misbehave and end alone", command: "prog suite", tests: 23 },
 			{ what: "fork()", command: "forks suite", tests: 14 },
-			{ what: "software MMU and CoW fork()", command: "mmu suite", tests: 14 },
+			{ what: "software MMU and CoW fork()", command: `mmu suite ${cpus}`, tests: 14 },
 		]) {
 			it(`${what} (${name})`, async () => {
 				const output = await boot(command, cpus, worker);
