@@ -20,23 +20,22 @@ memory copying.
 ---
  arch/wasm/include/asm/processor.h       |  15 +
  arch/wasm/include/asm/uk_syscalls_tbl.h |   2 +-
- arch/wasm/include/asm/unikernel.h       |  45 +++
- arch/wasm/include/asm/wasm.h            |  37 +-
+ arch/wasm/include/asm/unikernel.h       |  46 +++
+ arch/wasm/include/asm/wasm.h            |  37 ++-
  arch/wasm/kernel/Makefile               |   2 +-
  arch/wasm/kernel/asm-offsets.c          |   1 +
  arch/wasm/kernel/entry.S                |   8 +
  arch/wasm/kernel/process.c              |   3 +
  arch/wasm/kernel/smp.c                  |   4 +-
- arch/wasm/kernel/uk_dyn_syscall.c       |  33 +-
- arch/wasm/kernel/uk_exec.c              |  76 +++-
- arch/wasm/kernel/uk_mmu.c               | 476 ++++++++++++++++++++++++
- arch/wasm/kernel/uk_syscalls.S          |  85 +++--
- arch/wasm/kernel/unikernel.c            | 383 +++++++++++++++----
- arch/wasm/mm/fault.c                    |  72 +++-
+ arch/wasm/kernel/uk_dyn_syscall.c       |  33 ++-
+ arch/wasm/kernel/uk_exec.c              |  77 ++++-
+ arch/wasm/kernel/uk_mmu.c               | 507 ++++++++++++++++++++++++++++++++
+ arch/wasm/kernel/uk_syscalls.S          |  85 ++++--
+ arch/wasm/kernel/unikernel.c            | 383 +++++++++++++++++++-----
+ arch/wasm/mm/fault.c                    |  72 ++++-
  arch/wasm/mm/tlb.c                      |  42 ++-
  kernel/fork.c                           |  16 +-
- 17 files changed, 1187 insertions(+), 113 deletions(-)
- create mode 100644 arch/wasm/kernel/uk_mmu.c
+ 17 files changed, 1220 insertions(+), 113 deletions(-)
 
 diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
 index a785b778b..24b0f67bc 100644
@@ -85,7 +84,7 @@ index 75c8ab69e..48846d23c 100644
  UK_SYS_DIRECT(228, mlock, mlock, 2)
  UK_SYS_DIRECT(229, munlock, munlock, 2)
 diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
-index 893b999d9..2f06114d8 100644
+index 893b999d9..aee0425cc 100644
 --- a/arch/wasm/include/asm/unikernel.h
 +++ b/arch/wasm/include/asm/unikernel.h
 @@ -8,6 +8,7 @@
@@ -120,16 +119,17 @@ index 893b999d9..2f06114d8 100644
  /* The memory of one program: what it mapped, and what its exec gave it. */
  struct uk_space {
  	struct mutex lock;
-@@ -48,6 +66,8 @@ struct uk_image {
+@@ -48,6 +66,9 @@ struct uk_image {
  	refcount_t users;		/* programs */
  	int handle;			/* the host's (wasm_program_open()) */
  	int cpu;			/* whose instance and function table have it */
 +	u64 id;				/* immutable per-exec id for cross-CPU module sharing */
-+	bool shared;			/* published via wasm_program_publish() */
++	bool shared;			/* published once from image->cpu */
++	struct mutex publish_lock;	/* serializes one-shot publish */
  	raw_spinlock_t lock;		/* of the memory that its programs share (uk_fork.c) */
  };
  
-@@ -61,8 +81,17 @@ struct uk_program {
+@@ -61,8 +82,17 @@ struct uk_program {
  	struct list_head views;		/* its private memory that others have too (uk_fork.c) */
  	unsigned long stack;		/* its first thread's, from the lowest address */
  	size_t stack_size;
@@ -147,7 +147,7 @@ index 893b999d9..2f06114d8 100644
  };
  
  static inline struct uk_program *uk_current_program(void)
-@@ -70,6 +99,13 @@ static inline struct uk_program *uk_current_program(void)
+@@ -70,6 +100,13 @@ static inline struct uk_program *uk_current_program(void)
  	return current->mm ? current->mm->context.program : NULL;
  }
  
@@ -161,7 +161,7 @@ index 893b999d9..2f06114d8 100644
  void uk_space_init(struct uk_space *space);
  void *uk_space_alloc(struct uk_space *space, size_t size);
  void uk_space_free(struct uk_space *space);
-@@ -102,5 +138,14 @@ void kw_poll_now(void);
+@@ -102,5 +139,14 @@ void kw_poll_now(void);
  void __kw_uk_trap(int sig, unsigned long sp);
  long __uk_kstack_preempt(void);
  long __uk_kstack_fork_stack(void);
@@ -377,7 +377,7 @@ index 9a2d21442..7a529a566 100644
  	return ret;
  }
 diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
-index 34f13cadd..5b1cfb653 100644
+index 34f13cadd..d69cca5ad 100644
 --- a/arch/wasm/kernel/uk_exec.c
 +++ b/arch/wasm/kernel/uk_exec.c
 @@ -45,6 +45,8 @@
@@ -397,15 +397,16 @@ index 34f13cadd..5b1cfb653 100644
  	INIT_LIST_HEAD(&prog->views);
  	uk_space_init(&prog->space);
  }
-@@ -167,6 +170,7 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
+@@ -167,13 +170,50 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
  		goto free_prog;
  	image->handle = ret;
  	image->cpu = raw_smp_processor_id();
 +	image->id = (u64)atomic64_inc_return(&uk_image_next_id);
  	refcount_set(&image->users, 1);
  	raw_spin_lock_init(&image->lock);
++	mutex_init(&image->publish_lock);
  	uk_program_init(prog, image);
-@@ -174,6 +178,41 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
+ 
  	ret = -ENOEXEC;
  	if (info.mem_align > PAGE_SIZE)
  		goto free_space;
@@ -447,20 +448,20 @@ index 34f13cadd..5b1cfb653 100644
  	ret = -ENOMEM;
  	data = uk_space_alloc(&prog->space, max_t(size_t, info.mem_size, 1));
  	if (!data)
-@@ -206,7 +245,11 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
+@@ -206,7 +246,11 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
  
  static long uk_close_image(void *arg)
  {
 -	wasm_program_close(((struct uk_image *)arg)->handle);
 +	struct uk_image *image = arg;
 +
-+	if (READ_ONCE(image->shared))
++	if (smp_load_acquire(&image->shared))
 +		wasm_program_unpublish(image->id);
 +	wasm_program_close(image->handle);
  	return 0;
  }
  
-@@ -224,6 +267,13 @@ static void uk_put_image(struct uk_image *image)
+@@ -224,6 +268,13 @@ static void uk_put_image(struct uk_image *image)
  
  static void uk_put_program(struct uk_program *prog)
  {
@@ -474,7 +475,7 @@ index 34f13cadd..5b1cfb653 100644
  	uk_space_free(&prog->space);
  	uk_put_image(prog->image);
  	kfree(prog);
-@@ -233,9 +283,13 @@ static void uk_put_program(struct uk_program *prog)
+@@ -233,9 +284,13 @@ static void uk_put_program(struct uk_program *prog)
  int uk_program_fork(struct mm_struct *oldmm, struct mm_struct *mm)
  {
  	struct uk_program *parent = oldmm->context.program;
@@ -489,7 +490,7 @@ index 34f13cadd..5b1cfb653 100644
  	if (!prog)
  		return -ENOMEM;
  	refcount_inc(&parent->image->users);
-@@ -350,12 +404,18 @@ static int uk_load_binary(struct linux_binprm *bprm)
+@@ -350,12 +405,18 @@ static int uk_load_binary(struct linux_binprm *bprm)
  	setup_new_exec(bprm);
  	/* The new mm's addresses are virtual: the arguments are read through it. */
  	clear_thread_flag(TIF_UNIKERNEL);
@@ -516,10 +517,10 @@ index 34f13cadd..5b1cfb653 100644
  	set_binfmt(&uk_format);
 diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
 new file mode 100644
-index 000000000..dbd122587
+index 000000000..929f67d57
 --- /dev/null
 +++ b/arch/wasm/kernel/uk_mmu.c
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,507 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Software-MMU isolated wasm64 programs and Copy-on-Write fork()
@@ -669,7 +670,7 @@ index 000000000..dbd122587
 +}
 +
 +/*
-+ * Called via kw_uk_mmu_fault(va, write) on a page-table miss or CoW store.
++ * Called via kw_uk_mmu_fault_pfn(va, write) on a page-table miss or CoW store.
 + * Returns the 32-bit physical page frame number (pa >> 12), or terminates the
 + * process with SIGSEGV/SIGBUS on an invalid access.
 + */
@@ -680,7 +681,7 @@ index 000000000..dbd122587
 +	int err;
 +
 +	if (unlikely(!prog || !prog->mmu))
-+		panic("kw_uk_mmu_fault in non-MMU task %s[%d]", current->comm, task_pid_nr(current));
++		panic("kw_uk_mmu_fault_pfn in non-MMU task %s[%d]", current->comm, task_pid_nr(current));
 +
 +	if (unlikely(addr >= UK_MMU_TASK_SIZE)) {
 +		pr_info("%s[%d]: segfault at %lx (%s, above 4 GiB)\n",
@@ -897,6 +898,38 @@ index 000000000..dbd122587
 +	return 0;
 +}
 +
++static long uk_image_publish_local(void *arg)
++{
++	struct uk_image *image = arg;
++
++	return wasm_program_publish(image->handle, image->id);
++}
++
++/*
++ * Publish an immutable compiled module at most once, always from image->cpu,
++ * so every BroadcastChannel peer observes `mod` strictly before `drop` (which
++ * also runs on image->cpu when image->users drops to zero) and repeated remote
++ * forks never re-broadcast the module.
++ */
++static int uk_image_ensure_published(struct uk_image *image)
++{
++	int ret = 0;
++
++	if (smp_load_acquire(&image->shared))
++		return 0;
++	mutex_lock(&image->publish_lock);
++	if (!image->shared) {
++		if (image->cpu == raw_smp_processor_id())
++			ret = uk_image_publish_local(image);
++		else
++			ret = (int)work_on_cpu(image->cpu, uk_image_publish_local, image);
++		if (ret == 0)
++			smp_store_release(&image->shared, true);
++	}
++	mutex_unlock(&image->publish_lock);
++	return ret;
++}
++
 +int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
 +{
 +	struct uk_program *parent = oldmm->context.program;
@@ -948,10 +981,9 @@ index 000000000..dbd122587
 +			.prog = prog,
 +		};
 +
-+		ret = wasm_program_publish(parent->mmu_handle, parent->image->id);
++		ret = uk_image_ensure_published(parent->image);
 +		if (ret < 0)
 +			goto err_space;
-+		WRITE_ONCE(parent->image->shared, true);
 +		ret = (int)work_on_cpu(target_cpu, uk_mmu_fork_remote, &args);
 +		if (ret < 0)
 +			goto err_space;
@@ -997,7 +1029,7 @@ index 000000000..dbd122587
 +		work_on_cpu(prog->cpu, uk_mmu_close_local, prog);
 +}
 diff --git a/arch/wasm/kernel/uk_syscalls.S b/arch/wasm/kernel/uk_syscalls.S
-index c0a699b80..5e81b1471 100644
+index c0a699b80..2da696fdb 100644
 --- a/arch/wasm/kernel/uk_syscalls.S
 +++ b/arch/wasm/kernel/uk_syscalls.S
 @@ -13,7 +13,13 @@
@@ -1181,10 +1213,10 @@ index c0a699b80..5e81b1471 100644
 +
 +/* Software-MMU page fault handler (uk_mmu.c): (va: i64, write: i32) -> (pa: i32). */
 +.functype __uk_kstack_mmu_fault(iLONG, i32) -> (i32)
-+.section .text.kw_uk_mmu_fault,"",@
-+.globl kw_uk_mmu_fault
-+kw_uk_mmu_fault:
-+	.functype kw_uk_mmu_fault(iLONG, i32) -> (i32)
++.section .text.kw_uk_mmu_fault_pfn,"",@
++.globl kw_uk_mmu_fault_pfn
++kw_uk_mmu_fault_pfn:
++	.functype kw_uk_mmu_fault_pfn(iLONG, i32) -> (i32)
 +	.local iLONG, i32 /* 2: saved_in_user, 3: pa */
 +	global.get current
 +	iLONG.load TASK_UK_IN_USER

@@ -615,6 +615,20 @@ static int test_smp_fork(void)
 	unsigned int main_cpu = 0;
 
 	CHECK(syscall(SYS_getcpu, &main_cpu, NULL, NULL) == 0);
+	{
+		/* Count online CPUs from /proc/stat ("cpu0", "cpu1", ...) rather than
+		 * sched_getaffinity(), since MMU processes are pinned to prog->cpu. */
+		FILE *fp = fopen("/proc/stat", "r");
+		CHECK(fp != NULL);
+		char line[256];
+		int online = 0;
+		while (fgets(line, sizeof(line), fp)) {
+			if (strncmp(line, "cpu", 3) == 0 && line[3] >= '0' && line[3] <= '9')
+				online++;
+		}
+		fclose(fp);
+		CHECK(online == expected_cpus);
+	}
 	for (int i = 0; i < nchildren; i++)
 		CHECK(!pipe(pipes[i]));
 
@@ -776,6 +790,88 @@ static int test_pthread_fork(void)
 	return 0;
 }
 
+/* 15. Deep call-stack fork() requiring >64 KiB of asyncify spill across parent & child. */
+static volatile uint64_t g_deep_seed = 0x123456789abcdef0ULL;
+
+#define PIN64(x) __asm__ volatile("" : "+r"(x))
+
+__attribute__((noinline))
+static uint64_t deep_fork_recurse(int depth, int *is_child_out)
+{
+	uint64_t s = g_deep_seed + (uint64_t)depth * 0x9e3779b97f4a7c15ULL;
+	/* 32 pinned i64 locals per frame * 300 frames => >76 KiB of Wasm local spill (>64 KiB). */
+	uint64_t v00 = s ^ 1, v01 = s ^ 2, v02 = s ^ 3, v03 = s ^ 4;
+	uint64_t v04 = s ^ 5, v05 = s ^ 6, v06 = s ^ 7, v07 = s ^ 8;
+	uint64_t v08 = s ^ 9, v09 = s ^ 10, v10 = s ^ 11, v11 = s ^ 12;
+	uint64_t v12 = s ^ 13, v13 = s ^ 14, v14 = s ^ 15, v15 = s ^ 16;
+	uint64_t v16 = s + 17, v17 = s + 18, v18 = s + 19, v19 = s + 20;
+	uint64_t v20 = s + 21, v21 = s + 22, v22 = s + 23, v23 = s + 24;
+	uint64_t v24 = s + 25, v25 = s + 26, v26 = s + 27, v27 = s + 28;
+	uint64_t v28 = s + 29, v29 = s + 30, v30 = s + 31, v31 = s + 32;
+	PIN64(v00); PIN64(v01); PIN64(v02); PIN64(v03);
+	PIN64(v04); PIN64(v05); PIN64(v06); PIN64(v07);
+	PIN64(v08); PIN64(v09); PIN64(v10); PIN64(v11);
+	PIN64(v12); PIN64(v13); PIN64(v14); PIN64(v15);
+	PIN64(v16); PIN64(v17); PIN64(v18); PIN64(v19);
+	PIN64(v20); PIN64(v21); PIN64(v22); PIN64(v23);
+	PIN64(v24); PIN64(v25); PIN64(v26); PIN64(v27);
+	PIN64(v28); PIN64(v29); PIN64(v30); PIN64(v31);
+
+	uint64_t sub;
+	if (depth > 0) {
+		sub = deep_fork_recurse(depth - 1, is_child_out);
+	} else {
+		pid_t pid = fork();
+		if (pid < 0)
+			return 0xdeadbeefULL;
+		if (!pid) {
+			*is_child_out = 1;
+			sub = 0xc0ffee00ULL;
+		} else {
+			*is_child_out = 0;
+			int st = status_of(pid);
+			sub = (st == (42 << 8)) ? 0xfeedfaceULL : 0xbad00000ULL;
+		}
+	}
+
+	uint64_t acc = sub;
+	acc = (acc * 1315423911ULL) ^ (v00 + v01 + v02 + v03 + v04 + v05 + v06 + v07);
+	acc = (acc * 1315423911ULL) ^ (v08 + v09 + v10 + v11 + v12 + v13 + v14 + v15);
+	acc = (acc * 1315423911ULL) ^ (v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23);
+	acc = (acc * 1315423911ULL) ^ (v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31);
+	return acc;
+}
+
+static uint64_t deep_fork_expected(int depth, uint64_t leaf)
+{
+	uint64_t acc = leaf;
+	for (int d = 0; d <= depth; d++) {
+		uint64_t s = g_deep_seed + (uint64_t)d * 0x9e3779b97f4a7c15ULL;
+		uint64_t g0 = (s ^ 1) + (s ^ 2) + (s ^ 3) + (s ^ 4) + (s ^ 5) + (s ^ 6) + (s ^ 7) + (s ^ 8);
+		uint64_t g1 = (s ^ 9) + (s ^ 10) + (s ^ 11) + (s ^ 12) + (s ^ 13) + (s ^ 14) + (s ^ 15) + (s ^ 16);
+		uint64_t g2 = (s + 17) + (s + 18) + (s + 19) + (s + 20) + (s + 21) + (s + 22) + (s + 23) + (s + 24);
+		uint64_t g3 = (s + 25) + (s + 26) + (s + 27) + (s + 28) + (s + 29) + (s + 30) + (s + 31) + (s + 32);
+		acc = (acc * 1315423911ULL) ^ g0;
+		acc = (acc * 1315423911ULL) ^ g1;
+		acc = (acc * 1315423911ULL) ^ g2;
+		acc = (acc * 1315423911ULL) ^ g3;
+	}
+	return acc;
+}
+
+static int test_deep_fork(void)
+{
+	int is_child = -1;
+	uint64_t got = deep_fork_recurse(300, &is_child);
+	if (is_child == 1) {
+		uint64_t want = deep_fork_expected(300, 0xc0ffee00ULL);
+		_exit(got == want ? 42 : 99);
+	}
+	CHECK(is_child == 0);
+	CHECK(got == deep_fork_expected(300, 0xfeedfaceULL));
+	return 0;
+}
+
 static const struct {
 	const char *name;
 	int (*fn)(void);
@@ -794,6 +890,7 @@ static const struct {
 	{ "generations_and_orphan", test_generations_and_orphan },
 	{ "smp_fork", test_smp_fork },
 	{ "pthread_fork", test_pthread_fork },
+	{ "deep_fork", test_deep_fork },
 };
 
 int main(int argc, char **argv)

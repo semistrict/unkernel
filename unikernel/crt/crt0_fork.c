@@ -21,6 +21,7 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <sys/mman.h>
 
 /* The program's own: Asyncify puts them in the place of these imports. */
 #define ASYNCIFY(name) __attribute__((import_module("asyncify"), import_name(name)))
@@ -36,12 +37,17 @@ ASYNCIFY("stop_rewind") extern void asyncify_stop_rewind(void);
 extern long kw_uk_fork_stack(void);
 extern long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
 			int *ptid, void *tls, int *ctid);
+extern long kw_sys_mmap(long addr, long len, long prot, long flags, long fd, long off);
 extern long kw_sys_sched_yield(void);
 extern void __uk_run_program(long *sp);
 
-/* Dedicated private unwind buffer so fork() never clobbers thread stacks or shared VMAs. */
-#define FORK_UNWIND_BYTES	65536
-static unsigned char fork_unwind_buf[FORK_UNWIND_BYTES] __attribute__((aligned(16)));
+/*
+ * Dedicated page-aligned private unwind buffer (512 KiB, lazily mmap'd on first
+ * fork()) so fork() never clobbers thread stacks or shared VMAs, supports deep
+ * call chains, and costs zero bytes of binary size or memory until fork().
+ */
+#define FORK_UNWIND_BYTES	(512 * 1024)
+static unsigned char *fork_unwind_buf;
 
 struct thread_ctx {
 	int (*fn)(void *);
@@ -49,6 +55,7 @@ struct thread_ctx {
 };
 
 static volatile int fork_lock;
+static volatile bool ever_threaded;
 static void *fork_owner_sp;
 static struct call_stack saved;
 static bool unwinding;
@@ -69,29 +76,50 @@ static inline void *stack_pointer(void)
 }
 
 /*
- * Pre-fault every page of fork_unwind_buf (and saved) before entering
- * unwind/rewind so a multi-threaded parent can never sleep in handle_mm_fault()
- * while the shared Wasm unwind/rewind state is active.
+ * In a multi-threaded process, pre-fault every page that unwind/rewind will
+ * touch so the forking thread can never sleep in handle_mm_fault() while the
+ * shared Wasm unwind/rewind state is active. Single-threaded processes skip
+ * full-buffer write pre-faulting so normal fork() only dirties the pages used.
  */
 static inline void prefault_unwind_buf(bool for_write)
 {
-	volatile unsigned char *p = fork_unwind_buf;
+	if (!ever_threaded)
+		return;
 
-	for (size_t off = 0; off < FORK_UNWIND_BYTES; off += 4096) {
-		if (for_write)
+	volatile unsigned char *p = fork_unwind_buf;
+	if (for_write) {
+		for (size_t off = 0; off < FORK_UNWIND_BYTES; off += 4096)
 			p[off] = 0;
-		else
-			(void)p[off];
-	}
-	if (!for_write)
+		p[FORK_UNWIND_BYTES - 1] = 0;
 		saved.pos = saved.pos;
+		saved.end = saved.end;
+		fork_owner_sp = fork_owner_sp;
+		unwinding = unwinding;
+		rewinding = rewinding;
+		pid = pid;
+	} else {
+		size_t used = 0;
+		if (saved.pos > (char *)fork_unwind_buf)
+			used = (size_t)(saved.pos - (char *)fork_unwind_buf);
+		if (used > FORK_UNWIND_BYTES)
+			used = FORK_UNWIND_BYTES;
+		for (size_t off = 0; off < used; off += 4096)
+			(void)p[off];
+		if (used > 0)
+			(void)p[used - 1];
+		/* Rewind decrements saved.pos in memory and reads fork_owner_sp/rewinding/pid. */
+		saved.pos = saved.pos;
+		(void)*(volatile void *const *)&fork_owner_sp;
+		(void)*(const volatile bool *)&rewinding;
+		(void)*(const volatile long *)&pid;
+	}
 }
 
 /* The program unwound to its caller here. */
 static inline void clone_program(void)
 {
-	unwinding = false;
 	asyncify_stop_unwind();
+	unwinding = false;
 	pid = kw_uk_clone(resume, stack_pointer(), SIGCHLD, NULL, NULL, NULL, NULL);
 }
 
@@ -111,6 +139,7 @@ static inline __attribute__((always_inline)) void go_on(void)
 static int resume(void *unused)
 {
 	(void)unused;
+	ever_threaded = false;
 	pid = 0;
 	go_on();
 	return 0;
@@ -127,6 +156,8 @@ long _rk_start(long *sp)
 
 static inline __attribute__((always_inline)) int thread_go_on(struct thread_ctx *tctx)
 {
+	int (*fn)(void *) = tctx->fn;
+	void *arg = tctx->arg;
 	int r;
 
 	for (;;) {
@@ -134,11 +165,11 @@ static inline __attribute__((always_inline)) int thread_go_on(struct thread_ctx 
 			prefault_unwind_buf(false);
 		rewinding = true;
 		asyncify_start_rewind(&saved);
-		r = tctx->fn(tctx->arg);
+		r = fn(arg);
 		if (!unwinding)
 			return r;
-		unwinding = false;
 		asyncify_stop_unwind();
+		unwinding = false;
 		pid = kw_uk_clone(thread_resume, stack_pointer(), SIGCHLD, tctx, NULL, NULL, NULL);
 	}
 }
@@ -146,6 +177,7 @@ static inline __attribute__((always_inline)) int thread_go_on(struct thread_ctx 
 /* The child begins here (pthread fork). */
 static int thread_resume(void *p)
 {
+	ever_threaded = false;
 	pid = 0;
 	return thread_go_on((struct thread_ctx *)p);
 }
@@ -154,13 +186,15 @@ static int thread_resume(void *p)
 static int thread_start(void *p)
 {
 	struct thread_ctx *tctx = (struct thread_ctx *)p;
+	int (*fn)(void *) = tctx->fn;
+	void *arg = tctx->arg;
 	int r;
 
-	r = tctx->fn(tctx->arg);
+	r = fn(arg);
 	if (!unwinding)
 		return r;
-	unwinding = false;
 	asyncify_stop_unwind();
+	unwinding = false;
 	pid = kw_uk_clone(thread_resume, stack_pointer(), SIGCHLD, tctx, NULL, NULL, NULL);
 	return thread_go_on(tctx);
 }
@@ -172,6 +206,7 @@ int __uk_clone_fork_wrap(int (*fn)(void *), void *stack, int flags, void *arg,
 	unsigned long top = ((unsigned long)stack - sizeof(struct thread_ctx)) & ~15UL;
 	struct thread_ctx *tctx = (struct thread_ctx *)top;
 
+	ever_threaded = true;
 	tctx->fn = fn;
 	tctx->arg = arg;
 	return (int)kw_uk_clone(thread_start, (void *)top, flags, tctx, ptid, tls, ctid);
@@ -186,9 +221,9 @@ long __uk_fork(void)
 	if (rewinding && sp == fork_owner_sp) {
 		long ret = pid;
 
+		asyncify_stop_rewind();
 		rewinding = false;
 		fork_owner_sp = NULL;
-		asyncify_stop_rewind();
 		__sync_lock_release(&fork_lock);
 		return ret;
 	}
@@ -198,6 +233,16 @@ long __uk_fork(void)
 	if (ok < 0) {
 		__sync_lock_release(&fork_lock);
 		return ok;
+	}
+	if (!fork_unwind_buf) {
+		long map = kw_sys_mmap(0, FORK_UNWIND_BYTES,
+				       PROT_READ | PROT_WRITE,
+				       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if ((unsigned long)map >= (unsigned long)-4095L) {
+			__sync_lock_release(&fork_lock);
+			return map;
+		}
+		fork_unwind_buf = (unsigned char *)map;
 	}
 	prefault_unwind_buf(true);
 	saved.pos = (char *)fork_unwind_buf;

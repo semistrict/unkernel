@@ -343,7 +343,14 @@ export class ProgramHost {
 		const table = kernel.__indirect_function_table;
 		if (typeof kernel.kw_uk_trap !== "function" || !(table instanceof WebAssembly.Table)) return;
 		this.#slots = new TableSlots(table);
-		this.#env = { ...kernel, memory: this.#opts.memory() };
+		const env: Record<string, unknown> = { ...kernel, memory: this.#opts.memory() };
+		// MMU ABI v2 requires the PFN-returning fault export (`kw_uk_mmu_fault_pfn`);
+		// never bind an older v1 byte-address `kw_uk_mmu_fault` to a v2 program.
+		delete env.kw_uk_mmu_fault;
+		if (typeof kernel.kw_uk_mmu_fault_pfn === "function") {
+			env.kw_uk_mmu_fault = kernel.kw_uk_mmu_fault_pfn;
+		}
+		this.#env = env;
 		this.#trap = WebAssembly.promising(kernel.kw_uk_trap as (sig: number) => unknown) as Trap;
 	}
 
@@ -581,6 +588,9 @@ export class ProgramHost {
 				if (ver !== MMU_ABI_VERSION) {
 					throw new Error(`unsupported MMU ABI version ${ver} (expected ${MMU_ABI_VERSION})`);
 				}
+				if (typeof this.#env?.kw_uk_mmu_fault_pfn !== "function") {
+					throw new Error("kernel does not support MMU ABI v2 (missing kw_uk_mmu_fault_pfn)");
+				}
 			}
 			const missing = missingSymbols(module, layout, (name) => name in this.#env! || name === "__memory_base" || name === "__table_base" || (mmu && name === "pt"));
 			const exports = WebAssembly.Module.exports(module);
@@ -646,6 +656,9 @@ export class ProgramHost {
 		if (!pt || !program.mmu) return EINVAL;
 		const usp = this.#env?.kw_uk_usp;
 		if (!(usp instanceof WebAssembly.Global)) throw new Error("kernel has no kw_uk_usp");
+		if (typeof this.#env?.kw_uk_mmu_fault_pfn !== "function") {
+			throw new Error("kernel does not support MMU ABI v2 (missing kw_uk_mmu_fault_pfn)");
+		}
 		if (this.#cache.delete(program.key)) this.#cache.set(program.key, program);
 		// Private table 0 holds the program's own functions; we only need 5 slots in the kernel table.
 		const start = this.#slots!.alloc(5, 1);
