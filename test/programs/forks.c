@@ -695,6 +695,13 @@ static int test_leaks(void)
 		after = free_after_children();
 		CHECK(after > 0);
 	}
+	/* On SMP, dead children's mm/task_struct pages drain asynchronously via RCU. */
+	for (int k = 0; k < 20 && before - after > 300; k++) {
+		usleep(10000);
+		long cur = pages_free();
+		if (cur > after)
+			after = cur;
+	}
 	if (before - after > 300)
 		return fail("%ld pages are gone after 600 children", before - after);
 	return 0;

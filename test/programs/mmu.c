@@ -790,7 +790,7 @@ static int test_pthread_fork(void)
 	return 0;
 }
 
-/* 15. Deep call-stack fork() requiring >64 KiB of asyncify spill across parent & child. */
+/* 15. Deep call-stack fork() requiring >512 KiB of asyncify spill across parent & child. */
 static volatile uint64_t g_deep_seed = 0x123456789abcdef0ULL;
 
 #define PIN64(x) __asm__ volatile("" : "+r"(x))
@@ -799,7 +799,7 @@ __attribute__((noinline))
 static uint64_t deep_fork_recurse(int depth, int *is_child_out)
 {
 	uint64_t s = g_deep_seed + (uint64_t)depth * 0x9e3779b97f4a7c15ULL;
-	/* 32 pinned i64 locals per frame * 300 frames => >76 KiB of Wasm local spill (>64 KiB). */
+	/* 64 pinned i64 locals per frame * 1200 frames => >600 KiB of Wasm local spill (>512 KiB). */
 	uint64_t v00 = s ^ 1, v01 = s ^ 2, v02 = s ^ 3, v03 = s ^ 4;
 	uint64_t v04 = s ^ 5, v05 = s ^ 6, v06 = s ^ 7, v07 = s ^ 8;
 	uint64_t v08 = s ^ 9, v09 = s ^ 10, v10 = s ^ 11, v11 = s ^ 12;
@@ -808,6 +808,14 @@ static uint64_t deep_fork_recurse(int depth, int *is_child_out)
 	uint64_t v20 = s + 21, v21 = s + 22, v22 = s + 23, v23 = s + 24;
 	uint64_t v24 = s + 25, v25 = s + 26, v26 = s + 27, v27 = s + 28;
 	uint64_t v28 = s + 29, v29 = s + 30, v30 = s + 31, v31 = s + 32;
+	uint64_t v32 = s * 3 + 1, v33 = s * 3 + 2, v34 = s * 3 + 3, v35 = s * 3 + 4;
+	uint64_t v36 = s * 3 + 5, v37 = s * 3 + 6, v38 = s * 3 + 7, v39 = s * 3 + 8;
+	uint64_t v40 = s * 5 + 1, v41 = s * 5 + 2, v42 = s * 5 + 3, v43 = s * 5 + 4;
+	uint64_t v44 = s * 5 + 5, v45 = s * 5 + 6, v46 = s * 5 + 7, v47 = s * 5 + 8;
+	uint64_t v48 = s * 7 + 1, v49 = s * 7 + 2, v50 = s * 7 + 3, v51 = s * 7 + 4;
+	uint64_t v52 = s * 7 + 5, v53 = s * 7 + 6, v54 = s * 7 + 7, v55 = s * 7 + 8;
+	uint64_t v56 = s * 11 + 1, v57 = s * 11 + 2, v58 = s * 11 + 3, v59 = s * 11 + 4;
+	uint64_t v60 = s * 11 + 5, v61 = s * 11 + 6, v62 = s * 11 + 7, v63 = s * 11 + 8;
 	PIN64(v00); PIN64(v01); PIN64(v02); PIN64(v03);
 	PIN64(v04); PIN64(v05); PIN64(v06); PIN64(v07);
 	PIN64(v08); PIN64(v09); PIN64(v10); PIN64(v11);
@@ -816,6 +824,14 @@ static uint64_t deep_fork_recurse(int depth, int *is_child_out)
 	PIN64(v20); PIN64(v21); PIN64(v22); PIN64(v23);
 	PIN64(v24); PIN64(v25); PIN64(v26); PIN64(v27);
 	PIN64(v28); PIN64(v29); PIN64(v30); PIN64(v31);
+	PIN64(v32); PIN64(v33); PIN64(v34); PIN64(v35);
+	PIN64(v36); PIN64(v37); PIN64(v38); PIN64(v39);
+	PIN64(v40); PIN64(v41); PIN64(v42); PIN64(v43);
+	PIN64(v44); PIN64(v45); PIN64(v46); PIN64(v47);
+	PIN64(v48); PIN64(v49); PIN64(v50); PIN64(v51);
+	PIN64(v52); PIN64(v53); PIN64(v54); PIN64(v55);
+	PIN64(v56); PIN64(v57); PIN64(v58); PIN64(v59);
+	PIN64(v60); PIN64(v61); PIN64(v62); PIN64(v63);
 
 	uint64_t sub;
 	if (depth > 0) {
@@ -839,6 +855,10 @@ static uint64_t deep_fork_recurse(int depth, int *is_child_out)
 	acc = (acc * 1315423911ULL) ^ (v08 + v09 + v10 + v11 + v12 + v13 + v14 + v15);
 	acc = (acc * 1315423911ULL) ^ (v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23);
 	acc = (acc * 1315423911ULL) ^ (v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31);
+	acc = (acc * 1315423911ULL) ^ (v32 + v33 + v34 + v35 + v36 + v37 + v38 + v39);
+	acc = (acc * 1315423911ULL) ^ (v40 + v41 + v42 + v43 + v44 + v45 + v46 + v47);
+	acc = (acc * 1315423911ULL) ^ (v48 + v49 + v50 + v51 + v52 + v53 + v54 + v55);
+	acc = (acc * 1315423911ULL) ^ (v56 + v57 + v58 + v59 + v60 + v61 + v62 + v63);
 	return acc;
 }
 
@@ -851,10 +871,18 @@ static uint64_t deep_fork_expected(int depth, uint64_t leaf)
 		uint64_t g1 = (s ^ 9) + (s ^ 10) + (s ^ 11) + (s ^ 12) + (s ^ 13) + (s ^ 14) + (s ^ 15) + (s ^ 16);
 		uint64_t g2 = (s + 17) + (s + 18) + (s + 19) + (s + 20) + (s + 21) + (s + 22) + (s + 23) + (s + 24);
 		uint64_t g3 = (s + 25) + (s + 26) + (s + 27) + (s + 28) + (s + 29) + (s + 30) + (s + 31) + (s + 32);
+		uint64_t g4 = (s * 3 + 1) + (s * 3 + 2) + (s * 3 + 3) + (s * 3 + 4) + (s * 3 + 5) + (s * 3 + 6) + (s * 3 + 7) + (s * 3 + 8);
+		uint64_t g5 = (s * 5 + 1) + (s * 5 + 2) + (s * 5 + 3) + (s * 5 + 4) + (s * 5 + 5) + (s * 5 + 6) + (s * 5 + 7) + (s * 5 + 8);
+		uint64_t g6 = (s * 7 + 1) + (s * 7 + 2) + (s * 7 + 3) + (s * 7 + 4) + (s * 7 + 5) + (s * 7 + 6) + (s * 7 + 7) + (s * 7 + 8);
+		uint64_t g7 = (s * 11 + 1) + (s * 11 + 2) + (s * 11 + 3) + (s * 11 + 4) + (s * 11 + 5) + (s * 11 + 6) + (s * 11 + 7) + (s * 11 + 8);
 		acc = (acc * 1315423911ULL) ^ g0;
 		acc = (acc * 1315423911ULL) ^ g1;
 		acc = (acc * 1315423911ULL) ^ g2;
 		acc = (acc * 1315423911ULL) ^ g3;
+		acc = (acc * 1315423911ULL) ^ g4;
+		acc = (acc * 1315423911ULL) ^ g5;
+		acc = (acc * 1315423911ULL) ^ g6;
+		acc = (acc * 1315423911ULL) ^ g7;
 	}
 	return acc;
 }
@@ -862,13 +890,13 @@ static uint64_t deep_fork_expected(int depth, uint64_t leaf)
 static int test_deep_fork(void)
 {
 	int is_child = -1;
-	uint64_t got = deep_fork_recurse(300, &is_child);
+	uint64_t got = deep_fork_recurse(1200, &is_child);
 	if (is_child == 1) {
-		uint64_t want = deep_fork_expected(300, 0xc0ffee00ULL);
+		uint64_t want = deep_fork_expected(1200, 0xc0ffee00ULL);
 		_exit(got == want ? 42 : 99);
 	}
 	CHECK(is_child == 0);
-	CHECK(got == deep_fork_expected(300, 0xfeedfaceULL));
+	CHECK(got == deep_fork_expected(1200, 0xfeedfaceULL));
 	return 0;
 }
 

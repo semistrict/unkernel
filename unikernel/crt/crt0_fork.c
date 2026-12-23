@@ -38,16 +38,23 @@ extern long kw_uk_fork_stack(void);
 extern long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
 			int *ptid, void *tls, int *ctid);
 extern long kw_sys_mmap(long addr, long len, long prot, long flags, long fd, long off);
+extern long kw_sys_munmap(long addr, long len);
 extern long kw_sys_sched_yield(void);
 extern void __uk_run_program(long *sp);
 
 /*
- * Dedicated page-aligned private unwind buffer (512 KiB, lazily mmap'd on first
- * fork()) so fork() never clobbers thread stacks or shared VMAs, supports deep
- * call chains, and costs zero bytes of binary size or memory until fork().
+ * Dedicated page-aligned private unwind buffer (1 MiB, lazily mmap'd for
+ * pthreads, multithreaded processes, or when the main stack is nearly full)
+ * so fork() never clobbers thread stacks or shared VMAs and supports deep call
+ * chains up to 1 MiB. Single-threaded main-thread fork() reuses the free bottom
+ * of its kernel-allocated main stack [ok, sp - 4096) directly with zero mmap
+ * overhead and full ~1 MiB spill capacity.
  */
-#define FORK_UNWIND_BYTES	(512 * 1024)
+#define FORK_UNWIND_BYTES	(1024 * 1024)
+#define FORK_STACK_MIN_ROOM	(65536 + 4096)
 static unsigned char *fork_unwind_buf;
+static size_t fork_unwind_len;
+static bool fork_unwind_mapped;
 
 struct thread_ctx {
 	int (*fn)(void *);
@@ -87,10 +94,15 @@ static inline void prefault_unwind_buf(bool for_write)
 		return;
 
 	volatile unsigned char *p = fork_unwind_buf;
+	size_t len = fork_unwind_len;
 	if (for_write) {
-		for (size_t off = 0; off < FORK_UNWIND_BYTES; off += 4096)
+		for (size_t off = 0; off < len; off += 4096)
 			p[off] = 0;
-		p[FORK_UNWIND_BYTES - 1] = 0;
+		if (len > 0)
+			p[len - 1] = 0;
+		fork_unwind_buf = fork_unwind_buf;
+		fork_unwind_len = fork_unwind_len;
+		fork_unwind_mapped = fork_unwind_mapped;
 		saved.pos = saved.pos;
 		saved.end = saved.end;
 		fork_owner_sp = fork_owner_sp;
@@ -101,8 +113,8 @@ static inline void prefault_unwind_buf(bool for_write)
 		size_t used = 0;
 		if (saved.pos > (char *)fork_unwind_buf)
 			used = (size_t)(saved.pos - (char *)fork_unwind_buf);
-		if (used > FORK_UNWIND_BYTES)
-			used = FORK_UNWIND_BYTES;
+		if (used > len)
+			used = len;
 		for (size_t off = 0; off < used; off += 4096)
 			(void)p[off];
 		if (used > 0)
@@ -112,6 +124,9 @@ static inline void prefault_unwind_buf(bool for_write)
 		(void)*(volatile void *const *)&fork_owner_sp;
 		(void)*(const volatile bool *)&rewinding;
 		(void)*(const volatile long *)&pid;
+		(void)*(volatile unsigned char *const *)&fork_unwind_buf;
+		(void)*(const volatile size_t *)&fork_unwind_len;
+		(void)*(const volatile bool *)&fork_unwind_mapped;
 	}
 }
 
@@ -220,11 +235,18 @@ long __uk_fork(void)
 
 	if (rewinding && sp == fork_owner_sp) {
 		long ret = pid;
+		void *buf = fork_unwind_mapped ? fork_unwind_buf : NULL;
+		size_t len = fork_unwind_len;
 
 		asyncify_stop_rewind();
+		fork_unwind_buf = NULL;
+		fork_unwind_len = 0;
+		fork_unwind_mapped = false;
 		rewinding = false;
 		fork_owner_sp = NULL;
 		__sync_lock_release(&fork_lock);
+		if (buf)
+			kw_sys_munmap((long)buf, (long)len);
 		return ret;
 	}
 	while (__sync_lock_test_and_set(&fork_lock, 1))
@@ -234,7 +256,14 @@ long __uk_fork(void)
 		__sync_lock_release(&fork_lock);
 		return ok;
 	}
-	if (!fork_unwind_buf) {
+	if (ok > 0 && (unsigned long)sp > (unsigned long)ok + FORK_STACK_MIN_ROOM) {
+		fork_unwind_buf = (unsigned char *)(unsigned long)ok;
+		fork_unwind_len = (size_t)((unsigned long)sp - 4096 - (unsigned long)ok);
+		fork_unwind_mapped = false;
+		prefault_unwind_buf(true);
+		saved.pos = (char *)fork_unwind_buf;
+		saved.end = (char *)fork_unwind_buf + fork_unwind_len;
+	} else {
 		long map = kw_sys_mmap(0, FORK_UNWIND_BYTES,
 				       PROT_READ | PROT_WRITE,
 				       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -243,10 +272,12 @@ long __uk_fork(void)
 			return map;
 		}
 		fork_unwind_buf = (unsigned char *)map;
+		fork_unwind_len = FORK_UNWIND_BYTES;
+		fork_unwind_mapped = true;
+		prefault_unwind_buf(true);
+		saved.pos = (char *)fork_unwind_buf;
+		saved.end = (char *)fork_unwind_buf + FORK_UNWIND_BYTES;
 	}
-	prefault_unwind_buf(true);
-	saved.pos = (char *)fork_unwind_buf;
-	saved.end = (char *)fork_unwind_buf + FORK_UNWIND_BYTES;
 	fork_owner_sp = sp;
 	unwinding = true;
 	asyncify_start_unwind(&saved);
