@@ -58,7 +58,16 @@ StreamCtor.prototype.pipe = function <T extends Writable>(this: any, dest: T, op
 		src.resume();
 	}
 	dest.on("drain", onDrain);
-	src.once("end", onEnd);
+	if (src.readableEnded) {
+		if (endOnFinish) {
+			queueMicrotask(() => {
+				if (!dest.writableEnded && !dest.destroyed) dest.end();
+				cleanup();
+			});
+		}
+	} else {
+		src.once("end", onEnd);
+	}
 	dest.once("close", onClose);
 	dest.emit("pipe", src);
 	return dest;
@@ -208,9 +217,7 @@ export class Readable extends Stream {
 			return b;
 		}
 		if (this.#objectMode) {
-			const c = this.#buffer.shift()!;
-			if (this.#pushedEnd && this.#buffer.length === 0 && !this.readableEnded) queueMicrotask(() => this.#finishEnd());
-			return c;
+			return this.#buffer.shift()!;
 		}
 		const total = this.readableLength;
 		if (total < size && !this.#pushedEnd) {
@@ -233,13 +240,10 @@ export class Readable extends Stream {
 					rem = 0;
 				}
 			}
-			if (this.#pushedEnd && this.#buffer.length === 0 && !this.readableEnded) queueMicrotask(() => this.#finishEnd());
 			return out;
 		}
 		if (first instanceof Uint8Array && first.length === want) {
-			const c = this.#buffer.shift()! as ShimBuffer;
-			if (this.#pushedEnd && this.#buffer.length === 0 && !this.readableEnded) queueMicrotask(() => this.#finishEnd());
-			return c;
+			return this.#buffer.shift()! as ShimBuffer;
 		}
 		if (first instanceof Uint8Array && first.length > want) {
 			const out = ShimBuffer.from(first.subarray(0, want));
@@ -260,9 +264,7 @@ export class Readable extends Stream {
 				rem = 0;
 			}
 		}
-		const out = ShimBuffer.concat(parts, want);
-		if (this.#pushedEnd && this.#buffer.length === 0 && !this.readableEnded) queueMicrotask(() => this.#finishEnd());
-		return out;
+		return ShimBuffer.concat(parts, want);
 	}
 
 	#finishEnd(): void {

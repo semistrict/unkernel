@@ -527,7 +527,8 @@ EOF
 			pt.on("data", () => {});
 			pt.end();
 
-			// 2b. 0-byte PassThrough with "readable" listener emits "readable" on push(null)
+			// 2b. 0-byte PassThrough with "readable" listener emits "readable" on push(null),
+			// and pipe() from an already-ended Readable still ends the destination.
 			const ptEmpty = new PassThrough();
 			let emptyReadableFired = false;
 			ptEmpty.on("readable", () => {
@@ -536,10 +537,21 @@ EOF
 			});
 			assert.equal(ptEmpty.read(), null);
 			ptEmpty.end();
+			const endedSrc = new Readable();
+			endedSrc.push(null);
+			endedSrc.resume();
+			const ptLate = new PassThrough();
+			let lateEnded = false;
+			ptLate.on("end", () => { lateEnded = true; });
 			setTimeout(() => {
-				assert.equal(emptyReadableFired, true);
-				assert.equal(ptEmpty.readableEnded, true);
-			}, 20);
+				endedSrc.pipe(ptLate);
+				ptLate.resume();
+				setTimeout(() => {
+					assert.equal(emptyReadableFired, true);
+					assert.equal(ptEmpty.readableEnded, true);
+					assert.equal(lateEnded, true);
+				}, 20);
+			}, 10);
 
 			// 3. Unix socket passed as child stdio (Effect NodeChildProcessSpawner proxy pattern)
 			const sockPath = "/tmp/jswork/proxy-stdio.sock";
