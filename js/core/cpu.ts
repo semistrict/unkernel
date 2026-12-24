@@ -346,6 +346,26 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		wasm_cpu_count: (): number => init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs
+		// CONFIG_KW_UNIKERNEL host-OS hooks (same no-op/ENOSYS fallbacks as CPU 0 in kernel.ts
+		// so pure-wasm64 unikernel syscalls running on secondary CPUs never trap).
+		wasm_uk_cow_init: (): number => 0,
+		wasm_uk_fork: (): number => -38,
+		wasm_uk_cpu_dead: (): void => {},
+		wasm_uk_cpu_is_dead: (): number => 0,
+		wasm_hnet_claim_port: (): number => -1,
+		wasm_hnet_accept: (): number => -38,
+		wasm_hnet_recv: (): bigint => -38n,
+		wasm_hnet_send: (): bigint => -38n,
+		wasm_hnet_poll: (): number => -38,
+		wasm_hnet_wake: (): void => {},
+		wasm_hnet_connect: (): number => -38,
+		wasm_hnet_so_error: (): number => -38,
+		wasm_hnet_shutdown: (): number => -38,
+		wasm_hnet_close: (): number => -38,
+		wasm_exec_caps: (): number => 0,
+		wasm_exec_spawn: (): number => -38,
+		wasm_exec_wait_state: (): number => 0,
+		wasm_exec_wake_state: (): void => {},
 		...jit.imports(),
 		...programs.imports(),
 		// kwblk on this CPU: reads of F_ANY_CPU disks, served here; anything

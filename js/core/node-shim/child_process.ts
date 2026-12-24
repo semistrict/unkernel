@@ -99,9 +99,18 @@ function makeInheritedStdioBlocking(sys: SyscallClient, stdio: [number, number, 
 	}
 }
 
-function envToList(env: Record<string, string | undefined>): string[] {
+function envToList(env: Record<string, string | undefined>, sys?: SyscallClient): string[] {
+	// When Tailscale exit node or Tailscale-only mode is active (/run/rekernel/direct_tls),
+	// strip REKERNEL_FETCH_PROXY so native children (like codex) use direct rustls TLS
+	// over WireGuard instead of timing out against the disabled 10.0.3.1:8080 Wisp proxy.
+	const stripFetchProxy =
+		env.REKERNEL_FORCE_HTTP_PROXY !== "1" &&
+		env.REKERNEL_FETCH_PROXY !== undefined &&
+		sys !== undefined &&
+		sys.access("/run/rekernel/direct_tls", 0) === 0;
 	const out: string[] = [];
 	for (const [k, v] of Object.entries(env)) {
+		if (stripFetchProxy && k === "REKERNEL_FETCH_PROXY") continue;
 		if (v !== undefined) out.push(`${k}=${v}`);
 	}
 	return out;
@@ -423,7 +432,7 @@ export function createChildProcessModule(
 				envMap.KWJS_IPC_SOCK = sockPath;
 			}
 
-			const env = envToList(envMap);
+			const env = envToList(envMap, sys);
 			makeInheritedStdioBlocking(sys, stdio);
 
 			const sp = sys.procSpawn({
@@ -613,7 +622,7 @@ export function createChildProcessModule(
 			return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error };
 		}
 		const stdio = parsedStdio.fds;
-		const env = opts.env ? envToList(opts.env) : envToList(proc.env);
+		const env = opts.env ? envToList(opts.env, sys) : envToList(proc.env, sys);
 		makeInheritedStdioBlocking(sys, stdio);
 		const sp = sys.procSpawn({
 			exe,

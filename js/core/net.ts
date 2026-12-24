@@ -674,7 +674,7 @@ export class NetStack implements NetDevice {
 	 */
 	ownRange(ip: number): boolean {
 		return ((ip & this.mask) >>> 0) === this.net || ip >>> 24 === 0 || ip >>> 24 === 127 || ip >>> 28 >= 14
-			|| ip === QUAD100 || ip >>> 17 === 0x6309 || ip >>> 8 === 0xc63364;
+			|| ip === QUAD100 || ip === 0x0a000301 || ip >>> 17 === 0x6309 || ip >>> 8 === 0xc63364;
 	}
 
 	backendHost(ip: number): string | null {
@@ -730,8 +730,9 @@ export class NetStack implements NetDevice {
 			this.stats.tunnel!.badSource++;
 			return;
 		}
-		// An exit node chosen: the backends' name addresses (handed out before it was) are refused too.
-		if ((dst >>> 17 === 0x6309 || dst >>> 8 === 0xc63364) && t?.exitDNS) {
+		// An exit node chosen: the backends' name addresses (handed out before it was) and
+		// the Wisp fetch-proxy virtual address (10.0.3.1) are refused too.
+		if ((dst >>> 17 === 0x6309 || dst >>> 8 === 0xc63364 || dst === 0x0a000301) && t?.exitDNS) {
 			this.stats.tunnel!.noRoute++;
 			if (proto === PROTO_TCP && end - l4 >= 20 && (f[l4 + 13]! & (SYN | ACK)) !== SYN) {
 				// A connection opened before: closed, and the guest gets a reset (tcpInput finds none).
