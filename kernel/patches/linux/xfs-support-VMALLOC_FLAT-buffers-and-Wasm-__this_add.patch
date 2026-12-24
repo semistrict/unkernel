@@ -9,12 +9,15 @@ buffers with _XBF_KMEM so xfs_buf_free_backing_mem() frees them with
 kfree() rather than calling folio_put() on a slab pointer.
 
 On CONFIG_WASM, avoid taking the address of a local label in
-__this_address (LLVM WebAssembly does not implement BlockAddress) and
-use _THIS_IP_ instead.
+__this_address (LLVM WebAssembly does not implement BlockAddress).
+arch/wasm defines _THIS_IP_ as 0, which would expand __this_address to
+NULL and silently disable every XFS on-disk metadata verifier (NULL
+means valid, non-NULL signals corruption). Return the address of a
+per-site static byte in .rodata instead.
 ---
- fs/xfs/xfs_buf.c      | 2 ++
- fs/xfs/xfs_platform.h | 4 ++++
- 2 files changed, 6 insertions(+)
+ fs/xfs/xfs_buf.c      |  2 ++
+ fs/xfs/xfs_platform.h | 11 +++++++++++
+ 2 files changed, 13 insertions(+)
 
 diff --git a/fs/xfs/xfs_buf.c b/fs/xfs/xfs_buf.c
 --- a/fs/xfs/xfs_buf.c
@@ -31,12 +34,19 @@ diff --git a/fs/xfs/xfs_buf.c b/fs/xfs/xfs_buf.c
 diff --git a/fs/xfs/xfs_platform.h b/fs/xfs/xfs_platform.h
 --- a/fs/xfs/xfs_platform.h
 +++ b/fs/xfs/xfs_platform.h
-@@ -138,7 +138,11 @@ typedef __u32			xfs_nlink_t;
+@@ -138,7 +138,18 @@ typedef __u32			xfs_nlink_t;
   * won't reorder code to refactor the error jumpouts into a single
   * return, which throws off the reported address.
   */
 +#ifdef CONFIG_WASM
-+#define __this_address	((void *)_THIS_IP_)
++/*
++ * LLVM WebAssembly does not support BlockAddress (&&label) and arch/wasm
++ * defines _THIS_IP_ as 0. XFS verifiers use NULL to mean valid and a non-NULL
++ * xfs_failaddr_t to signal corruption, so return a distinct non-NULL per-site
++ * static address instead of (void *)_THIS_IP_.
++ */
++#define __this_address \
++	({ static const unsigned char __xfs_fa = 1; barrier(); (void *)&__xfs_fa; })
 +#else
  #define __this_address	({ __label__ __here; __here: barrier(); &&__here; })
 +#endif
