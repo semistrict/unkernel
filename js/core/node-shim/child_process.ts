@@ -94,9 +94,14 @@ export function setupChildIpc(proc: NodeProcess, netMod: Record<string, any>): v
 	delete proc.env.KWJS_IPC_SOCK;
 
 	const sock = netMod.createConnection(sockPath);
+	// Start unref'd like Node.js so a forked script with no "message" listener exits cleanly.
+	sock.unref?.();
 	let closed = false;
+	let closing = false;
 	let buf = "";
+	const decoder = new TextDecoder();
 	const pendingIn: unknown[] = [];
+	const pendingCallbacks = new Set<(err: Error | null) => void>();
 
 	const deliver = (msg: unknown) => {
 		if (proc.listenerCount("message") > 0) {
@@ -106,8 +111,10 @@ export function setupChildIpc(proc: NodeProcess, netMod: Record<string, any>): v
 		}
 	};
 
-	proc.on("newListener", (ev: string | symbol) => {
-		if (ev === "message" && pendingIn.length > 0) {
+	const onNewListener = (ev: string | symbol) => {
+		if (ev !== "message") return;
+		if (!closed && !closing) sock.ref?.();
+		if (pendingIn.length > 0) {
 			const items = pendingIn.splice(0, pendingIn.length);
 			queueMicrotask(() => {
 				for (const m of items) {
@@ -115,57 +122,88 @@ export function setupChildIpc(proc: NodeProcess, netMod: Record<string, any>): v
 				}
 			});
 		}
-	});
+	};
+	const onRemoveListener = (ev: string | symbol) => {
+		if (ev === "message" && proc.listenerCount("message") === 0) {
+			sock.unref?.();
+		}
+	};
+	proc.on("newListener", onNewListener);
+	proc.on("removeListener", onRemoveListener);
 
-	sock.on("data", (chunk: ShimBuffer | string) => {
-		buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+	const drainLines = () => {
 		let nl: number;
 		while ((nl = buf.indexOf("\n")) >= 0) {
 			const line = buf.slice(0, nl);
 			buf = buf.slice(nl + 1);
 			if (!line) continue;
+			let parsed: unknown;
 			try {
-				deliver(decodeIpcLine(line));
+				parsed = decodeIpcLine(line);
 			} catch {
-				// ignore malformed frame
+				continue;
 			}
+			deliver(parsed);
 		}
+	};
+
+	sock.on("data", (chunk: ShimBuffer | string) => {
+		buf += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+		drainLines();
 	});
 
 	const closeIpc = () => {
 		if (closed) return;
 		closed = true;
+		closing = true;
 		proc.connected = false;
+		proc.off("newListener", onNewListener);
+		proc.off("removeListener", onRemoveListener);
+		for (const cb of pendingCallbacks) {
+			pendingCallbacks.delete(cb);
+			queueMicrotask(() => cb(new Error("Channel closed")));
+		}
 		sock.unref?.();
 		sock.destroy?.();
 		proc.emit("disconnect");
 	};
 
-	sock.on("end", closeIpc);
+	sock.on("end", () => {
+		buf += decoder.decode();
+		drainLines();
+		closeIpc();
+	});
 	sock.on("close", closeIpc);
 	sock.on("error", closeIpc);
 
 	proc.connected = true;
 	proc.channel = {
-		ref: () => { sock.ref?.(); },
+		ref: () => { if (!closed && !closing) sock.ref?.(); },
 		unref: () => { sock.unref?.(); },
 	};
 	proc.send = (msg: unknown, _sendHandle?: unknown, _options?: unknown, cb?: (err: Error | null) => void) => {
 		const callback = typeof _sendHandle === "function" ? (_sendHandle as (err: Error | null) => void)
 			: typeof _options === "function" ? (_options as (err: Error | null) => void)
 				: cb;
-		if (closed || !proc.connected) {
+		if (closed || closing || !proc.connected) {
 			const err = new Error("Channel closed");
 			if (callback) queueMicrotask(() => callback(err));
 			return false;
 		}
-		sock.write(encodeIpcLine(msg), () => callback?.(null));
+		const wrappedCb = callback
+			? (err?: Error | null) => {
+				if (pendingCallbacks.delete(callback)) callback(err ?? null);
+			}
+			: undefined;
+		if (callback) pendingCallbacks.add(callback);
+		sock.write(encodeIpcLine(msg), wrappedCb);
 		return true;
 	};
 	proc.disconnect = () => {
-		if (closed) return;
-		sock.end?.();
-		closeIpc();
+		if (closed || closing) return;
+		closing = true;
+		proc.connected = false;
+		sock.end?.(() => closeIpc());
 	};
 }
 
@@ -239,19 +277,46 @@ export function createChildProcessModule(
 				const server = netMod.createServer();
 				let peerSock: any = null;
 				let ipcClosed = false;
+				let ipcClosing = false;
 				let inBuf = "";
+				const inDecoder = new TextDecoder();
 				const pendingOut: Array<{ line: string; cb?: (err: Error | null) => void }> = [];
+				const inFlightCbs = new Set<(err: Error | null) => void>();
 
 				const cleanupIpc = () => {
 					if (ipcClosed) return;
 					ipcClosed = true;
+					ipcClosing = true;
 					this.connected = false;
 					try { server.close(); } catch {}
 					try { peerSock?.destroy?.(); } catch {}
 					sys.rm(sockPath, 0);
+					for (const item of pendingOut.splice(0, pendingOut.length)) {
+						if (item.cb) queueMicrotask(() => item.cb!(new Error("Channel closed")));
+					}
+					for (const cb of inFlightCbs) {
+						inFlightCbs.delete(cb);
+						queueMicrotask(() => cb(new Error("Channel closed")));
+					}
 					this.emit("disconnect");
 				};
 				this.#ipcCleanup = cleanupIpc;
+
+				const drainParentLines = () => {
+					let nl: number;
+					while ((nl = inBuf.indexOf("\n")) >= 0) {
+						const line = inBuf.slice(0, nl);
+						inBuf = inBuf.slice(nl + 1);
+						if (!line) continue;
+						let parsed: unknown;
+						try {
+							parsed = decodeIpcLine(line);
+						} catch {
+							continue;
+						}
+						this.emit("message", parsed);
+					}
+				};
 
 				server.on("connection", (sock: any) => {
 					peerSock = sock;
@@ -262,57 +327,73 @@ export function createChildProcessModule(
 						return;
 					}
 					for (const item of pendingOut.splice(0, pendingOut.length)) {
-						sock.write(item.line, () => item.cb?.(null));
+						const cb = item.cb;
+						const wrapped = cb
+							? (err?: Error | null) => {
+								if (inFlightCbs.delete(cb)) cb(err ?? null);
+							}
+							: undefined;
+						if (cb) inFlightCbs.add(cb);
+						sock.write(item.line, wrapped);
+					}
+					if (ipcClosing) {
+						sock.end?.(() => cleanupIpc());
+						return;
 					}
 					sock.on("data", (chunk: ShimBuffer | string) => {
-						inBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-						let nl: number;
-						while ((nl = inBuf.indexOf("\n")) >= 0) {
-							const line = inBuf.slice(0, nl);
-							inBuf = inBuf.slice(nl + 1);
-							if (!line) continue;
-							try {
-								this.emit("message", decodeIpcLine(line));
-							} catch {
-								// ignore malformed frame
-							}
-						}
+						inBuf += typeof chunk === "string" ? chunk : inDecoder.decode(chunk, { stream: true });
+						drainParentLines();
 					});
-					sock.on("end", cleanupIpc);
+					sock.on("end", () => {
+						inBuf += inDecoder.decode();
+						drainParentLines();
+						cleanupIpc();
+					});
 					sock.on("close", cleanupIpc);
 					sock.on("error", cleanupIpc);
 				});
 				server.on("error", () => {});
 				server.listen(sockPath);
-				// Unref server/ipc so child exit cleanly tears down even if child never connected
+				// Unref server so child exit cleanly tears down even if child never connected
 				server.unref?.();
 
 				this.connected = true;
 				this.channel = {
-					ref: () => { peerSock?.ref?.(); },
+					ref: () => { if (!ipcClosed && !ipcClosing) peerSock?.ref?.(); },
 					unref: () => { peerSock?.unref?.(); },
 				};
 				this.send = (msg: unknown, _sendHandle?: unknown, _options?: unknown, cb?: (err: Error | null) => void) => {
 					const callback = typeof _sendHandle === "function" ? (_sendHandle as (err: Error | null) => void)
 						: typeof _options === "function" ? (_options as (err: Error | null) => void)
 							: cb;
-					if (ipcClosed || !this.connected) {
+					if (ipcClosed || ipcClosing || !this.connected) {
 						const err = new Error("Channel closed");
 						if (callback) queueMicrotask(() => callback(err));
 						return false;
 					}
 					const line = encodeIpcLine(msg);
 					if (peerSock) {
-						peerSock.write(line, () => callback?.(null));
+						const wrapped = callback
+							? (err?: Error | null) => {
+								if (inFlightCbs.delete(callback)) callback(err ?? null);
+							}
+							: undefined;
+						if (callback) inFlightCbs.add(callback);
+						peerSock.write(line, wrapped);
 					} else {
 						pendingOut.push({ line, cb: callback });
 					}
 					return true;
 				};
 				this.disconnect = () => {
-					if (ipcClosed) return;
-					try { peerSock?.end?.(); } catch {}
-					cleanupIpc();
+					if (ipcClosed || ipcClosing) return;
+					ipcClosing = true;
+					this.connected = false;
+					if (peerSock) {
+						peerSock.end?.(() => cleanupIpc());
+					} else {
+						cleanupIpc();
+					}
 				};
 				envMap.KWJS_IPC_SOCK = sockPath;
 			}

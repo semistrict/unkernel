@@ -73,7 +73,7 @@ export function createOsModule(sys: SyscallClient, proc: NodeProcess) {
 }
 
 // ---- node:util ----
-export function createUtilModule() {
+export function createUtilModule(proc?: NodeProcess) {
 	function inspect(v: unknown, _opts?: unknown): string {
 		if (v === null) return "null";
 		if (v === undefined) return "undefined";
@@ -243,7 +243,7 @@ export function createUtilModule() {
 		allowNegative?: boolean;
 		tokens?: boolean;
 	} = {}) {
-		const args = config.args ?? [];
+		const args = config.args ?? (proc ? proc.argv.slice(2) : []);
 		const options = config.options ?? {};
 		const strict = config.strict ?? true;
 		const allowPositionals = config.allowPositionals ?? !strict;
@@ -545,14 +545,14 @@ export function createCryptoModule(sys: SyscallClient) {
 		return h;
 	}
 
-	function hashOneShot(algorithm: string, data: string | ArrayBufferView, outputEncoding?: BufferEncoding | "buffer"): ShimBuffer | string {
+	function hashOneShot(algorithm: string, data: string | ArrayBufferView, outputEncoding: BufferEncoding | "buffer" = "hex"): ShimBuffer | string {
 		const h = createHash(algorithm);
 		if (typeof data === "string") {
 			h.update(data, "utf8");
 		} else {
 			h.update(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
 		}
-		if (!outputEncoding || outputEncoding === "buffer") return h.digest();
+		if (outputEncoding === "buffer") return h.digest();
 		return h.digest(outputEncoding);
 	}
 
@@ -1006,6 +1006,7 @@ export function createAssertModule() {
 		notStrictEqual: (a: unknown, b: unknown, msg?: string) => { if (Object.is(a, b)) throw new AssertionError({ message: msg, actual: a, expected: b, operator: "!==" }); },
 		deepEqual: (a: unknown, b: unknown, msg?: string) => { if (!deepEqualImpl(a, b)) throw new AssertionError({ message: msg, actual: a, expected: b, operator: "deepEqual" }); },
 		deepStrictEqual: (a: unknown, b: unknown, msg?: string) => { if (!deepEqualImpl(a, b)) throw new AssertionError({ message: msg, actual: a, expected: b, operator: "deepStrictEqual" }); },
+		ifError: (v: unknown) => { if (v !== null && v !== undefined) throw v; },
 		match: (s: string, re: RegExp, msg?: string) => { if (!re.test(s)) throw new AssertionError({ message: msg || `${s} did not match ${re}`, actual: s, expected: re, operator: "match" }); },
 		throws: (fn: () => void, expected?: RegExp | ((e: unknown) => boolean) | string) => {
 			let threw = false;

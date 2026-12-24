@@ -75,7 +75,27 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 	const cjsCache: Record<string, CjsModule> = Object.create(null);
 	const esmExportsCache = new Map<string, Record<string, unknown>>();
 	const esmPromises = new Map<string, Promise<Record<string, unknown>>>();
+	const inflightDeps = new Map<string, Set<string>>();
 	const statCache = new Map<string, number>(); // path -> file type mode (0 = missing)
+
+	function hasDependencyCycle(fromKey: string, targetKey: string): boolean {
+		if (fromKey === targetKey) return true;
+		const visited = new Set<string>([targetKey]);
+		const queue = [targetKey];
+		while (queue.length > 0) {
+			const cur = queue.shift()!;
+			const deps = inflightDeps.get(cur);
+			if (!deps) continue;
+			for (const next of deps) {
+				if (next === fromKey) return true;
+				if (!visited.has(next)) {
+					visited.add(next);
+					queue.push(next);
+				}
+			}
+		}
+		return false;
+	}
 
 	function fileMode(p: string): number {
 		const cached = statCache.get(p);
@@ -371,8 +391,7 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		}
 
 		require(specifier: string): any {
-			const fromDir = this.filename ? pathMod.dirname(this.filename) : getCwd();
-			return loadCjs(specifier, fromDir, this);
+			return NodeModule._load(specifier, this, false);
 		}
 
 		static builtinModules: string[];
@@ -478,7 +497,7 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 			const src = transformEsmSource(stripShebang(stripped), true);
 			const dir = pathMod.dirname(resolved);
 			const localRequire = makeRequire(dir, mod);
-			const dynImport = (spec: string) => loadEsm(spec, dir, false);
+			const dynImport = async (spec: string) => loadEsm(spec, dir, false);
 			const body = src + `\n//# sourceURL=${resolved}`;
 			const wrapper = new Function(
 				"exports", "require", "module", "__filename", "__dirname", "__dynamic_import__",
@@ -497,7 +516,7 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		specifier: string,
 		fromDir: string,
 		isEntry = false,
-		ancestors: ReadonlySet<string> = new Set(),
+		fromKey?: string,
 	): Promise<Record<string, unknown>> {
 		if (specifier.startsWith("data:")) {
 			const existingData = esmPromises.get(specifier);
@@ -524,8 +543,8 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 						return r.startsWith("node:") || r.startsWith("data:") ? r : `file://${r}${suffix}`;
 					},
 				};
-				const esmImport = (spec: string) => loadEsm(spec, fromDir, false, ancestors);
-				const dynImport = (spec: string) => loadEsm(spec, fromDir, false);
+				const esmImport = (spec: string) => loadEsm(spec, fromDir, false, specifier);
+				const dynImport = async (spec: string) => loadEsm(spec, fromDir, false);
 				const transformed = transformEsmSource(src);
 				const fn = new AsyncFunction(
 					"__esm_import__", "__dynamic_import__", "__esm_exports__", "__import_meta__",
@@ -553,10 +572,19 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 			return Promise.resolve(b && (typeof b === "object" || typeof b === "function") ? { default: b, ...b } : { default: b });
 		}
 		const cacheKey = suffix ? `${resolved}${suffix}` : resolved;
-		// True circular import cycle guard (only within the same static import chain;
-		// independent concurrent imports await `existing` so TDZ bindings finish init).
-		if (ancestors.has(cacheKey)) {
+		// Cycle detection over in-flight static dependency edges: breaks both single-root
+		// (A -> B -> A) and concurrent-root (Promise.all([import(A), import(B)])) cycles
+		// while still letting independent concurrent imports await module initialization.
+		if (fromKey && inflightDeps.has(cacheKey) && hasDependencyCycle(fromKey, cacheKey)) {
 			return Promise.resolve(esmExportsCache.get(cacheKey)!);
+		}
+		if (fromKey) {
+			let deps = inflightDeps.get(fromKey);
+			if (!deps) {
+				deps = new Set();
+				inflightDeps.set(fromKey, deps);
+			}
+			deps.add(cacheKey);
 		}
 		const existing = esmPromises.get(cacheKey);
 		if (existing) return existing;
@@ -564,9 +592,7 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		const exportsObj: Record<string, unknown> = Object.create(null);
 		Object.defineProperty(exportsObj, Symbol.toStringTag, { value: "Module" });
 		esmExportsCache.set(cacheKey, exportsObj);
-
-		const childAncestors = new Set(ancestors);
-		childAncestors.add(cacheKey);
+		inflightDeps.set(cacheKey, new Set());
 
 		loop?.beginAsync();
 		const promise = (async () => {
@@ -600,8 +626,8 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 					return r.startsWith("node:") || r.startsWith("data:") ? r : `file://${r}${s}`;
 				},
 			};
-			const esmImport = (spec: string) => loadEsm(spec, dir, false, childAncestors);
-			const dynImport = (spec: string) => loadEsm(spec, dir, false);
+			const esmImport = (spec: string) => loadEsm(spec, dir, false, cacheKey);
+			const dynImport = async (spec: string) => loadEsm(spec, dir, false);
 			const transformed = transformEsmSource(src) + `\n//# sourceURL=${resolved}`;
 			const fn = new AsyncFunction(
 				"__esm_import__", "__dynamic_import__", "__esm_exports__", "__import_meta__",
@@ -617,8 +643,12 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 
 		esmPromises.set(cacheKey, promise);
 		promise.then(
-			() => { loop?.endAsync(); },
 			() => {
+				inflightDeps.delete(cacheKey);
+				loop?.endAsync();
+			},
+			() => {
+				inflightDeps.delete(cacheKey);
 				loop?.endAsync();
 				esmPromises.delete(cacheKey);
 				esmExportsCache.delete(cacheKey);
@@ -635,6 +665,7 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 			const exportsObj: Record<string, unknown> = Object.create(null);
 			const importMeta = { url: `file://${dir}/[eval]`, filename: `${dir}/[eval]`, dirname: dir, main: true };
 			const esmImport = (spec: string) => loadEsm(spec, dir, false);
+			const dynImport = async (spec: string) => loadEsm(spec, dir, false);
 			const transformed = transformEsmSource(code);
 			const fn = new AsyncFunction(
 				"__esm_import__", "__dynamic_import__", "__esm_exports__", "__import_meta__",
@@ -642,15 +673,17 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 				transformed,
 			);
 			await fn(
-				esmImport, esmImport, exportsObj, importMeta,
+				esmImport, dynImport, exportsObj, importMeta,
 				esmDefault, esmStar, esmReexport,
 			);
 			return;
 		}
 		const req = makeRequire(dir, null);
-		const body = opts.print ? `return (\n${code}\n);` : code;
-		const fn = new Function("require", "__filename", "__dirname", body);
-		const res = fn(req, `${dir}/[eval]`, dir);
+		const dynImport = async (spec: string) => loadEsm(spec, dir, false);
+		const transformedCode = transformEsmSource(code, true);
+		const body = opts.print ? `return (\n${transformedCode}\n);` : transformedCode;
+		const fn = new Function("require", "__filename", "__dirname", "__dynamic_import__", body);
+		const res = fn(req, `${dir}/[eval]`, dir, dynImport);
 		if (opts.print) (g.console as { log: (v: unknown) => void }).log(res);
 	}
 

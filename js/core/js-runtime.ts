@@ -223,7 +223,7 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	const ptyMod = createNodePtyModule(sys, loop, proc);
 	const sqliteMod = createSqliteModule(sys);
 	const osMod = createOsModule(sys, proc);
-	const utilMod = createUtilModule();
+	const utilMod = createUtilModule(proc);
 	const urlMod = createUrlModule();
 	const cryptoMod = createCryptoModule(sys);
 	const zlibMod = createZlibModule(sys);
@@ -387,7 +387,7 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	// vitest, jiti, eslint, etc.) so dynamic import() routes through the guest loader
 	// instead of trying to resolve guest paths on the host filesystem.
 	const NativeFunction = g.Function as FunctionConstructor;
-	g.__kwjs_import__ = (spec: string) => loader.loadEsm(spec, proc.cwd(), false);
+	g.__kwjs_import__ = async (spec: string) => loader.loadEsm(spec, proc.cwd(), false);
 	if (!(NativeFunction as unknown as { __kwjsWrapped?: boolean }).__kwjsWrapped) {
 		const WrappedFunction = new Proxy(NativeFunction, {
 			apply(target, _thisArg, argList) {
@@ -463,10 +463,11 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	proc.execArgv = cli.execArgv;
 
 	function discoverTestFiles(targets: string[]): string[] {
+		const isJsTs = /\.[cm]?[jt]s$/;
 		const isTestFile = (name: string) =>
-			/(?:^test-|\.test\.|_test\.|-test\.)(?:[cm]?[jt]s)$/.test(name) || /^test\.[cm]?[jt]s$/.test(name);
+			isJsTs.test(name) && (/^test-/.test(name) || /(?:^|[._-])test\.[cm]?[jt]s$/.test(name));
 		const out: string[] = [];
-		const walk = (dir: string) => {
+		const walk = (dir: string, inTestDir: boolean) => {
 			let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
 			try {
 				entries = fs.readdirSync(dir, { withFileTypes: true }) as typeof entries;
@@ -477,8 +478,11 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 			for (const ent of entries) {
 				if (ent.name === "node_modules" || ent.name === ".git") continue;
 				const full = pathMod.join(dir, ent.name);
-				if (ent.isDirectory()) walk(full);
-				else if (ent.isFile() && isTestFile(ent.name)) out.push(full);
+				if (ent.isDirectory()) {
+					walk(full, inTestDir || ent.name === "test");
+				} else if (ent.isFile() && ((inTestDir && isJsTs.test(ent.name)) || isTestFile(ent.name))) {
+					out.push(full);
+				}
 			}
 		};
 		const roots = targets.length > 0 ? targets : [proc.cwd()];
@@ -486,7 +490,7 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 			const abs = pathMod.resolve(proc.cwd(), t);
 			try {
 				const st = fs.statSync(abs);
-				if (st?.isDirectory()) walk(abs);
+				if (st?.isDirectory()) walk(abs, pathMod.basename(abs) === "test");
 				else if (st?.isFile()) out.push(abs);
 			} catch {
 				throw new Error(`Cannot find test file '${t}'`);

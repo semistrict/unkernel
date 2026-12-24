@@ -178,12 +178,19 @@ function makeNode(name: string, opts: TestOptions, isSuite: boolean, fn?: TestFn
 export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}) {
 	const root = makeNode("root", {}, true);
 	const suiteStack: TestNode[] = [root];
+	const pendingDescribes: Promise<void>[] = [];
+	const describeErrors: Array<{ name: string; err: unknown }> = [];
 	let registeredCount = 0;
 	let flushed = false;
 	const globalMock = createMockTracker();
 
 	function currentSuite(): TestNode {
 		return suiteStack[suiteStack.length - 1]!;
+	}
+
+	function popSuite(node: TestNode): void {
+		const idx = suiteStack.lastIndexOf(node);
+		if (idx > 0) suiteStack.splice(idx, 1);
 	}
 
 	function register(
@@ -201,23 +208,30 @@ export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}
 		flushed = false;
 		if (isSuite && parsed.fn && !opts.skip && !opts.todo) {
 			suiteStack.push(node);
+			node.fn = undefined;
+			let isAsync = false;
 			try {
 				const ret = parsed.fn(makeContext(node, node.name), undefined);
 				if (ret && typeof (ret as Promise<unknown>).then === "function") {
-					// Async describe body: will also be awaited during execution if needed
-					return (ret as Promise<void>).finally(() => {
-						if (suiteStack[suiteStack.length - 1] === node) suiteStack.pop();
-					});
+					isAsync = true;
+					const p = (ret as Promise<void>)
+						.catch((err) => { describeErrors.push({ name: node.name, err }); })
+						.finally(() => { popSuite(node); });
+					pendingDescribes.push(p);
+					return p;
 				}
 			} finally {
-				if (suiteStack[suiteStack.length - 1] === node) suiteStack.pop();
+				if (!isAsync) popSuite(node);
 			}
-			node.fn = undefined;
 		}
 		return Promise.resolve();
 	}
 
-	function makeContext(node: TestNode, fullName: string): TestContext {
+	function makeContext(
+		node: TestNode,
+		fullName: string,
+		runSubtest?: (sub: TestNode) => Promise<void>,
+	): TestContext {
 		const ac = new AbortController();
 		const localMock = createMockTracker();
 		return {
@@ -237,11 +251,15 @@ export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}
 			after: (fn: HookFn) => { node.afterHooks.push(fn); },
 			beforeEach: (fn: HookFn) => { node.beforeEachHooks.push(fn); },
 			afterEach: (fn: HookFn) => { node.afterEachHooks.push(fn); },
-			test: async (subName: string, o?: TestOptions | TestFn, f?: TestFn) => {
+			test: (subName: string, o?: TestOptions | TestFn, f?: TestFn) => {
 				const parsed = parseTestArgs(subName, o, f);
 				const sub = makeNode(parsed.name, parsed.opts, false, parsed.fn);
-				node.children.push(sub);
 				registeredCount++;
+				if (runSubtest) {
+					return runSubtest(sub);
+				}
+				node.children.push(sub);
+				return Promise.resolve();
 			},
 			mock: localMock,
 		};
@@ -301,6 +319,11 @@ export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}
 	}
 
 	async function runRegisteredTests(label?: string): Promise<{ passed: number; failed: number; skipped: number; todo: number }> {
+		while (pendingDescribes.length > 0) {
+			const batch = pendingDescribes.splice(0, pendingDescribes.length);
+			await Promise.all(batch);
+		}
+		const descErrs = describeErrors.splice(0, describeErrors.length);
 		const nodes = root.children.splice(0, root.children.length);
 		const rootBefore = root.beforeHooks.splice(0, root.beforeHooks.length);
 		const rootAfter = root.afterHooks.splice(0, root.afterHooks.length);
@@ -309,7 +332,7 @@ export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}
 		flushed = true;
 
 		const stats = { passed: 0, failed: 0, skipped: 0, todo: 0 };
-		if (nodes.length === 0) return stats;
+		if (nodes.length === 0 && descErrs.length === 0) return stats;
 
 		const filterOnly = Boolean(runOpts.only) && nodes.some(hasOnly);
 		const namePat = runOpts.namePattern ?? null;
@@ -317,6 +340,11 @@ export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}
 
 		if (label) {
 			proc.stdout.write(`▶ ${label}\n`);
+		}
+		for (const de of descErrs) {
+			stats.failed++;
+			const msg = de.err instanceof Error ? (de.err.stack || de.err.message) : String(de.err);
+			proc.stdout.write(`✖ ${de.name}\n  ${msg.replace(/\n/g, "\n  ")}\n`);
 		}
 
 		async function execNode(
@@ -326,36 +354,37 @@ export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}
 			ancBeforeEach: HookFn[],
 			ancAfterEach: HookFn[],
 			inOnlyBranch: boolean,
-		): Promise<void> {
+		): Promise<boolean> {
 			const indent = "  ".repeat(depth);
 			const fullName = prefix ? `${prefix} > ${node.name}` : node.name;
 			const nodeInOnly = inOnlyBranch || Boolean(node.opts.only);
 
 			if (filterOnly && !nodeInOnly && !hasOnly(node)) {
 				stats.skipped++;
-				return;
+				return true;
 			}
 			if (!node.isSuite && namePat && !namePat.test(fullName)) {
 				stats.skipped++;
-				return;
+				return true;
 			}
 			if (node.opts.skip) {
 				stats.skipped++;
 				const reason = typeof node.opts.skip === "string" ? ` # SKIP ${node.opts.skip}` : " # SKIP";
 				proc.stdout.write(`${indent}- ${node.name}${reason}\n`);
-				return;
+				return true;
 			}
 			if (node.opts.todo) {
 				stats.todo++;
 				const reason = typeof node.opts.todo === "string" ? ` # TODO ${node.opts.todo}` : " # TODO";
 				proc.stdout.write(`${indent}- ${node.name}${reason}\n`);
-				return;
+				return true;
 			}
 
 			if (node.isSuite) {
 				proc.stdout.write(`${indent}▶ ${node.name}\n`);
 				const start = performance.now();
-				let suiteErr: unknown = null;
+				let suiteFailed = false;
+				let suiteErr: unknown = undefined;
 				try {
 					for (const h of node.beforeHooks) await h();
 					const nextBeforeEach = [...ancBeforeEach, ...node.beforeEachHooks];
@@ -364,63 +393,98 @@ export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}
 						await execNode(child, depth + 1, fullName, nextBeforeEach, nextAfterEach, nodeInOnly);
 					}
 				} catch (err) {
+					suiteFailed = true;
 					suiteErr = err;
 				} finally {
 					for (const h of node.afterHooks) {
 						try {
 							await h();
 						} catch (err) {
-							if (!suiteErr) suiteErr = err;
+							if (!suiteFailed) {
+								suiteFailed = true;
+								suiteErr = err;
+							}
 						}
 					}
 				}
 				const ms = (performance.now() - start).toFixed(2);
-				if (suiteErr) {
+				if (suiteFailed) {
 					stats.failed++;
 					const msg = suiteErr instanceof Error ? (suiteErr.stack || suiteErr.message) : String(suiteErr);
 					proc.stdout.write(`${indent}✖ ${node.name} (${ms}ms)\n${indent}  ${msg.replace(/\n/g, `\n${indent}  `)}\n`);
-				} else {
-					proc.stdout.write(`${indent}✔ ${node.name} (${ms}ms)\n`);
+					return false;
 				}
-				return;
+				proc.stdout.write(`${indent}✔ ${node.name} (${ms}ms)\n`);
+				return true;
 			}
 
 			const start = performance.now();
-			const ctx = makeContext(node, fullName);
-			let err: unknown = null;
+			const subtestPromises: Promise<boolean>[] = [];
+			const runSubtest = (sub: TestNode): Promise<void> => {
+				const p = execNode(
+					sub,
+					depth + 1,
+					fullName,
+					[...ancBeforeEach, ...node.beforeEachHooks],
+					[...node.afterEachHooks, ...ancAfterEach],
+					nodeInOnly,
+				);
+				subtestPromises.push(p);
+				return p.then(() => undefined);
+			};
+			const ctx = makeContext(node, fullName, runSubtest);
+			let failed = false;
+			let err: unknown = undefined;
 			try {
 				for (const h of ancBeforeEach) await h();
 				if (node.fn) await invokeTestFn(node.fn, ctx);
-				// Execute any nested t.test() subtests queued during the test body
+				// Await any unawaited subtests started during the test body
+				if (subtestPromises.length > 0) {
+					const results = await Promise.all(subtestPromises);
+					if (results.some((ok) => !ok)) {
+						failed = true;
+						err = new Error("subtest failed");
+					}
+				}
 				for (const sub of node.children) {
-					await execNode(sub, depth + 1, fullName, [...ancBeforeEach, ...node.beforeEachHooks], [...node.afterEachHooks, ...ancAfterEach], nodeInOnly);
+					const ok = await execNode(sub, depth + 1, fullName, [...ancBeforeEach, ...node.beforeEachHooks], [...node.afterEachHooks, ...ancAfterEach], nodeInOnly);
+					if (!ok && !failed) {
+						failed = true;
+						err = new Error("subtest failed");
+					}
 				}
 			} catch (e) {
+				failed = true;
 				err = e;
 			} finally {
 				ctx.mock.restoreAll();
 				for (const h of node.afterHooks) {
-					try { await h(); } catch (e) { if (!err) err = e; }
+					try { await h(); } catch (e) { if (!failed) { failed = true; err = e; } }
 				}
 				for (const h of ancAfterEach) {
-					try { await h(); } catch (e) { if (!err) err = e; }
+					try { await h(); } catch (e) { if (!failed) { failed = true; err = e; } }
 				}
 			}
 			const ms = (performance.now() - start).toFixed(2);
-			if (err) {
+			if (failed) {
 				stats.failed++;
 				const msg = err instanceof Error ? (err.stack || err.message) : String(err);
 				proc.stdout.write(`${indent}✖ ${node.name} (${ms}ms)\n${indent}  ${msg.replace(/\n/g, `\n${indent}  `)}\n`);
-			} else if (node.opts.skip) {
+				return false;
+			}
+			if (node.opts.skip) {
 				stats.skipped++;
 				proc.stdout.write(`${indent}- ${node.name} (${ms}ms) # SKIP\n`);
-			} else if (node.opts.todo) {
+				return true;
+			}
+			if (node.opts.todo) {
 				stats.todo++;
 				proc.stdout.write(`${indent}- ${node.name} (${ms}ms) # TODO\n`);
-			} else {
-				stats.passed++;
-				proc.stdout.write(`${indent}✔ ${node.name} (${ms}ms)\n`);
+				return true;
 			}
+			stats.passed++;
+			proc.stdout.write(`${indent}✔ ${node.name} (${ms}ms)\n`);
+			return true;
 		}
 
 		try {
@@ -453,7 +517,7 @@ export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}
 		return stats;
 	}
 
-	const mod = {
+	const mod = Object.assign(testFn, {
 		test: testFn,
 		it: testFn,
 		describe: describeFn,
@@ -464,9 +528,9 @@ export function createTestModule(proc: NodeProcess, runOpts: TestRunOptions = {}
 		afterEach,
 		mock: globalMock,
 		run: () => runRegisteredTests(),
-		_hasPending: () => !flushed && registeredCount > 0 && root.children.length > 0,
+		_hasPending: () => !flushed && (pendingDescribes.length > 0 || (registeredCount > 0 && root.children.length > 0)),
 		_flush: (label?: string) => runRegisteredTests(label),
 		default: testFn,
-	};
+	});
 	return mod;
 }

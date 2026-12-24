@@ -822,6 +822,30 @@ export function createFsModules(sys: SyscallClient, loop: EventLoop) {
 	const realpathCb = Object.assign(wrapCb(realpathSync), { native: wrapCb(realpathSync) });
 	(realpathSync as unknown as { native: typeof realpathSync }).native = realpathSync;
 
+	const fdReadQueues = new Map<number, Array<() => void>>();
+
+	function enqueueStreamRead(fd: number, run: (done: () => void) => void): void {
+		let q = fdReadQueues.get(fd);
+		if (!q) {
+			q = [];
+			fdReadQueues.set(fd, q);
+		}
+		const step = () => {
+			run(() => {
+				const cur = fdReadQueues.get(fd);
+				if (!cur) return;
+				cur.shift();
+				if (cur.length === 0) {
+					fdReadQueues.delete(fd);
+				} else {
+					queueMicrotask(cur[0]!);
+				}
+			});
+		};
+		q.push(step);
+		if (q.length === 1) queueMicrotask(step);
+	}
+
 	const fs = {
 		constants: FS_CONSTANTS,
 		Stats,
@@ -876,29 +900,39 @@ export function createFsModules(sys: SyscallClient, loop: EventLoop) {
 			if (isStreamFd) {
 				// Non-blocking epoll-backed async read for pipes/sockets/TTYs (critical for
 				// Go-WASM / esbuild --service reading stdin via fs.read(0, ...) while timers run).
+				// Queued per fd so concurrent fs.read calls never overwrite each other's epoll callback.
 				const fl = sys.fcntl(fd, 3 /* F_GETFL */, 0);
 				if (fl.err === 0 && (fl.res & O_NONBLOCK) === 0) sys.fcntl(fd, 4 /* F_SETFL */, fl.res | O_NONBLOCK);
-				const tryRead = () => {
-					const r = sys.read(fd, len);
-					if (r.err === 11) { // EAGAIN
-						loop.watchFd(fd, EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR | EPOLLONESHOT, () => {
-							loop.unwatchFd(fd);
-							tryRead();
-						});
-						return;
-					}
-					if (r.err) {
-						finishRead(makeErrnoError(r.err, "read"));
-						return;
-					}
-					buf.set(r.data.subarray(0, Math.min(len, r.data.length)), off);
-					finishRead(null, r.data.length);
-				};
-				queueMicrotask(tryRead);
+				enqueueStreamRead(fd, (done) => {
+					const tryRead = () => {
+						const r = sys.read(fd, len);
+						if (r.err === 11) { // EAGAIN
+							const wErr = loop.watchFd(fd, EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR | EPOLLONESHOT, () => {
+								loop.unwatchFd(fd);
+								tryRead();
+							});
+							if (wErr) {
+								done();
+								finishRead(makeErrnoError(wErr, "read"));
+							}
+							return;
+						}
+						done();
+						if (r.err) {
+							finishRead(makeErrnoError(r.err, "read"));
+							return;
+						}
+						buf.set(r.data.subarray(0, Math.min(len, r.data.length)), off);
+						finishRead(null, r.data.length);
+					};
+					tryRead();
+				});
 			} else {
 				queueMicrotask(() => {
-					try { finishRead(null, readSync(fd, buf, off, len, pos)); }
-					catch (e) { finishRead(e as Error); }
+					let n: number;
+					try { n = readSync(fd, buf, off, len, pos); }
+					catch (e) { finishRead(e as Error); return; }
+					finishRead(null, n);
 				});
 			}
 		},
