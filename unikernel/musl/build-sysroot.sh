@@ -97,14 +97,15 @@ if [ -n "${ZIG:-}" ]; then
 	mkdir -p "$OBJ/zig-rt"
 	cp "$zig_lib/compiler_rt.zig" "$OBJ/zig-rt/"
 	copy_tree "$zig_lib/compiler_rt" "$OBJ/zig-rt/compiler_rt"
-	# LLVM's soft-float comparisons return i32 on wasm64; Zig's, c_long.
+	# LLVM's soft-float comparisons return i32 on wasm64; Zig 0.15 returned c_long
+	# (Zig 0.16+ returns i32 directly and removed the isAARCH64() branch).
 	python3 - "$OBJ/zig-rt/compiler_rt/comparef.zig" <<'PYEOF'
 import sys
 p = sys.argv[1]
 s = open(p).read()
 old = "else if (builtin.cpu.arch.isAARCH64())"
-assert old in s, "could not find isAARCH64() in Zig's comparef.zig"
-open(p, "w").write(s.replace(old, "else if (builtin.cpu.arch.isAARCH64() or builtin.cpu.arch == .wasm64)", 1))
+if old in s:
+    open(p, "w").write(s.replace(old, "else if (builtin.cpu.arch.isAARCH64() or builtin.cpu.arch == .wasm64)", 1))
 PYEOF
 	ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$OBJ/zig-cache}" \
 	ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$OBJ/zig-local}" \
