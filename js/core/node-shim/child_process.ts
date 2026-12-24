@@ -4,7 +4,7 @@
 // posix_spawnp / pipe2 / waitpid / SIGCHLD / kill.
 
 import {
-	EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EPOLLRDHUP, NUM_TO_SIG, SIG_NUM,
+	EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EPOLLRDHUP, NUM_TO_SIG, O_NONBLOCK, SIG_NUM,
 } from "../js-protocol.ts";
 import { ShimBuffer, type BufferEncoding } from "./buffer.ts";
 import { makeErrnoError } from "./errors.ts";
@@ -63,21 +63,40 @@ function parseWaitStatus(status: number): { exitCode: number | null; signalCode:
 	return { exitCode: null, signalCode: NUM_TO_SIG[sig] ?? `SIG${sig}` };
 }
 
-function parseStdioOption(stdio: unknown): [number, number, number] {
+function parseStdioOption(stdio: unknown): { fds: [number, number, number]; error?: number } {
+	let error: number | undefined;
 	const mapOne = (v: unknown): number => {
 		if (v === "inherit") return -1;
 		if (v === "ignore") return -3;
+		if (v === "pipe" || v === "overlapped" || v === "ipc" || v === undefined || v === null) return -2;
 		if (typeof v === "number") return v;
+		if (typeof v === "object") {
+			const obj = v as { fd?: unknown; _handle?: { fd?: unknown } | null };
+			if (typeof obj.fd === "number" && obj.fd >= 0) return obj.fd;
+			if (obj._handle && typeof obj._handle.fd === "number" && obj._handle.fd >= 0) return obj._handle.fd;
+			error = 9; // EBADF (closed or non-fd stream/socket)
+			return -1;
+		}
 		return -2; // "pipe"
 	};
 	if (typeof stdio === "string") {
 		const m = mapOne(stdio);
-		return [m, m, m];
+		return { fds: [m, m, m], error };
 	}
 	if (Array.isArray(stdio)) {
-		return [mapOne(stdio[0]), mapOne(stdio[1]), mapOne(stdio[2])];
+		return { fds: [mapOne(stdio[0]), mapOne(stdio[1]), mapOne(stdio[2])], error };
 	}
-	return [-2, -2, -2];
+	return { fds: [-2, -2, -2] };
+}
+
+function makeInheritedStdioBlocking(sys: SyscallClient, stdio: [number, number, number]): void {
+	for (const fd of stdio) {
+		if (fd < 0) continue;
+		const fl = sys.fcntl(fd, 3 /* F_GETFL */);
+		if (!fl.err && (fl.res & O_NONBLOCK)) {
+			sys.fcntl(fd, 4 /* F_SETFL */, fl.res & ~O_NONBLOCK);
+		}
+	}
 }
 
 function envToList(env: Record<string, string | undefined>): string[] {
@@ -267,7 +286,13 @@ export function createChildProcessModule(
 				exe = sh;
 				argv = [sh, "-c", cmdStr];
 			}
-			const stdio = parseStdioOption(opts.stdio);
+			const parsedStdio = parseStdioOption(opts.stdio);
+			if (parsedStdio.error) {
+				const errCode = parsedStdio.error;
+				queueMicrotask(() => this.emit("error", makeErrnoError(errCode, "spawn", exe)));
+				return;
+			}
+			const stdio = parsedStdio.fds;
 			const wantIpc = Boolean(opts._ipc || hasIpcStdio(opts.stdio)) && Boolean(netMod);
 			const envMap: Record<string, string | undefined> = opts.env ? { ...opts.env } : { ...proc.env };
 
@@ -399,6 +424,7 @@ export function createChildProcessModule(
 			}
 
 			const env = envToList(envMap);
+			makeInheritedStdioBlocking(sys, stdio);
 
 			const sp = sys.procSpawn({
 				exe,
@@ -581,8 +607,14 @@ export function createChildProcessModule(
 			exe = sh;
 			argv = [sh, "-c", cmdStr];
 		}
-		const stdio = parseStdioOption(opts.stdio);
+		const parsedStdio = parseStdioOption(opts.stdio);
+		if (parsedStdio.error) {
+			const error = makeErrnoError(parsedStdio.error, "spawnSync", exe);
+			return { pid: 0, output: [null, null, null], stdout: null, stderr: null, status: null, signal: null, error };
+		}
+		const stdio = parsedStdio.fds;
 		const env = opts.env ? envToList(opts.env) : envToList(proc.env);
+		makeInheritedStdioBlocking(sys, stdio);
 		const sp = sys.procSpawn({
 			exe,
 			argv,

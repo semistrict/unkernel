@@ -54,6 +54,9 @@ StreamCtor.prototype.pipe = function <T extends Writable>(this: any, dest: T, op
 	}
 	map.set(dest, cleanup);
 	src.on("data", onData);
+	if (typeof src.resume === "function" && src.readableFlowing !== true) {
+		src.resume();
+	}
 	dest.on("drain", onDrain);
 	src.once("end", onEnd);
 	dest.once("close", onClose);
@@ -135,11 +138,19 @@ export class Readable extends Stream {
 				if (this.readableFlowing) {
 					this.#drain();
 				} else if (this.#buffer.length === 0) {
-					queueMicrotask(() => {
-						if (this.readableFlowing !== false && !this.readableEnded && this.listenerCount("end") > 0) {
-							this.#finishEnd();
-						}
-					});
+					if (this.listenerCount("readable") > 0) {
+						queueMicrotask(() => {
+							if (!this.destroyed && !this.readableEnded) {
+								this.emit("readable");
+							}
+						});
+					} else {
+						queueMicrotask(() => {
+							if (this.readableFlowing !== false && !this.readableEnded && this.listenerCount("end") > 0) {
+								this.#finishEnd();
+							}
+						});
+					}
 				}
 			}
 			return false;
@@ -163,6 +174,13 @@ export class Readable extends Stream {
 	}
 
 	read(size?: number): ShimBuffer | string | null {
+		if (size === 0) {
+			if (this.#buffer.length === 0 && !this.#pushedEnd && !this.#reading) {
+				this.#reading = true;
+				try { this._read(16384); } finally { this.#reading = false; }
+			}
+			return null;
+		}
 		if (this.#buffer.length === 0 && !this.#pushedEnd && !this.#reading) {
 			this.#reading = true;
 			try { this._read(size ?? 16384); } finally { this.#reading = false; }
@@ -189,9 +207,62 @@ export class Readable extends Stream {
 			if (this.#pushedEnd && !this.readableEnded) queueMicrotask(() => this.#finishEnd());
 			return b;
 		}
-		const c = this.#buffer.shift()!;
+		if (this.#objectMode) {
+			const c = this.#buffer.shift()!;
+			if (this.#pushedEnd && this.#buffer.length === 0 && !this.readableEnded) queueMicrotask(() => this.#finishEnd());
+			return c;
+		}
+		const total = this.readableLength;
+		if (total < size && !this.#pushedEnd) {
+			return null;
+		}
+		const want = Math.min(size, total);
+		const first = this.#buffer[0];
+		if (typeof first === "string") {
+			let out = "";
+			let rem = want;
+			while (rem > 0 && this.#buffer.length > 0) {
+				const head = this.#buffer[0] as string;
+				if (head.length <= rem) {
+					out += head;
+					rem -= head.length;
+					this.#buffer.shift();
+				} else {
+					out += head.slice(0, rem);
+					this.#buffer[0] = head.slice(rem);
+					rem = 0;
+				}
+			}
+			if (this.#pushedEnd && this.#buffer.length === 0 && !this.readableEnded) queueMicrotask(() => this.#finishEnd());
+			return out;
+		}
+		if (first instanceof Uint8Array && first.length === want) {
+			const c = this.#buffer.shift()! as ShimBuffer;
+			if (this.#pushedEnd && this.#buffer.length === 0 && !this.readableEnded) queueMicrotask(() => this.#finishEnd());
+			return c;
+		}
+		if (first instanceof Uint8Array && first.length > want) {
+			const out = ShimBuffer.from(first.subarray(0, want));
+			this.#buffer[0] = ShimBuffer.from(first.subarray(want));
+			return out;
+		}
+		const parts: Uint8Array[] = [];
+		let rem = want;
+		while (rem > 0 && this.#buffer.length > 0) {
+			const head = this.#buffer[0] as Uint8Array;
+			if (head.length <= rem) {
+				parts.push(head);
+				rem -= head.length;
+				this.#buffer.shift();
+			} else {
+				parts.push(head.subarray(0, rem));
+				this.#buffer[0] = ShimBuffer.from(head.subarray(rem));
+				rem = 0;
+			}
+		}
+		const out = ShimBuffer.concat(parts, want);
 		if (this.#pushedEnd && this.#buffer.length === 0 && !this.readableEnded) queueMicrotask(() => this.#finishEnd());
-		return c;
+		return out;
 	}
 
 	#finishEnd(): void {
@@ -241,6 +312,24 @@ export class Readable extends Stream {
 		super.on(event, listener);
 		if (event === "data" && this.readableFlowing !== false) {
 			this.resume();
+		} else if (event === "readable") {
+			this.readableFlowing = false;
+			if (this.#buffer.length > 0 || (this.#pushedEnd && !this.readableEnded)) {
+				queueMicrotask(() => {
+					if (!this.destroyed && this.listenerCount("readable") > 0) {
+						this.emit("readable");
+					}
+				});
+			}
+		}
+		return this;
+	}
+
+	override removeListener(event: string | symbol, listener: (...args: any[]) => void): this {
+		super.removeListener(event, listener);
+		if (event === "readable" && this.listenerCount("readable") === 0 && this.readableFlowing === false) {
+			if (this.listenerCount("data") > 0) this.resume();
+			else this.readableFlowing = null;
 		}
 		return this;
 	}
@@ -572,7 +661,14 @@ export class Transform extends Duplex {
 export class PassThrough extends Transform {}
 
 export function finished(stream: Stream, optsOrCb: unknown, maybeCb?: (err?: Error | null) => void): () => void {
+	const opts = (typeof optsOrCb === "object" && optsOrCb !== null ? optsOrCb : {}) as {
+		readable?: boolean;
+		writable?: boolean;
+	};
 	const cb = typeof optsOrCb === "function" ? (optsOrCb as (err?: Error | null) => void) : maybeCb!;
+	const s = stream as unknown as Record<string, unknown>;
+	const watchReadable = opts.readable !== false && ("readable" in s || "readableEnded" in s);
+	const watchWritable = opts.writable !== false && ("writable" in s || "writableFinished" in s);
 	let settled = false;
 	const done = (err?: Error | null) => {
 		if (settled) return;
@@ -580,8 +676,13 @@ export function finished(stream: Stream, optsOrCb: unknown, maybeCb?: (err?: Err
 		cleanup();
 		cb(err);
 	};
-	const onEnd = () => done();
-	const onFinish = () => done();
+	const checkDone = () => {
+		const rDone = !watchReadable || Boolean(s.readableEnded);
+		const wDone = !watchWritable || Boolean(s.writableFinished);
+		if (rDone && wDone) done();
+	};
+	const onEnd = () => { if (watchReadable) checkDone(); };
+	const onFinish = () => { if (watchWritable) checkDone(); };
 	const onClose = () => done();
 	const onError = (e: Error) => done(e);
 	const cleanup = () => {
@@ -590,8 +691,12 @@ export function finished(stream: Stream, optsOrCb: unknown, maybeCb?: (err?: Err
 		stream.off("close", onClose);
 		stream.off("error", onError);
 	};
-	stream.once("end", onEnd);
-	stream.once("finish", onFinish);
+	if (s.destroyed || ((!watchReadable || s.readableEnded) && (!watchWritable || s.writableFinished))) {
+		queueMicrotask(() => done());
+		return cleanup;
+	}
+	if (watchReadable) stream.on("end", onEnd);
+	if (watchWritable) stream.on("finish", onFinish);
 	stream.once("close", onClose);
 	stream.once("error", onError);
 	return cleanup;

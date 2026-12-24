@@ -4,6 +4,7 @@
 // dns, querystring, assert, string_decoder, worker_threads, perf_hooks,
 // diagnostics_channel, async_hooks, console.
 
+import { ERRNO_MAP } from "../js-protocol.ts";
 import { ShimBuffer, type BufferEncoding } from "./buffer.ts";
 import { checkErr, makeErrnoError } from "./errors.ts";
 import { EventEmitter } from "./events.ts";
@@ -370,6 +371,7 @@ export function createUtilModule(proc?: NodeProcess) {
 		TextEncoder,
 		TextDecoder,
 		stripVTControlCharacters: (s: string) => s.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, ""),
+		getSystemErrorName: (errno: number) => ERRNO_MAP[Math.abs(errno)]?.[0] ?? `Unknown system error ${errno}`,
 		default: undefined as unknown,
 	};
 	mod.default = mod;

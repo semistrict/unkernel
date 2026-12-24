@@ -499,4 +499,85 @@ EOF
 		assert.match(mod.stdout, /LOADER_RACE_OK/);
 		assert.match(mod.stdout, /pass 1/);
 	});
+
+	it("supports proxy-process socket stdio inheritance, _handle.setBlocking, sized read(), and half-closed finished()", async () => {
+		const res = await sh(`node -e '
+			const assert = require("node:assert/strict");
+			const net = require("node:net");
+			const fs = require("node:fs");
+			const util = require("node:util");
+			const { spawn } = require("node:child_process");
+			const { Readable, PassThrough, finished } = require("node:stream");
+
+			// 1. Sized Readable.read(n) slices chunks cleanly and waits until n bytes exist
+			const r = new Readable();
+			r.push(Buffer.from("0123456789"));
+			assert.equal(r.read(24), null);
+			r.push(Buffer.from("abcdefghijklmnopEXTRA"));
+			assert.equal(r.read(24).toString(), "0123456789abcdefghijklmn");
+			assert.equal(r.read().toString(), "opEXTRA");
+			assert.equal(util.getSystemErrorName(-9), "EBADF");
+
+			// 2. finished() honors { readable: true, writable: false } on Duplex
+			const pt = new PassThrough();
+			let finishedCalled = false;
+			finished(pt, { readable: true, writable: false }, () => { finishedCalled = true; });
+			pt.write("hello");
+			assert.equal(finishedCalled, false);
+			pt.on("data", () => {});
+			pt.end();
+
+			// 2b. 0-byte PassThrough with "readable" listener emits "readable" on push(null)
+			const ptEmpty = new PassThrough();
+			let emptyReadableFired = false;
+			ptEmpty.on("readable", () => {
+				emptyReadableFired = true;
+				ptEmpty.read();
+			});
+			assert.equal(ptEmpty.read(), null);
+			ptEmpty.end();
+			setTimeout(() => {
+				assert.equal(emptyReadableFired, true);
+				assert.equal(ptEmpty.readableEnded, true);
+			}, 20);
+
+			// 3. Unix socket passed as child stdio (Effect NodeChildProcessSpawner proxy pattern)
+			const sockPath = "/tmp/jswork/proxy-stdio.sock";
+			try { fs.unlinkSync(sockPath); } catch {}
+			const srv = net.createServer((srvSock) => {
+				const onReadable = () => {
+					const hdr = srvSock.read(24);
+					if (!hdr) return;
+					srvSock.off("readable", onReadable);
+					assert.equal(hdr.length, 24);
+					assert.equal(hdr.toString("utf8"), "HDR_01234567890123456789");
+					const chunks = [];
+					srvSock.on("data", (c) => chunks.push(c));
+					srvSock.on("end", () => {
+						const body = Buffer.concat(chunks).toString("utf8").trim();
+						assert.equal(body, "SOCKET_STDIO_OK");
+						srv.close();
+						try { fs.unlinkSync(sockPath); } catch {}
+						console.log("PROXY_STDIO_PASS");
+					});
+				};
+				srvSock.on("readable", onReadable);
+			});
+			srv.listen(sockPath, () => {
+				const cli = net.connect(sockPath);
+				cli.pause();
+				cli.once("connect", () => {
+					cli.write("HDR_01234567890123456789", (err) => {
+						assert.ifError(err);
+						assert.equal(cli._handle.setBlocking(true), 0);
+						const child = spawn("/bin/sh", ["-c", "echo SOCKET_STDIO_OK"], { stdio: ["ignore", cli, "ignore"] });
+						cli.destroy();
+						child.on("error", (e) => { throw e; });
+					});
+				});
+			});
+		'`);
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.equal(res.stdout.trim(), "PROXY_STDIO_PASS");
+	});
 });

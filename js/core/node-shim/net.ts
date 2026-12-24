@@ -71,6 +71,26 @@ export function createNetModule(sys: SyscallClient, loop: EventLoop): Record<str
 		#refd = false;
 		#eof = false;
 		#paused = false;
+		#handleObj: { readonly fd: number; setBlocking(blocking: boolean): number } | null = null;
+
+		get _handle(): { readonly fd: number; setBlocking(blocking: boolean): number } | null {
+			if (this.fd < 0 || this.destroyed) return null;
+			if (!this.#handleObj) {
+				const self = this;
+				this.#handleObj = {
+					get fd() { return self.fd; },
+					setBlocking(blocking: boolean): number {
+						if (self.fd < 0 || self.destroyed) return -9; // -EBADF
+						const fl = sys.fcntl(self.fd, 3 /* F_GETFL */);
+						if (fl.err) return -fl.err;
+						const next = blocking ? (fl.res & ~O_NONBLOCK) : (fl.res | O_NONBLOCK);
+						const st = sys.fcntl(self.fd, 4 /* F_SETFL */, next);
+						return st.err ? -st.err : 0;
+					},
+				};
+			}
+			return this.#handleObj;
+		}
 
 		constructor(opts?: { fd?: number; allowHalfOpen?: boolean; peer?: SockAddrInfo }) {
 			super();
@@ -286,7 +306,23 @@ export function createNetModule(sys: SyscallClient, loop: EventLoop): Record<str
 
 			if (!this.destroyed) {
 				if (this.#eof && this.writableEnded && this.#writeQueue.length === 0) {
-					this.destroy();
+					if (this.readableEnded) {
+						this.destroy();
+					} else {
+						// Close kernel fd now that both sides finished, but keep
+						// buffered unread chunks deliverable until "end" is emitted.
+						if (this.fd >= 0) {
+							const fd = this.fd;
+							this.fd = -1;
+							this.#watching = false;
+							loop.unwatchFd(fd);
+							sys.close(fd);
+							this.unref();
+						}
+						this.once("end", () => {
+							if (!this.destroyed) this.destroy();
+						});
+					}
 				} else {
 					this.#rearm();
 				}
@@ -341,7 +377,7 @@ export function createNetModule(sys: SyscallClient, loop: EventLoop): Record<str
 			this.#wantOut = false;
 			if (this.writableEnded && this.#writeQueue.length === 0 && this.fd >= 0 && !this.destroyed) {
 				sys.sockShutdown(this.fd, 1 /* SHUT_WR */);
-				if (this.#eof) this.destroy();
+				if (this.#eof && this.readableEnded) this.destroy();
 			} else {
 				this.emit("drain");
 			}
@@ -349,6 +385,7 @@ export function createNetModule(sys: SyscallClient, loop: EventLoop): Record<str
 
 		override pause(): this {
 			this.#paused = true;
+			this.#rearm();
 			return super.pause();
 		}
 
