@@ -56,6 +56,10 @@ export interface NodeProcess extends EventEmitter {
 	config: Record<string, unknown>;
 	features: Record<string, boolean>;
 	title: string;
+	connected?: boolean;
+	channel?: { ref(): void; unref(): void };
+	send?: (msg: unknown, sendHandle?: unknown, options?: unknown, cb?: (err: Error | null) => void) => boolean;
+	disconnect?: () => void;
 }
 
 const F_GETFL = 3;
@@ -304,6 +308,7 @@ export function createProcess(
 		v8: "12.4.254.21",
 		uv: "1.49.2",
 		zlib: "1.3.1",
+		webcontainer: "1.0.0",
 		openssl: "3.0.15",
 		modules: "127",
 		kwjs: "1.0.0",

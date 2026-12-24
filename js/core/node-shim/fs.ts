@@ -4,7 +4,7 @@
 // syscalls (including real Linux `inotify` for `fs.watch()`).
 
 import {
-	AT_FDCWD, AT_SYMLINK_NOFOLLOW, EPOLLIN, EPOLLONESHOT,
+	AT_FDCWD, AT_SYMLINK_NOFOLLOW, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EPOLLRDHUP,
 	O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY,
 } from "../js-protocol.ts";
 import { ShimBuffer, type BufferEncoding } from "./buffer.ts";
@@ -865,11 +865,42 @@ export function createFsModules(sys: SyscallClient, loop: EventLoop) {
 				len = buf.length;
 			}
 			loop.beginAsync();
-			queueMicrotask(() => {
-				try { cb(null, readSync(fd, buf, off, len, pos), buf); }
-				catch (e) { cb(e as Error); }
-				finally { loop.endAsync(); }
-			});
+			const finishRead = (err: Error | null, n?: number) => {
+				loop.endAsync();
+				if (err) cb(err);
+				else cb(null, n, buf);
+			};
+			const st = pos === null ? sys.fstat(fd) : null;
+			const ftype = st && st.err === 0 && st.stat ? (st.stat.mode & 0o170000) : 0o100000;
+			const isStreamFd = pos === null && (ftype === 0o010000 || ftype === 0o140000 || ftype === 0o020000);
+			if (isStreamFd) {
+				// Non-blocking epoll-backed async read for pipes/sockets/TTYs (critical for
+				// Go-WASM / esbuild --service reading stdin via fs.read(0, ...) while timers run).
+				const fl = sys.fcntl(fd, 3 /* F_GETFL */, 0);
+				if (fl.err === 0 && (fl.res & O_NONBLOCK) === 0) sys.fcntl(fd, 4 /* F_SETFL */, fl.res | O_NONBLOCK);
+				const tryRead = () => {
+					const r = sys.read(fd, len);
+					if (r.err === 11) { // EAGAIN
+						loop.watchFd(fd, EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR | EPOLLONESHOT, () => {
+							loop.unwatchFd(fd);
+							tryRead();
+						});
+						return;
+					}
+					if (r.err) {
+						finishRead(makeErrnoError(r.err, "read"));
+						return;
+					}
+					buf.set(r.data.subarray(0, Math.min(len, r.data.length)), off);
+					finishRead(null, r.data.length);
+				};
+				queueMicrotask(tryRead);
+			} else {
+				queueMicrotask(() => {
+					try { finishRead(null, readSync(fd, buf, off, len, pos)); }
+					catch (e) { finishRead(e as Error); }
+				});
+			}
 		},
 		writeSync, write: (fd: number, data: Uint8Array | string, ...rest: any[]) => {
 			const cb = rest.pop() as (e: Error | null, n?: number, d?: unknown) => void;

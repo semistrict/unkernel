@@ -526,7 +526,8 @@ export function hasStaticEsmSyntax(src: string): boolean {
  *   - `__import_meta__` for `import.meta`
  *   - `__esm_def__(mod)`, `__esm_star__(dst, src)`, `__esm_reexport__(dst, src, pairs)`
  */
-export function transformEsmSource(src: string): string {
+export function transformEsmSource(src: string, dynamicImportOnly = false): string {
+	if (dynamicImportOnly && !src.includes("import")) return src;
 	const len = src.length;
 	const edits: Edit[] = [];
 	const hoistedGetters: Array<[string, string]> = [];
@@ -633,7 +634,7 @@ export function transformEsmSource(src: string): string {
 				// `import` (any depth for import.meta / import(), top-level for static import)
 				if (c === 105 && src.startsWith("import", start)) {
 					const t1 = readOneTok(src, i);
-					if (t1 && t1.value === ".") {
+					if (!dynamicImportOnly && t1 && t1.value === ".") {
 						const t2 = readOneTok(src, t1.end);
 						if (t2 && t2.kind === 0 && t2.value === "meta") {
 							edits.push({ start, end: t2.end, text: "__import_meta__" });
@@ -647,7 +648,7 @@ export function transformEsmSource(src: string): string {
 						}
 						prev = PREV_EXPR_END;
 						continue;
-					} else if (depth === 0 && t1) {
+					} else if (!dynamicImportOnly && depth === 0 && t1) {
 						// Side-effect: import "spec"
 						if (t1.kind === 1) {
 							const spec = unquoteStr(t1.value);
@@ -720,7 +721,7 @@ export function transformEsmSource(src: string): string {
 							}
 						}
 					}
-				} else if (depth === 0 && c === 101 && src.startsWith("export", start)) {
+				} else if (!dynamicImportOnly && depth === 0 && c === 101 && src.startsWith("export", start)) {
 					// Top-level `export`
 					const t1 = readOneTok(src, i);
 					if (t1) {

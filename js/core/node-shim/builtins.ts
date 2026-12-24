@@ -95,7 +95,9 @@ export function createUtilModule() {
 		}
 	}
 
-	function format(f: unknown, ...args: unknown[]): string {
+	function format(...all: unknown[]): string {
+		if (all.length === 0) return "";
+		const [f, ...args] = all;
 		if (typeof f !== "string") {
 			return [f, ...args].map((a) => (typeof a === "string" ? a : inspect(a))).join(" ");
 		}
@@ -233,6 +235,126 @@ export function createUtilModule() {
 		return true;
 	}
 
+	function parseArgs(config: {
+		args?: string[];
+		options?: Record<string, { type: "boolean" | "string"; short?: string; multiple?: boolean; default?: boolean | string | string[] | boolean[] }>;
+		strict?: boolean;
+		allowPositionals?: boolean;
+		allowNegative?: boolean;
+		tokens?: boolean;
+	} = {}) {
+		const args = config.args ?? [];
+		const options = config.options ?? {};
+		const strict = config.strict ?? true;
+		const allowPositionals = config.allowPositionals ?? !strict;
+		const allowNegative = config.allowNegative ?? false;
+		const shortMap = new Map<string, string>();
+		for (const [longName, spec] of Object.entries(options)) {
+			if (spec.short) shortMap.set(spec.short, longName);
+		}
+		const values: Record<string, unknown> = Object.create(null);
+		for (const [longName, spec] of Object.entries(options)) {
+			if (spec.default !== undefined) values[longName] = spec.default;
+		}
+		const positionals: string[] = [];
+		const tokens: Array<Record<string, unknown>> = [];
+		let afterDashDash = false;
+		const setVal = (name: string, val: unknown, multiple: boolean) => {
+			if (multiple) {
+				if (!Array.isArray(values[name])) values[name] = [];
+				(values[name] as unknown[]).push(val);
+			} else {
+				values[name] = val;
+			}
+		};
+		for (let i = 0; i < args.length; i++) {
+			const raw = args[i]!;
+			if (afterDashDash) {
+				positionals.push(raw);
+				tokens.push({ kind: "positional", index: i, value: raw });
+				continue;
+			}
+			if (raw === "--") {
+				afterDashDash = true;
+				tokens.push({ kind: "option-terminator", index: i });
+				continue;
+			}
+			if (raw.startsWith("--")) {
+				const eq = raw.indexOf("=");
+				const rawName = eq >= 0 ? raw.slice(2, eq) : raw.slice(2);
+				const inlineVal = eq >= 0 ? raw.slice(eq + 1) : undefined;
+				let name = rawName;
+				let negated = false;
+				if (!(name in options) && allowNegative && name.startsWith("no-") && name.slice(3) in options && options[name.slice(3)]?.type === "boolean") {
+					name = name.slice(3);
+					negated = true;
+				}
+				const spec = options[name];
+				if (!spec) {
+					if (strict) throw new TypeError(`Unknown option '--${rawName}'`);
+					setVal(name, inlineVal ?? true, false);
+					tokens.push({ kind: "option", name, rawName: `--${rawName}`, index: i, value: inlineVal, inlineValue: eq >= 0 });
+					continue;
+				}
+				if (spec.type === "boolean") {
+					const val = !negated;
+					setVal(name, val, Boolean(spec.multiple));
+					tokens.push({ kind: "option", name, rawName: `--${rawName}`, index: i, value: undefined, inlineValue: undefined });
+				} else {
+					const val = inlineVal !== undefined ? inlineVal : args[++i];
+					if (val === undefined && strict) throw new TypeError(`Option '--${name}' argument missing`);
+					setVal(name, val ?? "", Boolean(spec.multiple));
+					tokens.push({ kind: "option", name, rawName: `--${rawName}`, index: i, value: val, inlineValue: eq >= 0 });
+				}
+				continue;
+			}
+			if (raw.startsWith("-") && raw.length > 1) {
+				const chars = raw.slice(1);
+				for (let j = 0; j < chars.length; j++) {
+					const ch = chars[j]!;
+					const name = shortMap.get(ch);
+					const spec = name ? options[name] : undefined;
+					if (!spec || !name) {
+						if (strict) throw new TypeError(`Unknown option '-${ch}'`);
+						setVal(ch, true, false);
+						continue;
+					}
+					if (spec.type === "boolean") {
+						setVal(name, true, Boolean(spec.multiple));
+						tokens.push({ kind: "option", name, rawName: `-${ch}`, index: i, value: undefined, inlineValue: undefined });
+					} else {
+						const rest = chars.slice(j + 1);
+						const val = rest.length > 0 ? rest : args[++i];
+						if (val === undefined && strict) throw new TypeError(`Option '-${ch}' argument missing`);
+						setVal(name, val ?? "", Boolean(spec.multiple));
+						tokens.push({ kind: "option", name, rawName: `-${ch}`, index: i, value: val, inlineValue: rest.length > 0 });
+						break;
+					}
+				}
+				continue;
+			}
+			if (!allowPositionals) throw new TypeError(`Unexpected argument '${raw}'`);
+			positionals.push(raw);
+			tokens.push({ kind: "positional", index: i, value: raw });
+		}
+		return config.tokens ? { values, positionals, tokens } : { values, positionals };
+	}
+
+	const STYLE_CODES: Record<string, [number, number]> = {
+		reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24],
+		black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39],
+		magenta: [35, 39], cyan: [36, 39], white: [37, 39], gray: [90, 39], grey: [90, 39],
+	};
+	function styleText(formatSpec: string | string[], text: string): string {
+		const fmts = Array.isArray(formatSpec) ? formatSpec : [formatSpec];
+		let out = text;
+		for (let i = fmts.length - 1; i >= 0; i--) {
+			const pair = STYLE_CODES[fmts[i]!];
+			if (pair) out = `\x1b[${pair[0]}m${out}\x1b[${pair[1]}m`;
+		}
+		return out;
+	}
+
 	const mod = {
 		format,
 		inspect,
@@ -240,6 +362,8 @@ export function createUtilModule() {
 		callbackify,
 		inherits,
 		isDeepStrictEqual,
+		parseArgs,
+		styleText,
 		deprecate: <T extends (...args: any[]) => any>(fn: T, _msg: string) => fn,
 		debuglog: () => () => {},
 		types,
@@ -263,10 +387,22 @@ export function createUrlModule() {
 		const encoded = p.split("/").map((seg) => encodeURIComponent(seg)).join("/");
 		return new URL(`file://${encoded.startsWith("/") ? "" : "/"}${encoded}`);
 	}
-	function parse(urlStr: string) {
+	function parse(urlStr: string, parseQueryString = false) {
+		const parseQuery = (qs: string): Record<string, string | string[]> => {
+			const obj: Record<string, string | string[]> = Object.create(null);
+			if (!qs) return obj;
+			for (const [k, v] of new URLSearchParams(qs)) {
+				const prev = obj[k];
+				if (prev === undefined) obj[k] = v;
+				else if (Array.isArray(prev)) prev.push(v);
+				else obj[k] = [prev, v];
+			}
+			return obj;
+		};
 		try {
 			const u = new URL(urlStr, "http://localhost");
 			const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlStr);
+			const rawQuery = u.search ? u.search.slice(1) : "";
 			return {
 				protocol: hasScheme ? u.protocol : null,
 				slashes: hasScheme,
@@ -275,13 +411,13 @@ export function createUrlModule() {
 				port: hasScheme && u.port ? u.port : null,
 				pathname: u.pathname,
 				search: u.search || null,
-				query: u.search ? u.search.slice(1) : null,
+				query: parseQueryString ? parseQuery(rawQuery) : (rawQuery || null),
 				hash: u.hash || null,
 				path: `${u.pathname}${u.search}`,
 				href: hasScheme ? u.href : urlStr,
 			};
 		} catch {
-			return { pathname: urlStr, path: urlStr, href: urlStr };
+			return { pathname: urlStr, path: urlStr, href: urlStr, query: parseQueryString ? Object.create(null) : null };
 		}
 	}
 	const mod = {
@@ -305,6 +441,59 @@ const HASH_ALGS: Record<string, number> = {
 	sha512: 3, "sha-512": 3,
 };
 
+// Pure-JS RFC 1321 MD5 (used by Vite, Rollup, Next.js, PostCSS, Webpack for content hashes).
+const MD5_S = [
+	7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+	5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+	4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+	6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const MD5_K = Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0);
+
+function md5Bytes(input: Uint8Array): Uint8Array {
+	const bitLen = input.length * 8;
+	const paddedLen = (((input.length + 8) >> 6) + 1) << 6;
+	const msg = new Uint8Array(paddedLen);
+	msg.set(input);
+	msg[input.length] = 0x80;
+	const dv = new DataView(msg.buffer);
+	dv.setUint32(paddedLen - 8, bitLen >>> 0, true);
+	dv.setUint32(paddedLen - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
+	let a0 = 0x67452301 >>> 0;
+	let b0 = 0xefcdab89 >>> 0;
+	let c0 = 0x98badcfe >>> 0;
+	let d0 = 0x10325476 >>> 0;
+	const M = new Uint32Array(16);
+	for (let off = 0; off < paddedLen; off += 64) {
+		for (let j = 0; j < 16; j++) M[j] = dv.getUint32(off + j * 4, true);
+		let A = a0, B = b0, C = c0, D = d0;
+		for (let i = 0; i < 64; i++) {
+			let F: number, g: number;
+			if (i < 16) { F = (B & C) | (~B & D); g = i; }
+			else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) & 15; }
+			else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) & 15; }
+			else { F = C ^ (B | ~D); g = (7 * i) & 15; }
+			const tmp = (F + A + MD5_K[i]! + M[g]!) >>> 0;
+			const s = MD5_S[i]!;
+			A = D;
+			D = C;
+			C = B;
+			B = (B + ((tmp << s) | (tmp >>> (32 - s)))) >>> 0;
+		}
+		a0 = (a0 + A) >>> 0;
+		b0 = (b0 + B) >>> 0;
+		c0 = (c0 + C) >>> 0;
+		d0 = (d0 + D) >>> 0;
+	}
+	const out = new Uint8Array(16);
+	const odv = new DataView(out.buffer);
+	odv.setUint32(0, a0, true);
+	odv.setUint32(4, b0, true);
+	odv.setUint32(8, c0, true);
+	odv.setUint32(12, d0, true);
+	return out;
+}
+
 export function createCryptoModule(sys: SyscallClient) {
 	function randomBytes(size: number, cb?: (err: Error | null, buf: ShimBuffer) => void): ShimBuffer | void {
 		const buf = ShimBuffer.alloc(size);
@@ -325,23 +514,46 @@ export function createCryptoModule(sys: SyscallClient) {
 	}
 
 	function createHash(algorithm: string) {
-		const algId = HASH_ALGS[algorithm.toLowerCase()];
-		if (algId === undefined) throw new Error(`Digest method not supported: ${algorithm}`);
+		const norm = algorithm.toLowerCase();
+		const isMd5 = norm === "md5";
+		const algId = HASH_ALGS[norm];
+		if (!isMd5 && algId === undefined) throw new Error(`Digest method not supported: ${algorithm}`);
 		const chunks: Uint8Array[] = [];
 		const h = {
 			update(data: string | Uint8Array, enc?: BufferEncoding) {
 				chunks.push(typeof data === "string" ? ShimBuffer.from(data, enc ?? "utf8") : data);
 				return h;
 			},
+			copy() {
+				const c = createHash(algorithm);
+				for (const ch of chunks) c.update(ch);
+				return c;
+			},
 			digest(encoding?: BufferEncoding): ShimBuffer | string {
 				const all = ShimBuffer.concat(chunks);
-				const r = sys.hostCryptoDigest(algId, all);
-				checkErr(r.err, "crypto.digest");
-				const out = ShimBuffer.from(r.data);
+				let out: ShimBuffer;
+				if (isMd5) {
+					out = ShimBuffer.from(md5Bytes(all));
+				} else {
+					const r = sys.hostCryptoDigest(algId!, all);
+					checkErr(r.err, "crypto.digest");
+					out = ShimBuffer.from(r.data);
+				}
 				return encoding ? out.toString(encoding) : out;
 			},
 		};
 		return h;
+	}
+
+	function hashOneShot(algorithm: string, data: string | ArrayBufferView, outputEncoding?: BufferEncoding | "buffer"): ShimBuffer | string {
+		const h = createHash(algorithm);
+		if (typeof data === "string") {
+			h.update(data, "utf8");
+		} else {
+			h.update(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+		}
+		if (!outputEncoding || outputEncoding === "buffer") return h.digest();
+		return h.digest(outputEncoding);
 	}
 
 	function createHmac(algorithm: string, key: string | Uint8Array) {
@@ -391,6 +603,7 @@ export function createCryptoModule(sys: SyscallClient) {
 		},
 		createHash,
 		createHmac,
+		hash: hashOneShot,
 		timingSafeEqual,
 		getRandomValues: (arr: ArrayBufferView) => crypto.getRandomValues(arr as Uint8Array<ArrayBuffer>),
 		verify: (_alg: string | null, _data: Uint8Array, _key: unknown, _sig: Uint8Array) => false,
@@ -404,7 +617,7 @@ export function createCryptoModule(sys: SyscallClient) {
 		diffieHellman: () => { throw new Error("crypto.diffieHellman is not supported in host-JS shim"); },
 		webcrypto: crypto,
 		subtle: crypto.subtle,
-		getHashes: () => ["sha1", "sha256", "sha384", "sha512"],
+		getHashes: () => ["md5", "sha1", "sha256", "sha384", "sha512"],
 		getCiphers: () => [] as string[],
 		X509Certificate: class X509Certificate {
 			raw: Uint8Array;
@@ -847,6 +1060,8 @@ export function createWorkerThreadsModule(loop: EventLoop, runner?: WorkerSpawnR
 	class ShimMessagePort extends EventEmitter {
 		#peer: ShimMessagePort | null = null;
 		#closed = false;
+		#started = false;
+		#queue: unknown[] = [];
 		#onClose?: () => void;
 
 		_pair(peer: ShimMessagePort, onClose?: () => void): void {
@@ -854,25 +1069,75 @@ export function createWorkerThreadsModule(loop: EventLoop, runner?: WorkerSpawnR
 			this.#onClose = onClose;
 		}
 
-		postMessage(value: unknown, _transferList?: unknown[]): void {
-			if (this.#closed || !this.#peer || this.#peer.#closed) return;
-			const target = this.#peer;
-			queueMicrotask(() => {
-				if (!target.#closed) target.emit("message", value);
-			});
+		_enqueue(value: unknown): void {
+			if (this.#closed) return;
+			if (this.#started) {
+				queueMicrotask(() => {
+					if (!this.#closed) this.emit("message", value);
+				});
+			} else {
+				this.#queue.push(value);
+			}
 		}
 
-		start(): void {}
+		_dequeue(): { message: unknown } | undefined {
+			if (this.#queue.length === 0) return undefined;
+			return { message: this.#queue.shift() };
+		}
+
+		postMessage(value: unknown, _transferList?: unknown[]): void {
+			if (this.#closed || !this.#peer || this.#peer.#closed) return;
+			this.#peer._enqueue(value);
+		}
+
+		override on(event: string | symbol, fn: (...args: any[]) => void): this {
+			super.on(event, fn);
+			if (event === "message") this.start();
+			return this;
+		}
+
+		override addListener(event: string | symbol, fn: (...args: any[]) => void): this {
+			return this.on(event, fn);
+		}
+
+		override once(event: string | symbol, fn: (...args: any[]) => void): this {
+			super.once(event, fn);
+			if (event === "message") this.start();
+			return this;
+		}
+
+		start(): void {
+			if (this.#started || this.#closed) return;
+			this.#started = true;
+			if (this.#queue.length > 0) {
+				const pending = this.#queue.splice(0, this.#queue.length);
+				queueMicrotask(() => {
+					for (const msg of pending) {
+						if (this.#closed) break;
+						this.emit("message", msg);
+					}
+				});
+			}
+		}
 
 		close(): void {
 			if (this.#closed) return;
 			this.#closed = true;
+			this.#queue.length = 0;
 			this.emit("close");
 			this.#onClose?.();
 		}
 
 		ref(): this { return this; }
 		unref(): this { return this; }
+	}
+
+	function receiveMessageOnPort(port: ShimMessagePort): { message: unknown } | undefined {
+		return port && typeof port._dequeue === "function" ? port._dequeue() : undefined;
+	}
+
+	function moveMessagePortToContext(port: ShimMessagePort): ShimMessagePort {
+		return port;
 	}
 
 	class ShimMessageChannel {
@@ -915,10 +1180,18 @@ export function createWorkerThreadsModule(loop: EventLoop, runner?: WorkerSpawnR
 				threadId: this.threadId,
 				parentPort: this.#childSide,
 				workerData: options.workerData,
+				SHARE_ENV: Symbol.for("nodejs.worker_threads.SHARE_ENV"),
 				MessageChannel: ShimMessageChannel,
 				MessagePort: ShimMessagePort,
 				BroadcastChannel: globalThis.BroadcastChannel,
 				Worker: ShimWorker,
+				moveMessagePortToContext,
+				receiveMessageOnPort,
+				getEnvironmentData: (key: unknown) => envData.get(key),
+				setEnvironmentData: (key: unknown, val: unknown) => {
+					if (val === undefined) envData.delete(key);
+					else envData.set(key, val);
+				},
 			};
 			childMod.default = childMod;
 
@@ -990,8 +1263,8 @@ export function createWorkerThreadsModule(loop: EventLoop, runner?: WorkerSpawnR
 			if (val === undefined) envData.delete(key);
 			else envData.set(key, val);
 		},
-		moveMessagePortToContext: (port: unknown) => port,
-		receiveMessageOnPort: () => undefined,
+		moveMessagePortToContext,
+		receiveMessageOnPort,
 		default: undefined as unknown,
 	};
 	mod.default = mod;
@@ -1448,8 +1721,118 @@ export function createMiscNodeModules(netMod: any): { v8: Record<string, any>; v
 		}),
 		getHeapSpaceStatistics: () => [],
 		setFlagsFromString: () => {},
-		serialize: (v: unknown) => ShimBuffer.from(JSON.stringify(v), "utf8"),
-		deserialize: (b: Uint8Array) => JSON.parse(utf8Dec.decode(b)),
+		serialize: (root: unknown): ShimBuffer => {
+			// Graph-preserving structured-clone codec supporting cycles, Error, Map, Set,
+			// Date, RegExp, Uint8Array/Buffer, ArrayBuffer, BigInt, undefined, NaN, Infinity.
+			const seen = new Map<object, number>();
+			const nodes: unknown[] = [];
+			const enc = (v: unknown): unknown => {
+				if (v === null) return null;
+				if (v === undefined) return { $t: "u" };
+				if (typeof v === "boolean" || typeof v === "string") return v;
+				if (typeof v === "number") {
+					if (Number.isNaN(v)) return { $t: "n", v: "NaN" };
+					if (v === Infinity) return { $t: "n", v: "Inf" };
+					if (v === -Infinity) return { $t: "n", v: "-Inf" };
+					return v;
+				}
+				if (typeof v === "bigint") return { $t: "bi", v: v.toString() };
+				if (typeof v !== "object") return { $t: "u" };
+				const prev = seen.get(v);
+				if (prev !== undefined) return { $r: prev };
+				const id = nodes.length;
+				seen.set(v, id);
+				nodes.push(null);
+				if (v instanceof Date) {
+					nodes[id] = { $t: "d", v: v.getTime() };
+				} else if (v instanceof RegExp) {
+					nodes[id] = { $t: "re", s: v.source, f: v.flags };
+				} else if (v instanceof Error) {
+					const extra: Record<string, unknown> = {};
+					for (const k of Object.keys(v)) extra[k] = enc((v as unknown as Record<string, unknown>)[k]);
+					nodes[id] = { $t: "e", n: v.name, m: v.message, st: v.stack, x: extra };
+				} else if (v instanceof Uint8Array) {
+					nodes[id] = { $t: ShimBuffer.isBuffer(v) ? "buf" : "u8", b: ShimBuffer.from(v).toString("base64") };
+				} else if (v instanceof ArrayBuffer) {
+					nodes[id] = { $t: "ab", b: ShimBuffer.from(new Uint8Array(v)).toString("base64") };
+				} else if (v instanceof Map) {
+					nodes[id] = { $t: "m", e: [...v.entries()].map(([k, val]) => [enc(k), enc(val)]) };
+				} else if (v instanceof Set) {
+					nodes[id] = { $t: "s", v: [...v.values()].map(enc) };
+				} else if (Array.isArray(v)) {
+					nodes[id] = { $t: "a", v: v.map(enc) };
+				} else {
+					const obj: Record<string, unknown> = {};
+					for (const k of Object.keys(v)) obj[k] = enc((v as Record<string, unknown>)[k]);
+					nodes[id] = { $t: "o", v: obj };
+				}
+				return { $r: id };
+			};
+			const entry = enc(root);
+			return ShimBuffer.from(JSON.stringify({ r: entry, n: nodes }), "utf8");
+		},
+		deserialize: (b: Uint8Array): unknown => {
+			const payload = JSON.parse(utf8Dec.decode(b)) as { r: unknown; n: any[] };
+			const out: unknown[] = new Array(payload.n.length);
+			// Pass 1: allocate containers so cyclic references resolve cleanly
+			for (let i = 0; i < payload.n.length; i++) {
+				const nd = payload.n[i];
+				switch (nd.$t) {
+					case "d": out[i] = new Date(nd.v); break;
+					case "re": out[i] = new RegExp(nd.s, nd.f); break;
+					case "e": {
+						const err = new Error(nd.m);
+						err.name = nd.n || "Error";
+						if (nd.st) err.stack = nd.st;
+						out[i] = err;
+						break;
+					}
+					case "buf": out[i] = ShimBuffer.from(nd.b, "base64"); break;
+					case "u8": out[i] = new Uint8Array(ShimBuffer.from(nd.b, "base64")); break;
+					case "ab": {
+						const u = ShimBuffer.from(nd.b, "base64");
+						out[i] = u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength);
+						break;
+					}
+					case "m": out[i] = new Map(); break;
+					case "s": out[i] = new Set(); break;
+					case "a": out[i] = []; break;
+					case "o": out[i] = {}; break;
+				}
+			}
+			const dec = (v: unknown): unknown => {
+				if (v === null || typeof v !== "object") return v;
+				const rec = v as Record<string, any>;
+				if ("$r" in rec) return out[rec.$r];
+				if ("$t" in rec) {
+					if (rec.$t === "u") return undefined;
+					if (rec.$t === "bi") return BigInt(rec.v);
+					if (rec.$t === "n") return rec.v === "NaN" ? Number.NaN : rec.v === "Inf" ? Infinity : -Infinity;
+				}
+				return v;
+			};
+			// Pass 2: populate container edges
+			for (let i = 0; i < payload.n.length; i++) {
+				const nd = payload.n[i];
+				if (nd.$t === "a") {
+					const arr = out[i] as unknown[];
+					for (const item of nd.v) arr.push(dec(item));
+				} else if (nd.$t === "o") {
+					const obj = out[i] as Record<string, unknown>;
+					for (const [k, val] of Object.entries(nd.v)) obj[k] = dec(val);
+				} else if (nd.$t === "e" && nd.x) {
+					const err = out[i] as Record<string, unknown>;
+					for (const [k, val] of Object.entries(nd.x)) err[k] = dec(val);
+				} else if (nd.$t === "m") {
+					const map = out[i] as Map<unknown, unknown>;
+					for (const [k, val] of nd.e) map.set(dec(k), dec(val));
+				} else if (nd.$t === "s") {
+					const set = out[i] as Set<unknown>;
+					for (const val of nd.v) set.add(dec(val));
+				}
+			}
+			return dec(payload.r);
+		},
 		default: undefined as unknown,
 	};
 	v8.default = v8;
@@ -1897,14 +2280,38 @@ export function createConsole(proc: NodeProcess, util: { format: (...a: unknown[
 		countReset: () => {},
 		clear: () => {},
 		Console: class Console {
-			stdout: NodeProcess["stdout"];
-			stderr: NodeProcess["stderr"];
-			constructor(stdout = proc.stdout, stderr = proc.stderr) {
-				this.stdout = stdout;
-				this.stderr = stderr;
+			stdout: { write: (s: string) => unknown };
+			stderr: { write: (s: string) => unknown };
+			constructor(
+				stdoutOrOpts: { write?: (s: string) => unknown; stdout?: { write: (s: string) => unknown }; stderr?: { write: (s: string) => unknown } } = proc.stdout,
+				stderr?: { write: (s: string) => unknown },
+			) {
+				if (stdoutOrOpts && typeof stdoutOrOpts === "object" && typeof stdoutOrOpts.write !== "function" && "stdout" in stdoutOrOpts) {
+					this.stdout = stdoutOrOpts.stdout ?? proc.stdout;
+					this.stderr = stdoutOrOpts.stderr ?? this.stdout;
+				} else {
+					this.stdout = (stdoutOrOpts as { write: (s: string) => unknown }) ?? proc.stdout;
+					this.stderr = stderr ?? this.stdout;
+				}
 			}
 			log(...args: unknown[]) { this.stdout.write(`${util.format(...args)}\n`); }
+			info(...args: unknown[]) { this.log(...args); }
+			debug(...args: unknown[]) { this.log(...args); }
+			warn(...args: unknown[]) { this.stderr.write(`${util.format(...args)}\n`); }
 			error(...args: unknown[]) { this.stderr.write(`${util.format(...args)}\n`); }
+			dir(obj: unknown) { this.stdout.write(`${util.inspect(obj)}\n`); }
+			trace(...args: unknown[]) { this.stderr.write(`Trace: ${util.format(...args)}\n${new Error().stack ?? ""}\n`); }
+			assert(cond: unknown, ...args: unknown[]) { if (!cond) this.stderr.write(`Assertion failed${args.length ? `: ${util.format(...args)}` : ""}\n`); }
+			time() {}
+			timeEnd() {}
+			timeLog() {}
+			group(...args: unknown[]) { if (args.length) this.log(...args); }
+			groupCollapsed(...args: unknown[]) { if (args.length) this.log(...args); }
+			groupEnd() {}
+			table(data: unknown) { this.log(data); }
+			count() {}
+			countReset() {}
+			clear() {}
 		},
 	};
 }

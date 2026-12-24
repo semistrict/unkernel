@@ -8,6 +8,7 @@ import { ShimBuffer, type BufferEncoding } from "./buffer.ts";
 
 export interface Stream extends EventEmitter {
 	pipe<T extends Writable>(dest: T, options?: { end?: boolean }): T;
+	unpipe(dest?: Writable): this;
 }
 
 export interface StreamConstructor {
@@ -15,6 +16,8 @@ export interface StreamConstructor {
 	(this: any): void;
 	readonly prototype: Stream;
 }
+
+const pipeCleanups = new WeakMap<object, Map<Writable, () => void>>();
 
 function StreamCtor(this: any): void {
 	if (this) EventEmitter.call(this);
@@ -42,13 +45,37 @@ StreamCtor.prototype.pipe = function <T extends Writable>(this: any, dest: T, op
 		dest.off("drain", onDrain);
 		src.off("end", onEnd);
 		dest.off("close", onClose);
+		pipeCleanups.get(src)?.delete(dest);
 	};
+	let map = pipeCleanups.get(src);
+	if (!map) {
+		map = new Map();
+		pipeCleanups.set(src, map);
+	}
+	map.set(dest, cleanup);
 	src.on("data", onData);
 	dest.on("drain", onDrain);
 	src.once("end", onEnd);
 	dest.once("close", onClose);
 	dest.emit("pipe", src);
 	return dest;
+};
+StreamCtor.prototype.unpipe = function (this: any, dest?: Writable): any {
+	const map = pipeCleanups.get(this);
+	if (!map) return this;
+	if (dest) {
+		const cleanup = map.get(dest);
+		if (cleanup) {
+			cleanup();
+			dest.emit("unpipe", this);
+		}
+	} else {
+		for (const [d, cleanup] of [...map.entries()]) {
+			cleanup();
+			d.emit("unpipe", this);
+		}
+	}
+	return this;
 };
 
 export const Stream = StreamCtor as unknown as StreamConstructor;

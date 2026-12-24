@@ -361,4 +361,142 @@ EOF
 		await new Promise((r) => setTimeout(r, 100));
 		assert.equal(jsServer.stats.running, 0);
 	});
+
+	it("supports child_process.fork() AF_UNIX IPC, non-blocking fs.read(0), and cyclic v8.serialize()", async () => {
+		// Real multi-process AF_UNIX IPC with large payload + disconnect
+		const ipc = await sh(`set -e
+			cat > /tmp/jswork/ipc-child.js << 'EOF'
+process.on("message", (m) => {
+	process.send({ len: m.data.length, doubled: m.x * 2, pid: process.pid });
+	setTimeout(() => process.disconnect(), 10);
+});
+EOF
+			node -e '
+				const assert = require("node:assert/strict");
+				const { fork } = require("node:child_process");
+				const c = fork("/tmp/jswork/ipc-child.js");
+				c.on("message", (m) => {
+					assert.equal(m.len, 150000);
+					assert.equal(m.doubled, 42);
+					assert.ok(m.pid > 0 && m.pid !== process.pid);
+					console.log("FORK_IPC_OK");
+				});
+				c.send({ x: 21, data: "A".repeat(150000) });
+			'
+		`);
+		assert.equal(ipc.exitCode, 0, ipc.stderr);
+		assert.equal(ipc.stdout.trim(), "FORK_IPC_OK");
+
+		// Non-blocking epoll-backed fs.read(0) on a pipe must not block timers
+		const pipeRead = await sh(`(sleep 0.08; printf "PING") | node -e '
+			const fs = require("node:fs");
+			const assert = require("node:assert/strict");
+			let timerRan = false;
+			setTimeout(() => { timerRan = true; }, 10);
+			const buf = Buffer.alloc(16);
+			fs.read(0, buf, 0, 16, null, (err, n) => {
+				assert.ifError(err);
+				assert.equal(buf.subarray(0, n).toString("utf8"), "PING");
+				assert.equal(timerRan, true, "timer must run while fs.read(0) waits on pipe");
+				console.log("ASYNC_PIPE_READ_OK");
+			});
+		'`);
+		assert.equal(pipeRead.exitCode, 0, pipeRead.stderr);
+		assert.equal(pipeRead.stdout.trim(), "ASYNC_PIPE_READ_OK");
+
+		// Cyclic v8.serialize/deserialize + Node 22 builtins (MD5, crypto.hash, parseArgs, url.parse, Console, EventEmitterAsyncResource)
+		const b = await sh(`node -e '
+			const assert = require("node:assert/strict");
+			const v8 = require("node:v8");
+			const crypto = require("node:crypto");
+			const util = require("node:util");
+			const url = require("node:url");
+			const { Console } = require("node:console");
+			const { EventEmitterAsyncResource } = require("node:events");
+			const { Blob } = require("node:buffer");
+
+			const cyc = { name: "root", map: new Map([["k", 1]]), set: new Set([2]), re: /abc/gi, bi: 9n };
+			cyc.self = cyc;
+			const out = v8.deserialize(v8.serialize(cyc));
+			assert.equal(out.self, out);
+			assert.equal(out.map.get("k"), 1);
+			assert.equal(out.set.has(2), true);
+			assert.equal(out.re.source, "abc");
+			assert.equal(out.bi, 9n);
+
+			assert.equal(crypto.createHash("md5").update("hello").digest("hex"), "5d41402abc4b2a76b9719d911017c592");
+			assert.equal(crypto.hash("sha256", "hello", "hex"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+			assert.equal(util.format(), "");
+			const parsed = util.parseArgs({ args: ["-v", "--port", "3000", "app.ts"], options: { verbose: { type: "boolean", short: "v" }, port: { type: "string" } }, allowPositionals: true });
+			assert.deepEqual(parsed.values, { verbose: true, port: "3000" });
+			assert.deepEqual(parsed.positionals, ["app.ts"]);
+			assert.deepEqual(url.parse("/a?x=1&x=2", true).query, { x: ["1", "2"] });
+
+			let logged = "";
+			const con = new Console({ stdout: { write: (s) => { logged += s; } } });
+			con.log("ok");
+			assert.equal(logged, "ok\\n");
+			assert.ok(new EventEmitterAsyncResource("t") instanceof EventEmitterAsyncResource);
+			assert.equal(typeof Blob, "function");
+			console.log("BUILTINS_OK");
+		'`);
+		assert.equal(b.exitCode, 0, b.stderr);
+		assert.equal(b.stdout.trim(), "BUILTINS_OK");
+	});
+
+	it("handles nearest package.json scope, Module hooks, concurrent ESM imports, new Function import(), and node --test", async () => {
+		const mod = await sh(`set -e
+			mkdir -p /tmp/jswork/esm-app/node_modules/cjs-dep/bin
+			echo '{"name":"esm-app","type":"module"}' > /tmp/jswork/esm-app/package.json
+			echo '{"name":"cjs-dep"}' > /tmp/jswork/esm-app/node_modules/cjs-dep/package.json
+			cat > /tmp/jswork/esm-app/node_modules/cjs-dep/bin/tool << 'EOF'
+#!/usr/bin/env node
+const path = require("node:path");
+console.log("CJS_BIN_OK:" + path.basename(__filename));
+EOF
+			node /tmp/jswork/esm-app/node_modules/cjs-dep/bin/tool
+
+			# Concurrent independent imports of an async ESM module must await init (no TDZ error)
+			cat > /tmp/jswork/esm-app/slow.mjs << 'EOF'
+await new Promise((r) => setTimeout(r, 20));
+const ready = "INITIALIZED";
+export function getReady() { return ready; }
+EOF
+			cat > /tmp/jswork/esm-app/race.mjs << 'EOF'
+import assert from "node:assert/strict";
+import Module from "node:module";
+const dyn = new Function("s", "return import(s)");
+const [a, b] = await Promise.all([
+	dyn("/tmp/jswork/esm-app/slow.mjs"),
+	import("./slow.mjs"),
+]);
+assert.equal(a.getReady(), "INITIALIZED");
+assert.equal(b.getReady(), "INITIALIZED");
+assert.equal(typeof Module.prototype.require, "function");
+assert.equal(typeof Module._resolveFilename, "function");
+const dataMod = await import("data:text/javascript,export const x = 7;");
+assert.equal(dataMod.x, 7);
+console.log("LOADER_RACE_OK");
+EOF
+			node /tmp/jswork/esm-app/race.mjs
+
+			# Built-in node --test runner
+			cat > /tmp/jswork/esm-app/sample.test.mjs << 'EOF'
+import { describe, it, mock } from "node:test";
+import assert from "node:assert/strict";
+describe("suite", () => {
+	it("runs assertions and mocks", () => {
+		const fn = mock.fn((n) => n + 1);
+		assert.equal(fn(41), 42);
+		assert.equal(fn.mock.callCount(), 1);
+	});
+});
+EOF
+			node --test /tmp/jswork/esm-app/sample.test.mjs
+		`);
+		assert.equal(mod.exitCode, 0, mod.stderr);
+		assert.match(mod.stdout, /CJS_BIN_OK:tool/);
+		assert.match(mod.stdout, /LOADER_RACE_OK/);
+		assert.match(mod.stdout, /pass 1/);
+	});
 });

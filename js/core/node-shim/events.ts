@@ -205,17 +205,42 @@ EventEmitter.init = EventEmitterCtor;
 EventEmitter.listenerCount = (emitter: EventEmitter, event: string | symbol) => emitter.listenerCount(event);
 EventEmitter.once = (emitter: EventEmitter, name: string | symbol): Promise<any[]> =>
 	new Promise((resolve, reject) => {
+		const remove = (ev: string | symbol, fn: (...a: any[]) => void) => {
+			if (typeof emitter.removeListener === "function") emitter.removeListener(ev, fn);
+			else if (typeof emitter.off === "function") emitter.off(ev, fn);
+		};
 		const onEvent = (...args: any[]) => {
-			if (name !== "error") emitter.removeListener("error", onError);
+			if (name !== "error") remove("error", onError);
 			resolve(args);
 		};
 		const onError = (err: unknown) => {
-			emitter.removeListener(name, onEvent);
+			remove(name, onEvent);
 			reject(err);
 		};
 		emitter.once(name, onEvent);
 		if (name !== "error") emitter.once("error", onError);
 	});
+
+export class EventEmitterAsyncResource extends EventEmitter {
+	asyncResource: {
+		asyncId: () => number;
+		triggerAsyncId: () => number;
+		runInAsyncScope: <T>(fn: (...a: any[]) => T, thisArg?: unknown, ...args: any[]) => T;
+		emitDestroy: () => void;
+	};
+	constructor(_options?: Record<string, unknown> | string) {
+		super();
+		this.asyncResource = {
+			asyncId: () => 1,
+			triggerAsyncId: () => 0,
+			runInAsyncScope: (fn, thisArg, ...args) => fn.apply(thisArg, args),
+			emitDestroy: () => {},
+		};
+	}
+	asyncId(): number { return 1; }
+	triggerAsyncId(): number { return 0; }
+	emitDestroy(): void {}
+}
 
 export function createEventsModule() {
 	const setMaxListeners = (n: number, ...targets: Array<{ setMaxListeners?: (n: number) => void }>) => {
@@ -225,11 +250,24 @@ export function createEventsModule() {
 		}
 		for (const t of targets) t?.setMaxListeners?.(n);
 	};
+	const getEventListeners = (emitter: EventEmitter, name: string | symbol) =>
+		typeof emitter?.listeners === "function" ? emitter.listeners(name) : [];
+	const addAbortListener = (signal: AbortSignal, listener: () => void) => {
+		if (signal.aborted) {
+			queueMicrotask(listener);
+			return { [Symbol.dispose]() {} };
+		}
+		signal.addEventListener("abort", listener, { once: true });
+		return { [Symbol.dispose]() { signal.removeEventListener("abort", listener); } };
+	};
 	const mod = EventEmitter as unknown as Record<string, unknown>;
 	mod.EventEmitter = EventEmitter;
+	mod.EventEmitterAsyncResource = EventEmitterAsyncResource;
 	mod.default = EventEmitter;
 	mod.once = EventEmitter.once;
 	mod.setMaxListeners = setMaxListeners;
+	mod.getEventListeners = getEventListeners;
+	mod.addAbortListener = addAbortListener;
 	mod.errorMonitor = errorMonitor;
 	return mod;
 }

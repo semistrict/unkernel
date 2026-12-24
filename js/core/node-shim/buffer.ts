@@ -307,15 +307,20 @@ export function createBufferModule() {
 		for (let i = 0; i < view.length; i++) if (view[i]! > 0x7f) return false;
 		return true;
 	}
-	return {
+	const mod: Record<string, unknown> = {
 		Buffer: ShimBuffer,
 		SlowBuffer: ShimBuffer,
+		Blob: globalThis.Blob,
+		File: globalThis.File,
+		atob: globalThis.atob,
+		btoa: globalThis.btoa,
 		isUtf8,
 		isAscii,
 		INSPECT_MAX_BYTES: 50,
 		kMaxLength: 0x7fffffff,
 		kStringMaxLength: 0x1fffffe8,
 		constants: { MAX_LENGTH: 0x7fffffff, MAX_STRING_LENGTH: 0x1fffffe8 },
-		default: { Buffer: ShimBuffer, SlowBuffer: ShimBuffer, isUtf8, isAscii },
 	};
+	mod.default = mod;
+	return mod;
 }

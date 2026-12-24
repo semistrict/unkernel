@@ -18,11 +18,12 @@ import {
 	createStreamExtraModules, createStringDecoderModule, createTimers, createTtyModule,
 	createUndiciModule, createUrlModule, createUtilModule, createWorkerThreadsModule, createZlibModule,
 } from "./node-shim/builtins.ts";
-import { createChildProcessModule } from "./node-shim/child_process.ts";
+import { createChildProcessModule, setupChildIpc } from "./node-shim/child_process.ts";
 import { createEventsModule } from "./node-shim/events.ts";
 import { createFsModules } from "./node-shim/fs.ts";
 import { createHttpModule } from "./node-shim/http.ts";
 import { createModuleLoader } from "./node-shim/loader.ts";
+import { transformEsmSource } from "./node-shim/esm-transform.ts";
 import { createNetModule } from "./node-shim/net.ts";
 import { createPathModule } from "./node-shim/path.ts";
 import { ProcessExitSignal, createProcess } from "./node-shim/process.ts";
@@ -32,10 +33,15 @@ import { createSqliteWasmBackend } from "./node-shim/sqlite-wasm.ts";
 import { createTlsModule, registerTlsWasmModule } from "./node-shim/tls.ts";
 import { createStreamModule } from "./node-shim/stream.ts";
 import { EventLoop, SyscallClient } from "./node-shim/syscall.ts";
+import { createTestModule } from "./node-shim/test-runner.ts";
 import { createWasiModule } from "./node-shim/wasi.ts";
 
 interface ParsedCli {
 	version: boolean;
+	testMode: boolean;
+	testOnly: boolean;
+	testNamePattern: RegExp | null;
+	testTargets: string[];
 	evalCode: string | null;
 	printCode: string | null;
 	inputType: "module" | "commonjs" | null;
@@ -48,6 +54,10 @@ interface ParsedCli {
 function parseNodeCli(argv: string[]): ParsedCli {
 	const out: ParsedCli = {
 		version: false,
+		testMode: false,
+		testOnly: false,
+		testNamePattern: null,
+		testTargets: [],
 		evalCode: null,
 		printCode: null,
 		inputType: null,
@@ -62,35 +72,67 @@ function parseNodeCli(argv: string[]): ParsedCli {
 		const a = argv[i]!;
 		if (a === "--") {
 			i++;
-			if (i < argv.length) {
+			if (out.testMode) {
+				out.testTargets.push(...argv.slice(i));
+			} else if (i < argv.length) {
 				out.script = argv[i++]!;
 				out.scriptArgs = argv.slice(i);
 			}
 			break;
 		}
 		if (!a.startsWith("-") || a === "-") {
-			out.script = a === "-" ? null : a;
-			out.scriptArgs = argv.slice(i + 1);
+			if (out.testMode) {
+				out.testTargets.push(...argv.slice(i));
+			} else {
+				out.script = a === "-" ? null : a;
+				out.scriptArgs = argv.slice(i + 1);
+			}
 			break;
 		}
 		if (a === "-v" || a === "--version") {
 			out.version = true;
 			out.execArgv.push(a);
 			i++;
-		} else if (a === "-e" || a === "--eval") {
+		} else if (a === "--test") {
+			out.testMode = true;
 			out.execArgv.push(a);
+			i++;
+		} else if (a === "--test-only") {
+			out.testOnly = true;
+			out.execArgv.push(a);
+			i++;
+		} else if (a.startsWith("--test-name-pattern=")) {
+			out.testNamePattern = new RegExp(a.slice("--test-name-pattern=".length));
+			out.execArgv.push(a);
+			i++;
+		} else if (a === "--test-name-pattern") {
+			const pat = argv[++i] ?? "";
+			if (pat) out.testNamePattern = new RegExp(pat);
+			out.execArgv.push(a, pat);
+			i++;
+		} else if (a === "-e" || a === "--eval") {
 			out.evalCode = argv[++i] ?? "";
 			out.scriptArgs = argv.slice(i + 1);
 			break;
 		} else if (a === "-p" || a === "--print") {
-			out.execArgv.push(a);
 			out.printCode = argv[++i] ?? "";
 			out.scriptArgs = argv.slice(i + 1);
 			break;
 		} else if (a === "-r" || a === "--require") {
-			out.execArgv.push(a);
 			const mod = argv[++i];
-			if (mod) out.preloads.push(mod);
+			if (mod) {
+				out.execArgv.push(a, mod);
+				out.preloads.push(mod);
+			}
+			i++;
+		} else if (
+			a === "-C" || a === "--conditions" || a === "--import" || a === "--loader" ||
+			a === "--experimental-loader" || a === "--env-file" || a === "--title" ||
+			a === "--redirect-warnings" || a === "--diagnostic-dir" || a === "--max-old-space-size"
+		) {
+			const val = argv[++i];
+			out.execArgv.push(a);
+			if (val !== undefined) out.execArgv.push(val);
 			i++;
 		} else if (a.startsWith("--input-type=")) {
 			const v = a.slice("--input-type=".length);
@@ -176,7 +218,8 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	const netMod = createNetModule(sys, loop);
 	const tlsMod = createTlsModule(netMod);
 	const httpMod = createHttpModule(netMod, tlsMod, () => sys.access("/run/rekernel/direct_tls", 0) === 0);
-	const childProcessMod = createChildProcessModule(sys, loop, proc);
+	setupChildIpc(proc, netMod);
+	const childProcessMod = createChildProcessModule(sys, loop, proc, netMod);
 	const ptyMod = createNodePtyModule(sys, loop, proc);
 	const sqliteMod = createSqliteModule(sys);
 	const osMod = createOsModule(sys, proc);
@@ -221,6 +264,11 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	const { v8: v8Mod, vm: vmMod, dgram: dgramMod, http2: http2Mod, constants: constantsMod } = createMiscNodeModules(netMod);
 	const undiciMod = createUndiciModule(httpMod, loop, tlsMod);
 	const fffNodeMod = createFffNodeModule(fs, pathMod);
+	const cli = parseNodeCli(start.argv);
+	const testMod = createTestModule(proc, {
+		namePattern: cli.testNamePattern,
+		only: cli.testOnly,
+	});
 	const wasiMod = createWasiModule(sys, proc);
 	const consoleObj = createConsole(proc, utilMod);
 
@@ -282,7 +330,7 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 		"stream/promises": streamMod.promises,
 		"stream/web": streamWebMod,
 		string_decoder: stringDecoderMod,
-		test: { test: () => {}, describe: () => {}, it: () => {}, mock: {}, default: {} },
+		test: testMod,
 		"test/reporters": { spec: () => {}, tap: () => {}, dot: () => {}, default: {} },
 		timers,
 		"timers/promises": timersPromises,
@@ -332,7 +380,48 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 		builtins,
 		getCwd: () => proc.cwd(),
 		globalEnv,
+		loop,
 	});
+
+	// Intercept `new Function("spec", "return import(spec)")` idioms (used by tinypool,
+	// vitest, jiti, eslint, etc.) so dynamic import() routes through the guest loader
+	// instead of trying to resolve guest paths on the host filesystem.
+	const NativeFunction = g.Function as FunctionConstructor;
+	g.__kwjs_import__ = (spec: string) => loader.loadEsm(spec, proc.cwd(), false);
+	if (!(NativeFunction as unknown as { __kwjsWrapped?: boolean }).__kwjsWrapped) {
+		const WrappedFunction = new Proxy(NativeFunction, {
+			apply(target, _thisArg, argList) {
+				if (argList.length > 0 && typeof argList[argList.length - 1] === "string") {
+					const body = argList[argList.length - 1] as string;
+					if (body.includes("import") && !body.includes("__dynamic_import__")) {
+						const rewritten = transformEsmSource(body, true).replaceAll("__dynamic_import__", "globalThis.__kwjs_import__");
+						if (rewritten !== body) {
+							const copy = [...argList];
+							copy[copy.length - 1] = rewritten;
+							return target(...copy);
+						}
+					}
+				}
+				return target(...argList);
+			},
+			construct(target, argList, newTarget) {
+				if (argList.length > 0 && typeof argList[argList.length - 1] === "string") {
+					const body = argList[argList.length - 1] as string;
+					if (body.includes("import") && !body.includes("__dynamic_import__")) {
+						const rewritten = transformEsmSource(body, true).replaceAll("__dynamic_import__", "globalThis.__kwjs_import__");
+						if (rewritten !== body) {
+							const copy = [...argList];
+							copy[copy.length - 1] = rewritten;
+							return Reflect.construct(target, copy, newTarget);
+						}
+					}
+				}
+				return Reflect.construct(target, argList, newTarget);
+			},
+		});
+		(WrappedFunction as unknown as { __kwjsWrapped: boolean }).__kwjsWrapped = true;
+		g.Function = WrappedFunction;
+	}
 
 	(proc as unknown as Record<string, unknown>).getBuiltinModule = (id: string) => {
 		const bare = id.startsWith("node:") ? id.slice(5) : id;
@@ -371,8 +460,40 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 		});
 	}
 
-	const cli = parseNodeCli(start.argv);
 	proc.execArgv = cli.execArgv;
+
+	function discoverTestFiles(targets: string[]): string[] {
+		const isTestFile = (name: string) =>
+			/(?:^test-|\.test\.|_test\.|-test\.)(?:[cm]?[jt]s)$/.test(name) || /^test\.[cm]?[jt]s$/.test(name);
+		const out: string[] = [];
+		const walk = (dir: string) => {
+			let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
+			try {
+				entries = fs.readdirSync(dir, { withFileTypes: true }) as typeof entries;
+			} catch {
+				return;
+			}
+			entries.sort((a, b) => a.name.localeCompare(b.name));
+			for (const ent of entries) {
+				if (ent.name === "node_modules" || ent.name === ".git") continue;
+				const full = pathMod.join(dir, ent.name);
+				if (ent.isDirectory()) walk(full);
+				else if (ent.isFile() && isTestFile(ent.name)) out.push(full);
+			}
+		};
+		const roots = targets.length > 0 ? targets : [proc.cwd()];
+		for (const t of roots) {
+			const abs = pathMod.resolve(proc.cwd(), t);
+			try {
+				const st = fs.statSync(abs);
+				if (st?.isDirectory()) walk(abs);
+				else if (st?.isFile()) out.push(abs);
+			} catch {
+				throw new Error(`Cannot find test file '${t}'`);
+			}
+		}
+		return out;
+	}
 
 	void (async () => {
 		try {
@@ -384,9 +505,31 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 			for (const pre of cli.preloads) {
 				loader.loadCjs(pre, proc.cwd(), null);
 			}
-			if (cli.evalCode !== null) {
+			if (cli.testMode) {
+				const files = discoverTestFiles(cli.testTargets);
+				if (files.length === 0) {
+					proc.stderr.write("Could not find test files\n");
+					proc.exitCode = 1;
+				} else {
+					for (const file of files) {
+						proc.argv = [start.execPath, file];
+						try {
+							await loader.runEntryFile(file);
+							if (testMod._hasPending()) {
+								await testMod._flush(pathMod.relative(proc.cwd(), file) || file);
+							}
+						} catch (e) {
+							if (e instanceof ProcessExitSignal) throw e;
+							const text = e instanceof Error ? (e.stack || `${e.name}: ${e.message}`) : String(e);
+							proc.stderr.write(`✖ ${file}\n${text}\n`);
+							proc.exitCode = 1;
+						}
+					}
+				}
+			} else if (cli.evalCode !== null) {
 				proc.argv = [start.execPath, ...cli.scriptArgs];
 				await loader.runInlineCode(cli.evalCode, { isModule: cli.inputType === "module" });
+				if (testMod._hasPending()) await testMod._flush();
 			} else if (cli.printCode !== null) {
 				proc.argv = [start.execPath, ...cli.scriptArgs];
 				await loader.runInlineCode(cli.printCode, { isModule: cli.inputType === "module", print: true });
@@ -394,6 +537,7 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 				const abs = pathMod.resolve(proc.cwd(), cli.script);
 				proc.argv = [start.execPath, abs, ...cli.scriptArgs];
 				await loader.runEntryFile(abs);
+				if (testMod._hasPending()) await testMod._flush();
 			} else {
 				// Read script from stdin when no file or -e is provided
 				const chunks: Uint8Array[] = [];
@@ -405,6 +549,7 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 				const src = ShimBuffer.concat(chunks).toString("utf8");
 				if (src.trim().length > 0) {
 					await loader.runInlineCode(src, { isModule: cli.inputType === "module" });
+					if (testMod._hasPending()) await testMod._flush();
 				}
 			}
 			loop.markEntryDone();

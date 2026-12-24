@@ -149,8 +149,6 @@ export function createPathModule(getCwd: () => string) {
 		...posix,
 		posix,
 		win32: posix,
-		default: undefined as unknown,
 	};
-	mod.default = mod;
 	return mod;
 }

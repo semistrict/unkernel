@@ -25,6 +25,7 @@ export interface ModuleLoaderContext {
 	builtins: Record<string, unknown>;
 	getCwd: () => string;
 	globalEnv: Record<string, unknown>;
+	loop?: { beginAsync(): void; endAsync(): void };
 }
 
 interface CjsModule {
@@ -70,11 +71,10 @@ function esmReexport(dst: Record<string, unknown>, src: Record<string, unknown>,
 }
 
 export function createModuleLoader(ctx: ModuleLoaderContext) {
-	const { sys, pathMod, builtins, getCwd } = ctx;
+	const { sys, pathMod, builtins, getCwd, loop } = ctx;
 	const cjsCache: Record<string, CjsModule> = Object.create(null);
 	const esmExportsCache = new Map<string, Record<string, unknown>>();
 	const esmPromises = new Map<string, Promise<Record<string, unknown>>>();
-	const activeEsmStack = new Set<string>();
 	const statCache = new Map<string, number>(); // path -> file type mode (0 = missing)
 
 	function fileMode(p: string): number {
@@ -82,7 +82,9 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		if (cached !== undefined) return cached;
 		const r = sys.statat(AT_FDCWD, p, 0);
 		const m = r.err === 0 && r.stat ? (r.stat.mode & 0o170000) : 0;
-		statCache.set(p, m);
+		// Never cache negative lookups (m === 0): dev servers / bundlers / tests frequently
+		// create temp modules (e.g. vite.config.ts.timestamp-*.mjs) and import them right away.
+		if (m !== 0) statCache.set(p, m);
 		return m;
 	}
 
@@ -111,7 +113,10 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		let dir = pathMod.dirname(filePath);
 		for (;;) {
 			const pkg = readPkgJson(dir);
-			if (pkg && (pkg.type === "module" || pkg.type === "commonjs")) return pkg.type;
+			// Node.js package-scope rule: the nearest package.json always decides
+			// the scope — missing "type" means "commonjs", never keep walking up
+			// into a parent package (which would misclassify CJS deps under an ESM app).
+			if (pkg) return pkg.type === "module" ? "module" : "commonjs";
 			const parent = pathMod.dirname(dir);
 			if (parent === dir) return "commonjs";
 			dir = parent;
@@ -236,7 +241,24 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		return tryFile(pathMod.join(dir, "index"));
 	}
 
-	function resolveFile(specifier: string, fromDir: string, conditions: string[]): string {
+	function splitQueryHash(specifier: string): { clean: string; suffix: string } {
+		if (specifier.startsWith("data:") || specifier.startsWith("node:")) {
+			return { clean: specifier, suffix: "" };
+		}
+		const q = specifier.indexOf("?");
+		const h = specifier.indexOf("#");
+		let cut = -1;
+		if (q >= 0 && h >= 0) cut = Math.min(q, h);
+		else if (q >= 0) cut = q;
+		else if (h > 0) cut = h; // preserve leading "#" package subpath imports
+		if (cut < 0) return { clean: specifier, suffix: "" };
+		return { clean: specifier.slice(0, cut), suffix: specifier.slice(cut) };
+	}
+
+	function resolveFile(specifier: string, fromDir: string, conditions: string[], extraPaths?: string[]): string {
+		if (specifier.startsWith("data:")) return specifier;
+		const { clean } = splitQueryHash(specifier);
+		specifier = clean;
 		const bare = specifier.startsWith("node:") ? specifier.slice(5) : specifier;
 		if (bare in builtins) return `node:${bare}`;
 		if (bare.endsWith("/package.json") && bare.slice(0, -13) in builtins) {
@@ -258,11 +280,14 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		}
 
 		if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === ".." || specifier.startsWith("/")) {
-			const full = pathMod.resolve(fromDir, specifier);
-			const found = tryFile(full) ?? tryDir(full, conditions);
-			if (found) return found;
-			if (/(?:^|\/)(?:@lydell\/)?node-pty(?:-[^/]+)?(?:\/|$)/.test(full) && "node-pty" in builtins) {
-				return "node:node-pty";
+			const searchRoots = extraPaths && extraPaths.length > 0 ? extraPaths : [fromDir];
+			for (const baseDir of searchRoots) {
+				const full = pathMod.resolve(baseDir, specifier);
+				const found = tryFile(full) ?? tryDir(full, conditions);
+				if (found) return found;
+				if (/(?:^|\/)(?:@lydell\/)?node-pty(?:-[^/]+)?(?:\/|$)/.test(full) && "node-pty" in builtins) {
+					return "node:node-pty";
+				}
 			}
 			const err = new Error(`Cannot find module '${specifier}' from '${fromDir}'`) as Error & { code: string };
 			err.code = "MODULE_NOT_FOUND";
@@ -281,25 +306,28 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 			subpath = slash >= 0 ? specifier.slice(slash + 1) : "";
 		}
 
-		let cur = fromDir;
-		for (;;) {
-			const pkgDir = pathMod.join(cur, "node_modules", pkgName);
-			if (isDir(pkgDir)) {
-				const pkg = readPkgJson(pkgDir);
-				if (pkg && pkg.exports) {
-					const exp = resolvePackageExports(pkgDir, pkg, subpath, conditions);
-					if (exp) {
-						const found = tryFile(exp) ?? tryDir(exp, conditions);
-						if (found) return found;
+		const searchStarts = extraPaths && extraPaths.length > 0 ? [...extraPaths, fromDir] : [fromDir];
+		for (const startDir of searchStarts) {
+			let cur = pathMod.resolve(fromDir, startDir);
+			for (;;) {
+				const pkgDir = pathMod.join(cur, "node_modules", pkgName);
+				if (isDir(pkgDir)) {
+					const pkg = readPkgJson(pkgDir);
+					if (pkg && pkg.exports) {
+						const exp = resolvePackageExports(pkgDir, pkg, subpath, conditions);
+						if (exp) {
+							const found = tryFile(exp) ?? tryDir(exp, conditions);
+							if (found) return found;
+						}
 					}
+					const target = subpath ? pathMod.join(pkgDir, subpath) : pkgDir;
+					const found = tryFile(target) ?? tryDir(target, conditions);
+					if (found) return found;
 				}
-				const target = subpath ? pathMod.join(pkgDir, subpath) : pkgDir;
-				const found = tryFile(target) ?? tryDir(target, conditions);
-				if (found) return found;
+				const parent = pathMod.dirname(cur);
+				if (parent === cur) break;
+				cur = parent;
 			}
-			const parent = pathMod.dirname(cur);
-			if (parent === cur) break;
-			cur = parent;
 		}
 
 		const err = new Error(`Cannot find package '${specifier}' imported from '${fromDir}'`) as Error & { code: string };
@@ -307,22 +335,125 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		throw err;
 	}
 
+	function nodeModulePaths(from: string): string[] {
+		const out: string[] = [];
+		let cur = pathMod.resolve(from);
+		for (;;) {
+			if (pathMod.basename(cur) !== "node_modules") {
+				out.push(pathMod.join(cur, "node_modules"));
+			}
+			const parent = pathMod.dirname(cur);
+			if (parent === cur) break;
+			cur = parent;
+		}
+		return out;
+	}
+
+	class NodeModule implements CjsModule {
+		id: string;
+		filename: string;
+		exports: any;
+		loaded: boolean;
+		parent: CjsModule | null;
+		children: CjsModule[];
+		paths: string[];
+		path: string;
+
+		constructor(id = "", parent: CjsModule | null = null) {
+			this.id = id;
+			this.filename = id;
+			this.exports = {};
+			this.loaded = false;
+			this.parent = parent;
+			this.children = [];
+			this.path = id ? pathMod.dirname(id) : getCwd();
+			this.paths = nodeModulePaths(this.path);
+		}
+
+		require(specifier: string): any {
+			const fromDir = this.filename ? pathMod.dirname(this.filename) : getCwd();
+			return loadCjs(specifier, fromDir, this);
+		}
+
+		static builtinModules: string[];
+		static isBuiltin: (name: string) => boolean;
+		static stripTypeScriptTypes = stripTypeScriptTypes;
+		static createRequire: (filename: string | URL) => ReturnType<typeof makeRequire>;
+		static registerHooks = () => ({ deregister: () => {} });
+		static enableCompileCache = () => ({ status: 0 });
+		static flushCompileCache = () => {};
+		static syncBuiltinESMExports = () => {};
+		static _cache: Record<string, CjsModule>;
+		static _extensions: Record<string, (m: CjsModule, filename: string) => void>;
+		static _nodeModulePaths = nodeModulePaths;
+		static _resolveFilename: (
+			request: string,
+			parent?: { filename?: string; paths?: string[] } | null,
+			isMain?: boolean,
+			options?: { paths?: string[] },
+		) => string;
+		static _load: (request: string, parent?: CjsModule | null, isMain?: boolean) => any;
+		static Module: typeof NodeModule;
+		static default: typeof NodeModule;
+	}
+
+	NodeModule.Module = NodeModule;
+	NodeModule.default = NodeModule;
+	NodeModule._cache = cjsCache;
+	NodeModule._extensions = {
+		".js": () => {},
+		".json": () => {},
+		".node": () => { throw new Error("Native .node addons are not supported in kwjs"); },
+	};
+	NodeModule.builtinModules = Object.keys(builtins);
+	NodeModule.isBuiltin = (name: string) => {
+		const bare = name.startsWith("node:") ? name.slice(5) : name;
+		return bare in builtins;
+	};
+	NodeModule._resolveFilename = (request, parent, _isMain, options) => {
+		const fromDir = parent?.filename ? pathMod.dirname(parent.filename) : getCwd();
+		return resolveFile(request, fromDir, ["node", "require", "default"], options?.paths);
+	};
+	NodeModule._load = (request, parent, _isMain) => {
+		const fromDir = parent?.filename ? pathMod.dirname(parent.filename) : getCwd();
+		return loadCjs(request, fromDir, parent ?? null);
+	};
+
 	function makeRequire(fromDir: string, parent: CjsModule | null = null) {
-		const req = ((specifier: string) => loadCjs(specifier, fromDir, parent)) as ((id: string) => any) & {
-			resolve: ((id: string) => string) & { paths: (id: string) => string[] };
+		const fallbackParent = parent ?? new NodeModule(pathMod.join(fromDir, "_"), null);
+		const req = ((specifier: string) => {
+			if (parent && parent instanceof NodeModule) return parent.require(specifier);
+			return NodeModule.prototype.require.call(fallbackParent, specifier);
+		}) as ((id: string) => any) & {
+			resolve: ((id: string, opts?: { paths?: string[] }) => string) & { paths: (id: string) => string[] };
 			cache: Record<string, CjsModule>;
+			extensions: Record<string, (m: CjsModule, filename: string) => void>;
 			main: CjsModule | undefined;
 		};
-		const resolveFn = ((id: string) => resolveFile(id, fromDir, ["node", "require", "default"])) as typeof req.resolve;
-		resolveFn.paths = () => [pathMod.join(fromDir, "node_modules")];
+		const resolveFn = ((id: string, opts?: { paths?: string[] }) =>
+			NodeModule._resolveFilename(id, fallbackParent, false, opts)) as typeof req.resolve;
+		resolveFn.paths = () => nodeModulePaths(fromDir);
 		req.resolve = resolveFn;
 		req.cache = cjsCache;
+		req.extensions = NodeModule._extensions;
 		req.main = undefined;
 		return req;
 	}
 
+	NodeModule.createRequire = (filename: string | URL) => {
+		let p: string;
+		if (filename instanceof URL) p = decodeURIComponent(filename.pathname);
+		else if (typeof filename === "string" && filename.startsWith("file://")) p = decodeURIComponent(new URL(filename).pathname);
+		else p = filename;
+		return makeRequire(pathMod.dirname(p), null);
+	};
+
 	function loadCjs(specifier: string, fromDir: string, parent: CjsModule | null = null): any {
-		const resolved = resolveFile(specifier, fromDir, ["node", "require", "default"]);
+		const resolved = NodeModule._resolveFilename(
+			specifier,
+			parent ?? { filename: pathMod.join(fromDir, "_") },
+			false,
+		);
 		if (resolved.startsWith("node:")) {
 			return builtins[resolved.slice(5)];
 		}
@@ -332,15 +463,7 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		const cached = cjsCache[resolved];
 		if (cached) return cached.exports;
 
-		const mod: CjsModule = {
-			id: resolved,
-			filename: resolved,
-			exports: {},
-			loaded: false,
-			parent,
-			children: [],
-			paths: [],
-		};
+		const mod = new NodeModule(resolved, parent);
 		if (parent) parent.children.push(mod);
 		cjsCache[resolved] = mod;
 
@@ -351,15 +474,17 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 				mod.loaded = true;
 				return mod.exports;
 			}
-			const src = isTsPath(resolved) ? stripTypeScriptTypes(rawSrc) : rawSrc;
+			const stripped = isTsPath(resolved) ? stripTypeScriptTypes(rawSrc) : rawSrc;
+			const src = transformEsmSource(stripShebang(stripped), true);
 			const dir = pathMod.dirname(resolved);
 			const localRequire = makeRequire(dir, mod);
-			const body = stripShebang(src) + `\n//# sourceURL=${resolved}`;
+			const dynImport = (spec: string) => loadEsm(spec, dir, false);
+			const body = src + `\n//# sourceURL=${resolved}`;
 			const wrapper = new Function(
-				"exports", "require", "module", "__filename", "__dirname",
+				"exports", "require", "module", "__filename", "__dirname", "__dynamic_import__",
 				body,
 			);
-			wrapper(mod.exports, localRequire, mod, resolved, dir);
+			wrapper(mod.exports, localRequire, mod, resolved, dir, dynImport);
 			mod.loaded = true;
 			return mod.exports;
 		} catch (e) {
@@ -368,23 +493,82 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		}
 	}
 
-	function loadEsm(specifier: string, fromDir: string, isEntry = false): Promise<Record<string, unknown>> {
+	function loadEsm(
+		specifier: string,
+		fromDir: string,
+		isEntry = false,
+		ancestors: ReadonlySet<string> = new Set(),
+	): Promise<Record<string, unknown>> {
+		if (specifier.startsWith("data:")) {
+			const existingData = esmPromises.get(specifier);
+			if (existingData) return existingData;
+			const exportsObj: Record<string, unknown> = Object.create(null);
+			Object.defineProperty(exportsObj, Symbol.toStringTag, { value: "Module" });
+			loop?.beginAsync();
+			const promise = (async () => {
+				const comma = specifier.indexOf(",");
+				if (comma < 0) throw new Error(`Invalid data URL: ${specifier}`);
+				const meta = specifier.slice(5, comma);
+				const payload = specifier.slice(comma + 1);
+				const src = meta.includes(";base64")
+					? utf8Dec.decode(Uint8Array.from(atob(payload), (c) => c.charCodeAt(0)))
+					: decodeURIComponent(payload);
+				const importMeta = {
+					url: specifier,
+					filename: undefined,
+					dirname: undefined,
+					main: false,
+					resolve: (spec: string) => {
+						const { suffix } = splitQueryHash(spec);
+						const r = resolveFile(spec, fromDir, ["node", "import", "default"]);
+						return r.startsWith("node:") || r.startsWith("data:") ? r : `file://${r}${suffix}`;
+					},
+				};
+				const esmImport = (spec: string) => loadEsm(spec, fromDir, false, ancestors);
+				const dynImport = (spec: string) => loadEsm(spec, fromDir, false);
+				const transformed = transformEsmSource(src);
+				const fn = new AsyncFunction(
+					"__esm_import__", "__dynamic_import__", "__esm_exports__", "__import_meta__",
+					"__esm_def__", "__esm_star__", "__esm_reexport__",
+					transformed,
+				);
+				await fn(esmImport, dynImport, exportsObj, importMeta, esmDefault, esmStar, esmReexport);
+				return exportsObj;
+			})();
+			esmPromises.set(specifier, promise);
+			promise.then(
+				() => { loop?.endAsync(); },
+				() => {
+					loop?.endAsync();
+					esmPromises.delete(specifier);
+				},
+			);
+			return promise;
+		}
+
+		const { suffix } = splitQueryHash(specifier);
 		const resolved = resolveFile(specifier, fromDir, ["node", "import", "default"]);
 		if (resolved.startsWith("node:")) {
 			const b = builtins[resolved.slice(5)] as Record<string, unknown>;
 			return Promise.resolve(b && (typeof b === "object" || typeof b === "function") ? { default: b, ...b } : { default: b });
 		}
-		// Circular import cycle guard: return live exports object immediately instead of deadlocking!
-		if (activeEsmStack.has(resolved)) {
-			return Promise.resolve(esmExportsCache.get(resolved)!);
+		const cacheKey = suffix ? `${resolved}${suffix}` : resolved;
+		// True circular import cycle guard (only within the same static import chain;
+		// independent concurrent imports await `existing` so TDZ bindings finish init).
+		if (ancestors.has(cacheKey)) {
+			return Promise.resolve(esmExportsCache.get(cacheKey)!);
 		}
-		const existing = esmPromises.get(resolved);
+		const existing = esmPromises.get(cacheKey);
 		if (existing) return existing;
 
 		const exportsObj: Record<string, unknown> = Object.create(null);
 		Object.defineProperty(exportsObj, Symbol.toStringTag, { value: "Module" });
-		esmExportsCache.set(resolved, exportsObj);
+		esmExportsCache.set(cacheKey, exportsObj);
 
+		const childAncestors = new Set(ancestors);
+		childAncestors.add(cacheKey);
+
+		loop?.beginAsync();
 		const promise = (async () => {
 			if (resolved.endsWith(".json")) {
 				exportsObj.default = JSON.parse(readText(resolved));
@@ -404,41 +588,42 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 				return exportsObj;
 			}
 
-			activeEsmStack.add(resolved);
-			try {
-				const dir = pathMod.dirname(resolved);
-				const importMeta = {
-					url: `file://${resolved}`,
-					filename: resolved,
-					dirname: dir,
-					main: isEntry,
-					resolve: (spec: string) => {
-						const r = resolveFile(spec, dir, ["node", "import", "default"]);
-						return r.startsWith("node:") ? r : `file://${r}`;
-					},
-				};
-				const esmImport = (spec: string) => loadEsm(spec, dir, false);
-				const transformed = transformEsmSource(src) + `\n//# sourceURL=${resolved}`;
-				const fn = new AsyncFunction(
-					"__esm_import__", "__dynamic_import__", "__esm_exports__", "__import_meta__",
-					"__esm_def__", "__esm_star__", "__esm_reexport__",
-					transformed,
-				);
-				await fn(
-					esmImport, esmImport, exportsObj, importMeta,
-					esmDefault, esmStar, esmReexport,
-				);
-				return exportsObj;
-			} finally {
-				activeEsmStack.delete(resolved);
-			}
+			const dir = pathMod.dirname(resolved);
+			const importMeta = {
+				url: `file://${resolved}${suffix}`,
+				filename: resolved,
+				dirname: dir,
+				main: isEntry,
+				resolve: (spec: string) => {
+					const { suffix: s } = splitQueryHash(spec);
+					const r = resolveFile(spec, dir, ["node", "import", "default"]);
+					return r.startsWith("node:") || r.startsWith("data:") ? r : `file://${r}${s}`;
+				},
+			};
+			const esmImport = (spec: string) => loadEsm(spec, dir, false, childAncestors);
+			const dynImport = (spec: string) => loadEsm(spec, dir, false);
+			const transformed = transformEsmSource(src) + `\n//# sourceURL=${resolved}`;
+			const fn = new AsyncFunction(
+				"__esm_import__", "__dynamic_import__", "__esm_exports__", "__import_meta__",
+				"__esm_def__", "__esm_star__", "__esm_reexport__",
+				transformed,
+			);
+			await fn(
+				esmImport, dynImport, exportsObj, importMeta,
+				esmDefault, esmStar, esmReexport,
+			);
+			return exportsObj;
 		})();
 
-		esmPromises.set(resolved, promise);
-		promise.catch(() => {
-			esmPromises.delete(resolved);
-			esmExportsCache.delete(resolved);
-		});
+		esmPromises.set(cacheKey, promise);
+		promise.then(
+			() => { loop?.endAsync(); },
+			() => {
+				loop?.endAsync();
+				esmPromises.delete(cacheKey);
+				esmExportsCache.delete(cacheKey);
+			},
+		);
 		return promise;
 	}
 
@@ -481,38 +666,9 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		}
 	}
 
-	const moduleBuiltin = {
-		builtinModules: Object.keys(builtins),
-		isBuiltin: (name: string) => {
-			const bare = name.startsWith("node:") ? name.slice(5) : name;
-			return bare in builtins;
-		},
-		stripTypeScriptTypes,
-		createRequire: (filename: string | URL) => {
-			let p: string;
-			if (filename instanceof URL) p = decodeURIComponent(filename.pathname);
-			else if (typeof filename === "string" && filename.startsWith("file://")) p = decodeURIComponent(new URL(filename).pathname);
-			else p = filename;
-			return makeRequire(pathMod.dirname(p), null);
-		},
-		registerHooks: () => ({ deregister: () => {} }),
-		enableCompileCache: () => ({ status: 0 }),
-		Module: {
-			builtinModules: Object.keys(builtins),
-			createRequire: (filename: string | URL) => {
-				let p: string;
-				if (filename instanceof URL) p = decodeURIComponent(filename.pathname);
-				else if (typeof filename === "string" && filename.startsWith("file://")) p = decodeURIComponent(new URL(filename).pathname);
-				else p = filename;
-				return makeRequire(pathMod.dirname(p), null);
-			},
-			_resolveFilename: (spec: string, parent?: { filename?: string }) =>
-				resolveFile(spec, parent?.filename ? pathMod.dirname(parent.filename) : getCwd(), ["node", "require", "default"]),
-		},
-		default: undefined as unknown,
-	};
-	moduleBuiltin.default = moduleBuiltin;
+	const moduleBuiltin = NodeModule;
 	builtins.module = moduleBuiltin;
+	NodeModule.builtinModules = Object.keys(builtins);
 
 	return { loadCjs, loadEsm, makeRequire, resolveFile, runEntryFile, runInlineCode, moduleBuiltin };
 }

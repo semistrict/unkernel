@@ -161,6 +161,10 @@ export class ServerResponse extends Writable {
 		return out;
 	}
 
+	_implicitHeader(): void {
+		this.writeHead(this.statusCode);
+	}
+
 	writeHead(
 		statusCode: number,
 		statusMessageOrHeaders?: string | Record<string, string | number | string[]> | string[] | Headers | Map<string, any>,

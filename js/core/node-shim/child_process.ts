@@ -13,6 +13,48 @@ import type { NodeProcess } from "./process.ts";
 import { Readable, Writable } from "./stream.ts";
 import type { EventLoop, SyscallClient } from "./syscall.ts";
 
+function encodeIpcLine(value: unknown): string {
+	const json = JSON.stringify(value, (_k, v) => {
+		if (typeof v === "bigint") return { __kw_ipc: "bi", v: v.toString() };
+		if (v instanceof Error) {
+			const extra: Record<string, unknown> = {};
+			for (const key of Object.keys(v)) extra[key] = (v as unknown as Record<string, unknown>)[key];
+			return { __kw_ipc: "err", name: v.name, message: v.message, stack: v.stack, extra };
+		}
+		if (v instanceof Uint8Array) return { __kw_ipc: "u8", b64: ShimBuffer.from(v).toString("base64") };
+		if (v instanceof RegExp) return { __kw_ipc: "re", source: v.source, flags: v.flags };
+		if (v instanceof Map) return { __kw_ipc: "map", entries: [...v.entries()] };
+		if (v instanceof Set) return { __kw_ipc: "set", values: [...v.values()] };
+		return v;
+	});
+	return `${json === undefined ? "null" : json}\n`;
+}
+
+function decodeIpcLine(line: string): unknown {
+	return JSON.parse(line, (_k, v) => {
+		if (v && typeof v === "object" && "__kw_ipc" in v) {
+			const tag = (v as Record<string, any>).__kw_ipc;
+			if (tag === "bi") return BigInt(v.v);
+			if (tag === "err") {
+				const err = new Error(v.message);
+				err.name = v.name || "Error";
+				if (v.stack) err.stack = v.stack;
+				if (v.extra) Object.assign(err, v.extra);
+				return err;
+			}
+			if (tag === "u8") return ShimBuffer.from(v.b64, "base64");
+			if (tag === "re") return new RegExp(v.source, v.flags);
+			if (tag === "map") return new Map(v.entries);
+			if (tag === "set") return new Set(v.values);
+		}
+		return v;
+	});
+}
+
+function hasIpcStdio(stdio: unknown): boolean {
+	return Array.isArray(stdio) && stdio.includes("ipc");
+}
+
 function parseWaitStatus(status: number): { exitCode: number | null; signalCode: string | null } {
 	if ((status & 0x7f) === 0) {
 		return { exitCode: (status >> 8) & 0xff, signalCode: null };
@@ -46,7 +88,95 @@ function envToList(env: Record<string, string | undefined>): string[] {
 	return out;
 }
 
-export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, proc: NodeProcess): Record<string, any> {
+export function setupChildIpc(proc: NodeProcess, netMod: Record<string, any>): void {
+	const sockPath = proc.env.KWJS_IPC_SOCK;
+	if (!sockPath) return;
+	delete proc.env.KWJS_IPC_SOCK;
+
+	const sock = netMod.createConnection(sockPath);
+	let closed = false;
+	let buf = "";
+	const pendingIn: unknown[] = [];
+
+	const deliver = (msg: unknown) => {
+		if (proc.listenerCount("message") > 0) {
+			proc.emit("message", msg);
+		} else {
+			pendingIn.push(msg);
+		}
+	};
+
+	proc.on("newListener", (ev: string | symbol) => {
+		if (ev === "message" && pendingIn.length > 0) {
+			const items = pendingIn.splice(0, pendingIn.length);
+			queueMicrotask(() => {
+				for (const m of items) {
+					if (!closed) proc.emit("message", m);
+				}
+			});
+		}
+	});
+
+	sock.on("data", (chunk: ShimBuffer | string) => {
+		buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+		let nl: number;
+		while ((nl = buf.indexOf("\n")) >= 0) {
+			const line = buf.slice(0, nl);
+			buf = buf.slice(nl + 1);
+			if (!line) continue;
+			try {
+				deliver(decodeIpcLine(line));
+			} catch {
+				// ignore malformed frame
+			}
+		}
+	});
+
+	const closeIpc = () => {
+		if (closed) return;
+		closed = true;
+		proc.connected = false;
+		sock.unref?.();
+		sock.destroy?.();
+		proc.emit("disconnect");
+	};
+
+	sock.on("end", closeIpc);
+	sock.on("close", closeIpc);
+	sock.on("error", closeIpc);
+
+	proc.connected = true;
+	proc.channel = {
+		ref: () => { sock.ref?.(); },
+		unref: () => { sock.unref?.(); },
+	};
+	proc.send = (msg: unknown, _sendHandle?: unknown, _options?: unknown, cb?: (err: Error | null) => void) => {
+		const callback = typeof _sendHandle === "function" ? (_sendHandle as (err: Error | null) => void)
+			: typeof _options === "function" ? (_options as (err: Error | null) => void)
+				: cb;
+		if (closed || !proc.connected) {
+			const err = new Error("Channel closed");
+			if (callback) queueMicrotask(() => callback(err));
+			return false;
+		}
+		sock.write(encodeIpcLine(msg), () => callback?.(null));
+		return true;
+	};
+	proc.disconnect = () => {
+		if (closed) return;
+		sock.end?.();
+		closeIpc();
+	};
+}
+
+let ipcSeq = 0;
+
+export function createChildProcessModule(
+	sys: SyscallClient,
+	loop: EventLoop,
+	proc: NodeProcess,
+	netMod?: Record<string, any>,
+): Record<string, any> {
 	class ChildProcess extends EventEmitter {
 		pid: number | undefined;
 		stdin: Writable | null = null;
@@ -56,9 +186,14 @@ export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, pr
 		exitCode: number | null = null;
 		signalCode: string | null = null;
 		killed = false;
+		connected = false;
+		channel: { ref(): void; unref(): void } | null = null;
+		send?: (msg: unknown, sendHandle?: unknown, options?: unknown, cb?: (err: Error | null) => void) => boolean;
+		disconnect?: () => void;
 		#refd = false;
 		#exited = false;
 		#openPipes = 0;
+		#ipcCleanup?: () => void;
 
 		ref(): this {
 			if (!this.#exited && !this.#refd) {
@@ -95,7 +230,94 @@ export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, pr
 				argv = [sh, "-c", cmdStr];
 			}
 			const stdio = parseStdioOption(opts.stdio);
-			const env = opts.env ? envToList(opts.env) : envToList(proc.env);
+			const wantIpc = Boolean(opts._ipc || hasIpcStdio(opts.stdio)) && Boolean(netMod);
+			const envMap: Record<string, string | undefined> = opts.env ? { ...opts.env } : { ...proc.env };
+
+			if (wantIpc && netMod) {
+				const sockPath = `/tmp/.kwjs-ipc-${proc.pid}-${++ipcSeq}.sock`;
+				sys.rm(sockPath, 0);
+				const server = netMod.createServer();
+				let peerSock: any = null;
+				let ipcClosed = false;
+				let inBuf = "";
+				const pendingOut: Array<{ line: string; cb?: (err: Error | null) => void }> = [];
+
+				const cleanupIpc = () => {
+					if (ipcClosed) return;
+					ipcClosed = true;
+					this.connected = false;
+					try { server.close(); } catch {}
+					try { peerSock?.destroy?.(); } catch {}
+					sys.rm(sockPath, 0);
+					this.emit("disconnect");
+				};
+				this.#ipcCleanup = cleanupIpc;
+
+				server.on("connection", (sock: any) => {
+					peerSock = sock;
+					try { server.close(); } catch {}
+					sys.rm(sockPath, 0);
+					if (ipcClosed) {
+						sock.destroy?.();
+						return;
+					}
+					for (const item of pendingOut.splice(0, pendingOut.length)) {
+						sock.write(item.line, () => item.cb?.(null));
+					}
+					sock.on("data", (chunk: ShimBuffer | string) => {
+						inBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+						let nl: number;
+						while ((nl = inBuf.indexOf("\n")) >= 0) {
+							const line = inBuf.slice(0, nl);
+							inBuf = inBuf.slice(nl + 1);
+							if (!line) continue;
+							try {
+								this.emit("message", decodeIpcLine(line));
+							} catch {
+								// ignore malformed frame
+							}
+						}
+					});
+					sock.on("end", cleanupIpc);
+					sock.on("close", cleanupIpc);
+					sock.on("error", cleanupIpc);
+				});
+				server.on("error", () => {});
+				server.listen(sockPath);
+				// Unref server/ipc so child exit cleanly tears down even if child never connected
+				server.unref?.();
+
+				this.connected = true;
+				this.channel = {
+					ref: () => { peerSock?.ref?.(); },
+					unref: () => { peerSock?.unref?.(); },
+				};
+				this.send = (msg: unknown, _sendHandle?: unknown, _options?: unknown, cb?: (err: Error | null) => void) => {
+					const callback = typeof _sendHandle === "function" ? (_sendHandle as (err: Error | null) => void)
+						: typeof _options === "function" ? (_options as (err: Error | null) => void)
+							: cb;
+					if (ipcClosed || !this.connected) {
+						const err = new Error("Channel closed");
+						if (callback) queueMicrotask(() => callback(err));
+						return false;
+					}
+					const line = encodeIpcLine(msg);
+					if (peerSock) {
+						peerSock.write(line, () => callback?.(null));
+					} else {
+						pendingOut.push({ line, cb: callback });
+					}
+					return true;
+				};
+				this.disconnect = () => {
+					if (ipcClosed) return;
+					try { peerSock?.end?.(); } catch {}
+					cleanupIpc();
+				};
+				envMap.KWJS_IPC_SOCK = sockPath;
+			}
+
+			const env = envToList(envMap);
 
 			const sp = sys.procSpawn({
 				exe,
@@ -108,6 +330,7 @@ export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, pr
 				nonblockPipes: true,
 			});
 			if (sp.err || !sp.res) {
+				this.#ipcCleanup?.();
 				queueMicrotask(() => this.emit("error", makeErrnoError(sp.err || 2, "spawn", exe)));
 				return;
 			}
@@ -195,6 +418,7 @@ export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, pr
 
 		#maybeEmitClose(): void {
 			if (this.#exited && this.#openPipes === 0) {
+				this.#ipcCleanup?.();
 				this.unref();
 				this.emit("close", this.exitCode, this.signalCode);
 			}
@@ -381,7 +605,13 @@ export function createChildProcessModule(sys: SyscallClient, loop: EventLoop, pr
 	function fork(modulePath: string, argsOrOpts?: string[] | Record<string, any>, maybeOpts?: Record<string, any>): ChildProcess {
 		const args = Array.isArray(argsOrOpts) ? argsOrOpts : [];
 		const opts = Array.isArray(argsOrOpts) ? (maybeOpts ?? {}) : (argsOrOpts ?? {});
-		return spawn(proc.execPath, [modulePath, ...args], { stdio: opts.silent ? "pipe" : "inherit", ...opts });
+		const execPath = typeof opts.execPath === "string" ? opts.execPath : proc.execPath;
+		const execArgv = Array.isArray(opts.execArgv) ? (opts.execArgv as string[]) : [];
+		return spawn(execPath, [...execArgv, modulePath, ...args], {
+			stdio: opts.silent ? "pipe" : "inherit",
+			...opts,
+			_ipc: true,
+		});
 	}
 
 	const mod = {

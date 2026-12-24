@@ -200,8 +200,8 @@ int main(void) {
 	mkdir("/data/.codex", 0755);
 	if (access("/data/workspace/README.md", F_OK) != 0) {
 		write_file_str("/data/workspace/README.md",
-			"# Browser Workspace (Pure-Wasm64 GNU/Linux 7.3 + OPFS)\n\n"
-			"Running 100% pure-wasm64 Linux 7.3 (zero ARM emulator) with:\n"
+			"# Browser Workspace (Pure-Wasm64 GNU/Linux 7.4 + OPFS)\n\n"
+			"Running 100% pure-wasm64 Linux 7.4 (zero ARM emulator) with:\n"
 			"- Host-JS Node 22+ (kwjs) running T3 Code server & OpenCode\n"
 			"- Pure-wasm64 GNU userland (coreutils, grep, sed, gawk, diffutils, patch, tar, gzip, findutils, make, jq, curl)\n"
 			"- Pure-wasm64 GNU Bash, Python 3.14, Git, Codex CLI\n");
@@ -237,7 +237,7 @@ int main(void) {
 	setenv("REKERNEL_FETCH_PROXY", "http://10.0.3.1:8080", 1);
 	(void)chdir("/data/workspace");
 
-	fprintf(stderr, "[init] pure-wasm64 Linux 7.3 ready (ZERO kwemu) — starting T3 Code on host-JS V8...\n");
+	fprintf(stderr, "[init] pure-wasm64 Linux 7.4 ready (ZERO kwemu) — starting T3 Code on host-JS V8...\n");
 	fflush(stderr);
 
 	/* The host may not serve kwjs's port yet. */
