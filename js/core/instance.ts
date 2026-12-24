@@ -187,6 +187,8 @@ export interface CreateKernelOptions {
 	 * interpreter only.
 	 */
 	jit?: boolean;
+	/** Reject non-MMU native wasm64 binaries at execve() time (enforces untrusted-guest SFI verification). */
+	requireMmu?: boolean;
 	/**
 	 * Guest address-space layout randomisation (ASLR): true appends
 	 * `kw.aslr=1` to the command line, which the bundled initramfs reads
@@ -1405,6 +1407,7 @@ export async function bootLocalKernel(
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
 			memory64: opts.memory64,
 			jit: opts.jit,
+			requireMmu: opts.requireMmu,
 			cpus: opts.cpus,
 			spawnCpu: platform.spawnCpu,
 			whyNoCpus: platform.whyNoCpus,

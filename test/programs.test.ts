@@ -16,17 +16,18 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { createKernel, FileDisk } from "../js/node.ts";
+import { buildExecveAdversarialBinaries, buildMmuModule } from "./mmu-wasm-builder.ts";
 
 const kernel = path.resolve(process.env.UNKERNEL_TEST_PROGRAMS_KERNEL ?? "vendor/build/programs.wasm");
 const skip = !existsSync(kernel) && `no ${kernel}`;
 
 /** Boot, run `command`, a program of /bin with its arguments, and return the console's output. `disk` is a file that is /dev/wda. */
-async function boot(command: string, cpus: number, worker: boolean, disk?: string): Promise<string> {
+async function boot(command: string, cpus: number, worker: boolean, disk?: string, requireMmu?: boolean): Promise<string> {
 	const decoder = new TextDecoder();
 	const logs: string[] = [];
 	let output = "";
 	const vm = await createKernel({
-		kernel, cpus, worker, memoryMiB: 256,
+		kernel, cpus, worker, memoryMiB: 256, requireMmu,
 		disks: disk ? [worker ? { kind: "file", path: disk } : new FileDisk(disk)] : [],
 		cmdline: `console=hvc0 quiet${cpus > 1 ? " kw.smp=boot" : ""} run=${command}`,
 		log: (m) => logs.push(m),
@@ -64,6 +65,33 @@ describe("native wasm64 programs", { skip, concurrency: true }, () => {
 			writeFileSync(disk, new Uint8Array(1 << 20));
 			assert.match(await boot("prog leave-mapped /dev/wda", cpus, worker, disk), /^init: status 0 signal 0$/m);
 			assert.equal(readFileSync(disk).subarray(4096, 4121).toString(), "written through a mapping");
+		});
+		it(`reject untrusted malicious and non-MMU binaries at execve() time under requireMmu (${name})`, async (t) => {
+			const dir = mkdtempSync(path.join(tmpdir(), "programs-mmu-reject-"));
+			t.after(() => rmSync(dir, { recursive: true }));
+			const disk = path.join(dir, "untrusted.img");
+			const bins = [
+				...buildExecveAdversarialBinaries(),
+				{ name: "stripped_non_mmu", bytes: buildMmuModule({ omitMmuSection: true }) },
+			];
+			const total = 4 + bins.reduce((acc, b) => acc + 4 + b.bytes.length, 0);
+			const buf = new Uint8Array(Math.max(1 << 20, ((total + 4095) & ~4095)));
+			const dv = new DataView(buf.buffer);
+			let off = 0;
+			dv.setUint32(off, bins.length, true);
+			off += 4;
+			for (const b of bins) {
+				dv.setUint32(off, b.bytes.length, true);
+				off += 4;
+				buf.set(b.bytes, off);
+				off += b.bytes.length;
+			}
+			writeFileSync(disk, buf);
+			const output = await boot("mmu exec-reject /dev/wda", cpus, worker, disk, true);
+			const lines = output.split("\n");
+			assert.deepEqual(lines.filter((l) => l.startsWith("not ok")), [], output);
+			assert.equal(lines.filter((l) => l.startsWith("ok exec_reject_")).length, bins.length, output);
+			assert.match(output, /^init: status 0 signal 0$/m);
 		});
 	}
 });

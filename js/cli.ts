@@ -735,7 +735,7 @@ async function forward(sock: Socket, guestPort: number): Promise<void> {
 }
 try {
 	const common = {
-		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), codeCacheMiB: codeCacheArg === undefined ? undefined : Number(codeCacheArg), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
+		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), requireMmu: flag("require-mmu"), aslr: flag("aslr"), codeCacheMiB: codeCacheArg === undefined ? undefined : Number(codeCacheArg), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
 		display: displaySize ?? (flag("display") || flag("gpu")),
 		gpu: flag("gpu"),
 		onDisplay: (m: DisplayMode | null) => log(m ? `[host] display: ${m.width}x${m.height}, stride ${m.stride}` : "[host] display: closed"),

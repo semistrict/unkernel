@@ -1327,6 +1327,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			zram: opts.zram,
 			zswap: opts.zswap,
 			jit: opts.jit,
+			requireMmu: opts.requireMmu,
 			aslr: opts.aslr,
 			codeCacheMiB: opts.codeCacheMiB,
 			cpus: opts.cpus,

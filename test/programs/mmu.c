@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -921,8 +922,109 @@ static const struct {
 	{ "deep_fork", test_deep_fork },
 };
 
+static int run_exec_reject(const char *disk_path)
+{
+	int dfd = open(disk_path, O_RDONLY);
+	if (dfd < 0) {
+		printf("not ok exec_reject: open %s failed (errno %d)\n", disk_path, errno);
+		return 1;
+	}
+	uint32_t count = 0;
+	if (read(dfd, &count, 4) != 4 || count == 0 || count > 64) {
+		printf("not ok exec_reject: bad count %u\n", count);
+		close(dfd);
+		return 1;
+	}
+	int failed = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t len = 0;
+		if (read(dfd, &len, 4) != 4 || len == 0 || len > 4 * 1024 * 1024) {
+			printf("not ok exec_reject_%u: bad len %u\n", i, len);
+			failed++;
+			break;
+		}
+		unsigned char *buf = malloc(len);
+		if (!buf) {
+			printf("not ok exec_reject_%u: oom\n", i);
+			failed++;
+			break;
+		}
+		size_t got = 0;
+		while (got < len) {
+			ssize_t n = read(dfd, buf + got, len - got);
+			if (n <= 0) break;
+			got += (size_t)n;
+		}
+		if (got != len) {
+			printf("not ok exec_reject_%u: short read %zu/%u\n", i, got, len);
+			free(buf);
+			failed++;
+			break;
+		}
+		char path[64];
+		snprintf(path, sizeof(path), "/tmp/untrusted_%u", i);
+		int wfd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+		if (wfd < 0 || write(wfd, buf, len) != (ssize_t)len) {
+			printf("not ok exec_reject_%u: write %s failed (errno %d)\n", i, path, errno);
+			if (wfd >= 0) close(wfd);
+			free(buf);
+			failed++;
+			continue;
+		}
+		close(wfd);
+		free(buf);
+		chmod(path, 0755);
+
+		int pfd[2];
+		if (pipe2(pfd, O_CLOEXEC) != 0) {
+			printf("not ok exec_reject_%u: pipe2 failed (errno %d)\n", i, errno);
+			unlink(path);
+			failed++;
+			continue;
+		}
+		pid_t pid = fork();
+		if (pid < 0) {
+			printf("not ok exec_reject_%u: fork failed (errno %d)\n", i, errno);
+			close(pfd[0]), close(pfd[1]);
+			unlink(path);
+			failed++;
+			continue;
+		}
+		if (!pid) {
+			close(pfd[0]);
+			char *eargv[] = { path, NULL };
+			char *eenvp[] = { NULL };
+			execve(path, eargv, eenvp);
+			/* O_CLOEXEC pipe is only still open if execve() genuinely failed! */
+			int err = errno;
+			(void)write(pfd[1], &err, sizeof(err));
+			close(pfd[1]);
+			_exit(err == ENOEXEC ? 77 : 99);
+		}
+		close(pfd[1]);
+		int child_err = 0;
+		ssize_t rn = read(pfd[0], &child_err, sizeof(child_err));
+		close(pfd[0]);
+		int st = status_of(pid);
+		unlink(path);
+		if (rn == (ssize_t)sizeof(child_err) && child_err == ENOEXEC &&
+		    WIFEXITED(st) && WEXITSTATUS(st) == 77) {
+			printf("ok exec_reject_%u\n", i);
+		} else {
+			printf("not ok exec_reject_%u: rn=%zd child_err=%d status=0x%x\n", i, rn, child_err, st);
+			failed++;
+		}
+		fflush(stdout);
+	}
+	close(dfd);
+	return failed ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc >= 3 && strcmp(argv[1], "exec-reject") == 0)
+		return run_exec_reject(argv[2]);
+
 	int failed = 0;
 	if (argc >= 3) {
 		int n = atoi(argv[2]);

@@ -107,6 +107,8 @@ export interface CpuInit {
 	clock?: Float64Array;
 	/** Offer kwemu's JIT tier on this CPU (KernelConfig.jit). */
 	jit: boolean;
+	/** Reject non-MMU native wasm64 programs on this CPU (KernelConfig.requireMmu). */
+	requireMmu?: boolean;
 	/** The memory is a memory64 one (the JIT's modules import it as such). */
 	memory64: boolean;
 	/** Where this CPU's JIT host mirrors its counters (JIT_MIRROR_WORDS on a SharedArrayBuffer), for CPU 0's stats(). */
@@ -337,6 +339,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	programs = new ProgramHost({
 		memory: () => memory,
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
+		requireMmu: init.requireMmu,
 	});
 	const progPeer: ProgPeer = { post: (msg) => port.post({ t: "prog", msg }) };
 	programs.addPeer(progPeer);

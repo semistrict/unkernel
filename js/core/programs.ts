@@ -19,6 +19,7 @@
 // Universal: no node: imports, no DOM.
 
 import { STACK_DROPPED } from "./wasi.ts";
+import { hasMmuSection, isAllowedMmuEnvFunc, verifyMmuModule } from "./mmu-verify.ts";
 
 // The kernel's, not WASI's.
 const ENOENT = -2;
@@ -264,6 +265,8 @@ export interface ProgramHostOptions {
 	/** The kernel's memory, read at call time (boot may switch memory types). */
 	memory: () => WebAssembly.Memory;
 	log?: (msg: string) => void;
+	/** Reject non-MMU guest binaries at execve() time (enforces untrusted guest isolation). */
+	requireMmu?: boolean;
 }
 
 /** Cross-CPU program module sharing message (sent over Worker MessagePort, never BroadcastChannel). */
@@ -288,8 +291,12 @@ export class ProgramHost {
 	#peers = new Set<ProgPeer>();
 	#shared = new Map<bigint, Program>();
 	#waiters = new Map<bigint, Array<(p: Program | undefined) => void>>();
-	/** What every program may import, from this CPU's kernel instance. Undefined: this kernel runs none. */
+	/** What every non-MMU program may import, from this CPU's kernel instance. Undefined: this kernel runs none. */
 	#env: Record<string, unknown> | undefined;
+	/** Strict allowlisted imports for MMU-isolated guests (never exposes kernel internals or __indirect_function_table). */
+	#mmuEnv: Record<string, unknown> | undefined;
+	/** Kernel user-stack-pointer global, bound exclusively to `env.__stack_pointer` for MMU guests. */
+	#usp: WebAssembly.Global | undefined;
 	#slots: TableSlots | undefined;
 	#trap: Trap | undefined;
 
@@ -332,6 +339,7 @@ export class ProgramHost {
 		if (!msg || typeof msg !== "object") return;
 		if (msg.t === "mod") {
 			if (!(msg.module instanceof WebAssembly.Module)) return;
+			if (!msg.mmu && this.#opts.requireMmu) return;
 			const program: Program = {
 				key: msg.key,
 				size: msg.size,
@@ -384,6 +392,24 @@ export class ProgramHost {
 			env.kw_uk_mmu_fault = kernel.kw_uk_mmu_fault_pfn;
 		}
 		this.#env = env;
+
+		// Build strict allowlisted import object for MMU-isolated guests:
+		// never expose __indirect_function_table, _start, kw_resume, kw_uk_trap, kw_uk_usp, or internal helpers.
+		const mmuEnv: Record<string, unknown> = { memory: this.#opts.memory() };
+		if (typeof kernel.kw_uk_mmu_fault_pfn === "function") {
+			mmuEnv.kw_uk_mmu_fault = kernel.kw_uk_mmu_fault_pfn;
+		}
+		if (kernel.kw_uk_tls instanceof WebAssembly.Global) {
+			mmuEnv.kw_uk_tls = kernel.kw_uk_tls;
+		}
+		for (const [name, val] of Object.entries(kernel)) {
+			if (name === "kw_uk_mmu_fault") continue;
+			if (typeof val === "function" && isAllowedMmuEnvFunc(name)) {
+				mmuEnv[name] = val;
+			}
+		}
+		this.#mmuEnv = mmuEnv;
+		this.#usp = kernel.kw_uk_usp instanceof WebAssembly.Global ? kernel.kw_uk_usp : undefined;
 		this.#trap = WebAssembly.promising(kernel.kw_uk_trap as (sig: number) => unknown) as Trap;
 	}
 
@@ -483,10 +509,11 @@ export class ProgramHost {
 					if (!p?.module || !p.layout) return ENOENT;
 					if (!p.missing) {
 						try {
+							const allowedEnv = p.mmu ? this.#mmuEnv! : this.#env!;
 							p.missing = missingSymbols(
 								p.module,
 								p.layout,
-								(name) => name in this.#env! || name === "__memory_base" || name === "__table_base" || (!!p.mmu && name === "pt"),
+								(name) => name in allowedEnv || name === "__memory_base" || name === "__table_base" || (!!p.mmu && (name === "pt" || name === "__stack_pointer")),
 							);
 						} catch {
 							return ENOEXEC;
@@ -612,22 +639,38 @@ export class ProgramHost {
 	async #compile(program: Program): Promise<void> {
 		this.#remember(program);
 		try {
-			const module = await WebAssembly.compile(program.bytes!);
+			const bytes = program.bytes!;
+			const mmu = hasMmuSection(bytes);
+			if (!mmu && this.#opts.requireMmu) {
+				throw new Error("MMU isolation is required (missing rekernel.mmu section)");
+			}
+			if (mmu) {
+				if (typeof this.#mmuEnv?.kw_uk_mmu_fault !== "function") {
+					throw new Error("kernel does not support MMU ABI v2 (missing kw_uk_mmu_fault_pfn)");
+				}
+				// Verify untrusted MMU guest binary BEFORE passing bytes to WebAssembly.compile().
+				verifyMmuModule(bytes);
+			}
+			const module = await WebAssembly.compile(bytes);
 			const section = WebAssembly.Module.customSections(module, "dylink.0")[0];
 			const layout = section && parseDylink(new Uint8Array(section));
 			if (!layout) throw new Error("it is not position-independent");
 			const mmuSecs = WebAssembly.Module.customSections(module, MMU_SECTION);
-			const mmu = mmuSecs.length > 0;
+			if ((mmuSecs.length > 0) !== mmu) {
+				throw new Error("inconsistent rekernel.mmu custom section");
+			}
 			if (mmu) {
 				const ver = new Uint8Array(mmuSecs[0]!)[0] ?? 0;
 				if (ver !== MMU_ABI_VERSION) {
 					throw new Error(`unsupported MMU ABI version ${ver} (expected ${MMU_ABI_VERSION})`);
 				}
-				if (typeof this.#env?.kw_uk_mmu_fault_pfn !== "function") {
-					throw new Error("kernel does not support MMU ABI v2 (missing kw_uk_mmu_fault_pfn)");
-				}
 			}
-			const missing = missingSymbols(module, layout, (name) => name in this.#env! || name === "__memory_base" || name === "__table_base" || (mmu && name === "pt"));
+			const allowedEnv = mmu ? this.#mmuEnv! : this.#env!;
+			const missing = missingSymbols(
+				module,
+				layout,
+				(name) => name in allowedEnv || name === "__memory_base" || name === "__table_base" || (mmu && (name === "pt" || name === "__stack_pointer")),
+			);
 			const exports = WebAssembly.Module.exports(module);
 			if (!exports.some((x) => x.name === ENTRY)) throw new Error(`it has no ${ENTRY}`);
 			if (mmu) {
@@ -689,10 +732,13 @@ export class ProgramHost {
 		const { program } = running;
 		const pt = this.#pts.get(ptHandle);
 		if (!pt || !program.mmu) return EINVAL;
-		const usp = this.#env?.kw_uk_usp;
-		if (!(usp instanceof WebAssembly.Global)) throw new Error("kernel has no kw_uk_usp");
-		if (typeof this.#env?.kw_uk_mmu_fault_pfn !== "function") {
+		if (!this.#usp) throw new Error("kernel has no kw_uk_usp");
+		if (typeof this.#mmuEnv?.kw_uk_mmu_fault !== "function") {
 			throw new Error("kernel does not support MMU ABI v2 (missing kw_uk_mmu_fault_pfn)");
+		}
+		// Enforce the static fast-path precondition: __memory_base is page-aligned and <= 256 MiB.
+		if (memBase < 0n || (memBase & 0xfffn) !== 0n || memBase > 0x1000_0000n) {
+			throw new Error(`invalid MMU memBase 0x${memBase.toString(16)}`);
 		}
 		if (this.#cache.delete(program.key)) this.#cache.set(program.key, program);
 		// Private table 0 holds the program's own functions; we only need 5 slots in the kernel table.
@@ -704,9 +750,9 @@ export class ProgramHost {
 			...program.missing,
 			env: {
 				...program.missing!.env,
-				...this.#env,
+				...this.#mmuEnv,
 				pt: pt.memory,
-				__stack_pointer: usp,
+				__stack_pointer: this.#usp,
 				__memory_base: new WebAssembly.Global({ value: "i64" }, memBase),
 				__table_base: new WebAssembly.Global({ value: "i64" }, tableBase),
 			} as WebAssembly.ModuleImports,
