@@ -69,6 +69,36 @@ function isRegexPrecedingKeyword(src: string, start: number, len: number): boole
 	}
 }
 
+/**
+ * Whether the `{` at `pos` opens a block (or a function or class body) rather than an object
+ * literal. A `/` after the matching `}` starts a regex after a block, and divides after an object.
+ */
+function opensBlock(src: string, pos: number, prev: number): boolean {
+	if (prev === PREV_EXPR_END) return true; // `)`, a name, `try`
+	let i = pos - 1;
+	while (i >= 0 && src.charCodeAt(i) <= 32) i--;
+	if (i < 0) return true;
+	const c = src.charCodeAt(i);
+	if (c === 41 || c === 59 || c === 125) return true; // ) ; }
+	if (c === 123) return src.charCodeAt(i - 1) !== 36; // { but not ${
+	if (c === 62) return src.charCodeAt(i - 1) === 61; // =>
+	if (!isIdPart(c)) return false;
+	const start = src.startsWith("else", i - 3) ? i - 3 : src.startsWith("do", i - 1) ? i - 1 : -1;
+	return start >= 0 && !isIdPart(src.charCodeAt(start - 1));
+}
+
+/** Whether the `(` at `pos` holds the condition of a statement, which a regex may directly follow. */
+function opensCondition(src: string, pos: number): boolean {
+	let end = pos;
+	while (end > 0 && src.charCodeAt(end - 1) <= 32) end--;
+	let start = end;
+	while (start > 0 && isIdPart(src.charCodeAt(start - 1))) start--;
+	if (src.charCodeAt(start - 1) === 46) return false;
+	const word = end - start > 5 ? "" : src.slice(start, end);
+	return word === "if" || word === "for" || word === "while" || word === "with"
+		|| (word === "await" && opensCondition(src, start));
+}
+
 function isMethodModifier(src: string, start: number, len: number): boolean {
 	const c0 = src.charCodeAt(start);
 	if (len === 3) return (c0 === 103 && src.startsWith("get", start)) || (c0 === 115 && src.startsWith("set", start));
@@ -179,6 +209,8 @@ function skipInitializerExpr(src: string, pos: number, stop1: number, stop2: num
 	let br = 0, pa = 0, bk = 0;
 	let prev = PREV_REGEX_OK;
 	const tplStack: number[] = [];
+	const blocks: boolean[] = [];
+	const conditions: boolean[] = [];
 
 	while (i < len) {
 		const c = src.charCodeAt(i);
@@ -276,10 +308,10 @@ function skipInitializerExpr(src: string, pos: number, stop1: number, stop2: num
 			prev = PREV_EXPR_END;
 			continue;
 		}
-		if (c === 123) { br++; if (tplStack.length > 0) tplStack[tplStack.length - 1]!++; prev = PREV_REGEX_OK; i++; continue; }
-		if (c === 125) { br--; if (tplStack.length > 0) tplStack[tplStack.length - 1]!--; prev = PREV_REGEX_OK; i++; continue; }
-		if (c === 40) { pa++; prev = PREV_REGEX_OK; i++; continue; }
-		if (c === 41) { pa--; prev = PREV_EXPR_END; i++; continue; }
+		if (c === 123) { br++; blocks.push(opensBlock(src, i, prev)); if (tplStack.length > 0) tplStack[tplStack.length - 1]!++; prev = PREV_REGEX_OK; i++; continue; }
+		if (c === 125) { br--; if (tplStack.length > 0) tplStack[tplStack.length - 1]!--; prev = blocks.pop() ? PREV_REGEX_OK : PREV_EXPR_END; i++; continue; }
+		if (c === 40) { pa++; conditions.push(opensCondition(src, i)); prev = PREV_REGEX_OK; i++; continue; }
+		if (c === 41) { pa--; prev = conditions.pop() ? PREV_REGEX_OK : PREV_EXPR_END; i++; continue; }
 		if (c === 91) { bk++; prev = PREV_REGEX_OK; i++; continue; }
 		if (c === 93) { bk--; prev = PREV_EXPR_END; i++; continue; }
 		if (c === 46) { prev = PREV_DOT; i++; continue; }
@@ -380,6 +412,8 @@ export function hasStaticEsmSyntax(src: string): boolean {
 	let depth = 0;
 	let prev = PREV_REGEX_OK;
 	const tplStack: number[] = [];
+	const blocks: boolean[] = [];
+	const conditions: boolean[] = [];
 
 	while (i < len) {
 		const c = src.charCodeAt(i);
@@ -473,6 +507,8 @@ export function hasStaticEsmSyntax(src: string): boolean {
 		if (c === 123 || c === 40 || c === 91) {
 			depth++;
 			if (c === 123 && tplStack.length > 0) tplStack[tplStack.length - 1]!++;
+			if (c === 123) blocks.push(opensBlock(src, i, prev));
+			else if (c === 40) conditions.push(opensCondition(src, i));
 			prev = PREV_REGEX_OK;
 			i++;
 			continue;
@@ -480,7 +516,7 @@ export function hasStaticEsmSyntax(src: string): boolean {
 		if (c === 125 || c === 41 || c === 93) {
 			if (depth > 0) depth--;
 			if (c === 125 && tplStack.length > 0) tplStack[tplStack.length - 1]!--;
-			prev = PREV_EXPR_END;
+			prev = (c === 125 && blocks.pop()) || (c === 41 && conditions.pop()) ? PREV_REGEX_OK : PREV_EXPR_END;
 			i++;
 			continue;
 		}
@@ -551,6 +587,8 @@ export function transformEsmSource(src: string, dynamicImportOnly = false): stri
 	let depth = 0;
 	let prev = PREV_REGEX_OK;
 	const tplStack: number[] = [];
+	const blocks: boolean[] = [];
+	const conditions: boolean[] = [];
 
 	while (i < len) {
 		const c = src.charCodeAt(i);
@@ -859,6 +897,8 @@ export function transformEsmSource(src: string, dynamicImportOnly = false): stri
 		if (c === 123 || c === 40 || c === 91) {
 			depth++;
 			if (c === 123 && tplStack.length > 0) tplStack[tplStack.length - 1]!++;
+			if (c === 123) blocks.push(opensBlock(src, i, prev));
+			else if (c === 40) conditions.push(opensCondition(src, i));
 			prev = PREV_REGEX_OK;
 			i++;
 			continue;
@@ -866,7 +906,7 @@ export function transformEsmSource(src: string, dynamicImportOnly = false): stri
 		if (c === 125 || c === 41 || c === 93) {
 			if (depth > 0) depth--;
 			if (c === 125 && tplStack.length > 0) tplStack[tplStack.length - 1]!--;
-			prev = PREV_EXPR_END;
+			prev = (c === 125 && blocks.pop()) || (c === 41 && conditions.pop()) ? PREV_REGEX_OK : PREV_EXPR_END;
 			i++;
 			continue;
 		}

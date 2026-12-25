@@ -401,6 +401,9 @@ export function createTlsModule(netMod: Record<string, any>): Record<string, any
 		createServer: () => { throw new Error("tls.createServer is not implemented in host-JS shim"); },
 		checkServerIdentity: () => undefined,
 		rootCertificates: [] as string[],
+		// The engine trusts the webpki roots it was built with, and cannot list or replace them.
+		getCACertificates: (_type?: string): string[] => [],
+		setDefaultCACertificates: (_certs: readonly string[]): void => {},
 		DEFAULT_MIN_VERSION: "TLSv1.2",
 		DEFAULT_MAX_VERSION: "TLSv1.3",
 		hasTlsEngine,
