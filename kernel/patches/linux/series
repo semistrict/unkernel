@@ -99,3 +99,6 @@ wasm-stop_machine-block-while-the-host-runs-the-CPU-.patch
 wasm-unikernel-keep-what-a-process-s-descriptors-are.patch
 wasm-16-KiB-of-command-line-and-an-error-for-what-do.patch
 sched-deadline-a-CPU-brings-the-bandwidth-for-its-ow.patch
+wasm-unikernel-a-copy-of-the-memory-for-posix_spawn-.patch
+wasm-unikernel-the-kernel-s-part-of-execve-of-a-prog.patch
+wasm-unikernel-thread-local-data-for-each-thread-of-.patch

@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 20:05:48 +0000
+Subject: [PATCH] wasm: unikernel: thread-local data for each thread of the
+ program linked in
+
+Compiled code finds thread-local data by __tls_base, a global of the CPU's
+instance, which nothing changed when tasks switched: all threads of a process
+had one copy. Set it where the thread pointer is set, to where musl puts a
+thread's copy.
+---
+ arch/wasm/include/asm/unikernel.h | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -19,10 +19,26 @@ struct linux_binprm;
+  */
+ __ASM_DECL(kw_uk_tls, iLONG)
+ 
++#ifdef CONFIG_SMP
++/*
++ * Where wasm-ld's code looks for the thread-local data of the program linked into the kernel.
++ * musl puts a thread's at the first multiple of its alignment that is GAP_ABOVE_TP
++ * (arch/wasm64/pthread_arch.h) or more above the thread pointer. (rekernel's wasm_pic pass has
++ * a program from a file find it there by itself.)
++ */
++#define KW_UK_GAP_ABOVE_TP	16
++__ASM_DECL(__tls_base, iLONG)
++#endif
++
+ static __always_inline void kw_uk_tls_store(unsigned long tp)
+ {
+ 	__asm__ volatile("local.get %0\n\t"
+ 			 "global.set kw_uk_tls" : : "r"(tp) : "memory");
++#ifdef CONFIG_SMP
++	tp += ALIGN(KW_UK_GAP_ABOVE_TP, __builtin_wasm_tls_align());
++	__asm__ volatile("local.get %0\n\t"
++			 "global.set __tls_base" : : "r"(tp) : "memory");
++#endif
+ }
+ 
+ static __always_inline unsigned long kw_uk_stack_pointer(void)

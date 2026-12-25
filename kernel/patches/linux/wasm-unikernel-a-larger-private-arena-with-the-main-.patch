@@ -16,10 +16,14 @@ runs on that stack.
 
 Memory that was never handed out is zero as it is. Clear only what may have
 been used, instead of faulting in every page of a large mmap() or brk().
+
+If the arena has no room for the stack, panic. The stack was at the start
+of the arena or in shared memory then, where the next program or a child
+overwrites it.
 ---
  arch/wasm/kernel/setup.c     | 34 +++++++++++--------
- arch/wasm/kernel/unikernel.c | 65 +++++++++++++++++++++++++-----------
- 2 files changed, 67 insertions(+), 32 deletions(-)
+ arch/wasm/kernel/unikernel.c | 64 +++++++++++++++++++++++++-----------
+ 2 files changed, 65 insertions(+), 33 deletions(-)
 
 diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
 --- a/arch/wasm/kernel/setup.c
@@ -149,7 +153,16 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	return (void *)addr;
  }
  
-@@ -4182,22 +4197,34 @@ static int kw_unikernel_after_snap(void *from_snap)
+@@ -4123,7 +4138,7 @@ static int kw_unikernel_after_snap(void *from_snap)
+ 		unsigned long cow_size = kw_uk_cow_heap_end - cow_start;
+ 		int cow_rc = wasm_uk_cow_init(cow_start, cow_size);
+ 		if (cow_rc != 0)
+-			pr_warn("unkernel: wasm_uk_cow_init(0x%lx, 0x%lx) failed: %d\n", cow_start, cow_size, cow_rc);
++			panic("unkernel: no private memory at 0x%lx, 0x%lx: %d", cow_start, cow_size, cow_rc);
+ 	}
+ #endif
+ 	uk_priv_init();
+@@ -4182,22 +4197,31 @@ static int kw_unikernel_after_snap(void *from_snap)
  	argv_buf[argc] = NULL;
  	envp_buf[envc] = NULL;
  
@@ -160,18 +173,19 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
 -		panic("unkernel: failed to allocate %zu KiB user stack", stack_kb);
 +	{
 +		unsigned long stack_bytes = ALIGN(stack_kb << 10, 65536UL);
-+		if (uk_priv_cur && uk_priv_end > uk_priv_cur + stack_bytes + (4UL << 20)) {
++
++		/* A process's own, so in its private memory, if there is any. */
++		if (!uk_priv_cur) {
++			stack = vzalloc(stack_bytes);
++		} else if (uk_priv_end - uk_priv_cur > stack_bytes) {
 +			uk_priv_end -= stack_bytes;
-+			kw_uk_priv_heap_end = uk_priv_end;
 +			stack = (void *)uk_priv_end;
 +		} else {
-+			kw_uk_priv_heap_end = uk_priv_end;
-+			stack = uk_priv_alloc(stack_bytes);
-+			if (!stack)
-+				stack = vzalloc(stack_bytes);
++			stack = NULL;
 +		}
++		kw_uk_priv_heap_end = uk_priv_end;
 +		if (!stack)
-+			panic("unkernel: failed to allocate %zu KiB user stack", stack_kb);
++			panic("unkernel: no memory for a stack of %zu KiB", stack_kb);
  
 -	ctx.argc = argc;
 -	ctx.argv = argv_buf;
@@ -188,12 +202,8 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
 -		vfree(stack);
 +		rc = kw_uk_call_on_stack(uk_run_main, &ctx,
 +					 ((unsigned long)stack + stack_bytes) & ~15UL);
-+		if (uk_priv_owns((unsigned long)stack)) {
-+			if ((unsigned long)stack < kw_uk_priv_heap_end)
-+				uk_priv_free((unsigned long)stack, stack_bytes);
-+		} else {
++		if (!uk_priv_owns((unsigned long)stack))
 +			vfree(stack);
-+		}
 +	}
  
  	ksys_sync();

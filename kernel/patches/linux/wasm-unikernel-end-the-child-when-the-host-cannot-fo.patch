@@ -5,9 +5,13 @@ Subject: [PATCH] wasm: unikernel: end the child when the host cannot fork()
 
 The child's task was left as copy_process() made it, never to run, and its
 parent waited for it for ever.
+
+The same goes for a child whose CPU does not come up. A signal for the
+parent must not end its wait for that child, which nothing else reaps. And
+take the pid of a child before it runs, as it may be gone right after.
 ---
- arch/wasm/kernel/unikernel.c | 28 +++++++++++++++++++++++++++-
- 1 file changed, 27 insertions(+), 1 deletion(-)
+ arch/wasm/kernel/unikernel.c | 72 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 62 insertions(+), 10 deletions(-)
 
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
 --- a/arch/wasm/kernel/unikernel.c
@@ -20,7 +24,17 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  #include <asm/irq.h>
  #include <asm/processor.h>
  #include <asm/ptrace.h>
-@@ -2268,6 +2269,31 @@ static long uk_fork_phase1_kstack(void *arg)
+@@ -1631,7 +1632,8 @@ static void uk_reap_cpu_fn(struct work_struct *w)
+ 	err = kw_uk_cpu_down(cpu);
+ #endif
+ 	mutex_unlock(&uk_fork_bringup_lock);
+-	if (err)
++	/* One that the host made no process for is not up, and may stay prepared for the next. */
++	if (err && cpu_online(cpu))
+ 		pr_err("unkernel: CPU%d of an ended process does not go down (%d)\n", cpu, err);
+ 	atomic_dec(&uk_cpus_leaving);
+ 	uk_free_cpu_slot(cpu);
+@@ -2268,23 +2270,70 @@ static long uk_fork_phase1_kstack(void *arg)
  	return 0;
  }
  
@@ -30,7 +44,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
 +}
 +
 +/*
-+ * The host made no process for @child, which so has never run: it ends as a
++ * The host has no process for @child, which so has never run: it ends as a
 + * task of this CPU, which also gives up its slot, and is waited for here. No
 + * other wait sees a child without an exit signal.
 + */
@@ -38,6 +52,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
 +{
 +	pid_t pid = task_pid_vnr(child);
 +	int cpu = raw_smp_processor_id();
++	sigset_t all, blocked;
 +
 +	child->exit_signal = 0;
 +	child->thread.fn = uk_fork_undone;
@@ -45,19 +60,67 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
 +	set_ti_thread_flag(task_thread_info(child), TIF_NEVER_RUN);
 +	child->thread_info.cpu = cpu;
 +	cpumask_copy(&child->cpus_mask, cpumask_of(cpu));
++	/* A signal would end the wait before the child has ended. */
++	sigfillset(&all);
++	sigprocmask(SIG_SETMASK, &all, &blocked);
 +	kw_uk_fork_wake(child);
 +	kernel_wait4(pid, NULL, __WALL, NULL);
++	sigprocmask(SIG_SETMASK, &blocked, NULL);
++}
++
++/* The CPU of a child for which the host has a process, a child of this CPU's. */
++static int uk_fork_cpu_online(int cpu)
++{
++	int err = kw_uk_cpu_up_target(cpu, CPUHP_ONLINE);
++
++	/*
++	 * No teardown asks for the end of a process whose CPU was never up. If
++	 * it has not ended either, the CPU may come up yet, and its slot is not
++	 * for another process: keep it.
++	 */
++	if (err && !wasm_uk_cpu_is_dead(cpu))
++		atomic_inc(&uk_cpu_slots[cpu].tasks);
++	return err;
 +}
 +
  static long uk_fork_parent_finish_kstack(void *arg)
  {
  	struct uk_fork_step *st = arg;
-@@ -2276,7 +2302,7 @@ static long uk_fork_parent_finish_kstack(void *arg)
- 	if (st->rc < 0) {
+-	int err;
++	long err = st->rc;
++	pid_t pid;
+ 
+-	if (st->rc < 0) {
++	if (err < 0)
  		WRITE_ONCE(kw_fork_started_cpu, -1);
- 		mutex_unlock(&uk_fork_bringup_lock);
+-		mutex_unlock(&uk_fork_bringup_lock);
 -		uk_free_cpu_slot(st->child_cpu);
+-		return st->rc;
+-	}
+-	err = kw_uk_cpu_up_target(st->child_cpu, CPUHP_ONLINE);
++	else
++		err = uk_fork_cpu_online(st->child_cpu);
+ 	mutex_unlock(&uk_fork_bringup_lock);
+-	if (err)
++	if (err) {
 +		uk_fork_undo(st->child);
- 		return st->rc;
- 	}
- 	err = kw_uk_cpu_up_target(st->child_cpu, CPUHP_ONLINE);
+ 		return err;
++	}
++	/* It may end, and be gone, as soon as it runs. */
++	pid = task_pid_vnr(st->child);
+ 	kw_uk_fork_wake(st->child);
+-	return task_pid_vnr(st->child);
++	return pid;
+ }
+ 
+ static long uk_fork_child_finish_kstack(void *arg)
+@@ -2308,6 +2357,9 @@ static long uk_sys_fork(unsigned long clone_flags)
+ 	/* Only the program linked into the kernel has its data in the COW range. */
+ 	if (uk_current_program())
+ 		return -ENOSYS;
++	/* Too little memory for any that is a process's own (setup_arch()). */
++	if (!kw_uk_cow_heap_end)
++		return -ENOMEM;
+ 
+ 	struct task_struct *parent = current;
+ 	struct uk_fork_step st;

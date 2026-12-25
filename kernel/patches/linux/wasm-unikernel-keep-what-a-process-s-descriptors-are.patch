@@ -16,7 +16,7 @@ own and say where they are (kw_uk_exec_keep).
 diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
 --- a/arch/wasm/kernel/unikernel.c
 +++ b/arch/wasm/kernel/unikernel.c
-@@ -2555,8 +2555,23 @@ struct uk_hnet_ep_entry {
+@@ -2581,8 +2581,23 @@ struct uk_hnet_ep_entry {
  	u64 data;
  };
  
@@ -42,7 +42,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  
  static bool uk_parse_outbound_addr(const void *sa, int salen,
  				   u8 *orig_af_out, u8 *conn_af_out,
-@@ -2655,12 +2670,10 @@ static void uk_fill_peer_sockaddr(const struct uk_hnet_fd *he, void *sa_out, int
+@@ -2681,12 +2696,10 @@ static void uk_fill_peer_sockaddr(const struct uk_hnet_fd *he, void *sa_out, int
  	}
  }
  
@@ -56,7 +56,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	long fl;
  	u8 nonblock;
  	int rc;
-@@ -2670,11 +2683,11 @@ static long uk_hnet_connect_fd(int fd, u8 orig_af, u8 conn_af, u8 sock_type,
+@@ -2696,11 +2709,11 @@ static long uk_hnet_connect_fd(int fd, u8 orig_af, u8 conn_af, u8 sock_type,
  		he->hfd_plus1 = 0;
  	}
  	fl = __se_sys_fcntl(fd, F_GETFL, 0);
@@ -70,7 +70,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	he->hfd_plus1 = (rc & 0x3fffffff) + 1;
  	he->orig_af = orig_af;
  	he->conn_af = conn_af;
-@@ -2691,12 +2704,10 @@ static long uk_hnet_connect_fd(int fd, u8 orig_af, u8 conn_af, u8 sock_type,
+@@ -2717,12 +2730,10 @@ static long uk_hnet_connect_fd(int fd, u8 orig_af, u8 conn_af, u8 sock_type,
  	}
  	return (rc & 0x40000000) ? -EINPROGRESS : 0;
  }
@@ -83,7 +83,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  static u32 uk_hnet_guest_dirty __section(".uk.user.bss");
  static s64 uk_hnet_seen_gen __section(".uk.user.bss");
  static u32 uk_fast_ticks __section(".uk.user.bss");
-@@ -2709,13 +2720,13 @@ static inline int uk_hnet_poll_blocking(const int *hfds, const u32 *evs,
+@@ -2735,13 +2746,13 @@ static inline int uk_hnet_poll_blocking(const int *hfds, const u32 *evs,
  
  static inline struct uk_hnet_fd *uk_hnet_get(long fd)
  {
@@ -100,7 +100,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  }
  
  typedef long (*uk_sys_fn_t)(const struct pt_regs *);
-@@ -2767,8 +2778,8 @@ static void uk_hnet_ep_del_fd(int fd)
+@@ -2793,8 +2804,8 @@ static void uk_hnet_ep_del_fd(int fd)
  	int i;
  
  	for (i = 0; i < UK_HNET_MAX_EP; i++) {
@@ -111,7 +111,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	}
  }
  
-@@ -2787,16 +2798,16 @@ static long uk_hnet_epoll_pwait(int epfd, struct epoll_event *events,
+@@ -2813,16 +2824,16 @@ static long uk_hnet_epoll_pwait(int epfd, struct epoll_event *events,
  	if (maxevents <= 0 || !events)
  		return __se_sys_epoll_pwait(epfd, (long)events, maxevents, timeout_ms, sigmask, sigsetsize);
  
@@ -134,7 +134,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  			revs[n_hnet] = 0;
  			n_hnet++;
  		}
-@@ -3154,7 +3165,7 @@ __uk_kstack_read(long a0, long a1, long a2)
+@@ -3180,7 +3191,7 @@ __uk_kstack_read(long a0, long a1, long a2)
  {
  	long ret;
  restart:
@@ -143,7 +143,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		struct uk_hnet_fd *he = uk_hnet_get(a0);
  		if (he) {
  			for (;;) {
-@@ -3175,7 +3186,7 @@ __uk_kstack_read(long a0, long a1, long a2)
+@@ -3201,7 +3212,7 @@ __uk_kstack_read(long a0, long a1, long a2)
  
  long __section(".text.kw_sys_read") kw_sys_read(long a0, long a1, long a2)
  {
@@ -152,7 +152,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		struct uk_hnet_fd *he = uk_hnet_get(a0);
  		if (he) {
  			long r = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)a1, (unsigned long)a2, 0);
-@@ -3191,7 +3202,7 @@ __uk_kstack_write(long a0, long a1, long a2)
+@@ -3217,7 +3228,7 @@ __uk_kstack_write(long a0, long a1, long a2)
  {
  	long ret;
  restart:
@@ -161,7 +161,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		struct uk_hnet_fd *he = uk_hnet_get(a0);
  		if (he) {
  			for (;;) {
-@@ -3211,13 +3222,13 @@ __uk_kstack_write(long a0, long a1, long a2)
+@@ -3237,13 +3248,13 @@ __uk_kstack_write(long a0, long a1, long a2)
  
  long __section(".text.kw_sys_write") kw_sys_write(long a0, long a1, long a2)
  {
@@ -177,7 +177,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  			uk_hnet_guest_dirty = 1;
  		}
  	}
-@@ -3229,7 +3240,7 @@ __uk_kstack_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
+@@ -3255,7 +3266,7 @@ __uk_kstack_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
  {
  	long ret;
  restart:
@@ -186,7 +186,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		struct uk_hnet_fd *he = uk_hnet_get(a0);
  		if (he) {
  			u32 fl = (u32)a3;
-@@ -3254,7 +3265,7 @@ __uk_kstack_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
+@@ -3280,7 +3291,7 @@ __uk_kstack_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
  long __section(".text.kw_sys_recvfrom")
  kw_sys_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
  {
@@ -195,7 +195,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		struct uk_hnet_fd *he = uk_hnet_get(a0);
  		if (he) {
  			u32 fl = (u32)a3;
-@@ -3318,14 +3329,14 @@ __uk_kstack_sendto(long a0, long a1, long a2, long a3, long a4, long a5)
+@@ -3344,14 +3355,14 @@ __uk_kstack_sendto(long a0, long a1, long a2, long a3, long a4, long a5)
  long __section(".text.kw_sys_sendto")
  kw_sys_sendto(long a0, long a1, long a2, long a3, long a4, long a5)
  {
@@ -212,7 +212,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  			uk_hnet_guest_dirty = 1;
  		}
  	}
-@@ -3337,7 +3348,7 @@ __uk_kstack_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
+@@ -3363,7 +3374,7 @@ __uk_kstack_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
  {
  	long ret;
  restart:
@@ -221,7 +221,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		ret = uk_hnet_epoll_pwait((int)a0, (struct epoll_event *)a1,
  					  (int)a2, (int)a3, a4, a5);
  	else
-@@ -3348,7 +3359,7 @@ __uk_kstack_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
+@@ -3374,7 +3385,7 @@ __uk_kstack_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
  long __section(".text.kw_sys_epoll_pwait")
  kw_sys_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
  {
@@ -230,7 +230,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		unsigned int cpu = smp_processor_id();
  		if (likely((++uk_fast_ticks & 1023U) != 0) &&
  		    !uk_hnet_guest_dirty &&
-@@ -3361,13 +3372,13 @@ kw_sys_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
+@@ -3387,13 +3398,13 @@ kw_sys_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
  			u64 *datas = uk_hnet_poll_datas;
  			u32 n_hnet = 0, i;
  			int epfd = (int)a0;
@@ -249,7 +249,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  						revs[n_hnet] = 0;
  						n_hnet++;
  					}
-@@ -3433,9 +3444,9 @@ __uk_kstack_socket(long a0, long a1, long a2)
+@@ -3459,9 +3470,9 @@ __uk_kstack_socket(long a0, long a1, long a2)
  restart:
  	ret = __se_sys_socket(a0, a1, a2);
  	if (ret >= 0 && ret < UK_HNET_MAX_FDS) {
@@ -262,7 +262,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	}
  	UK_KSTACK_EPILOGUE(ret, restart);
  }
-@@ -3451,7 +3462,7 @@ __uk_kstack_connect(long a0, long a1, long a2)
+@@ -3477,7 +3488,7 @@ __uk_kstack_connect(long a0, long a1, long a2)
  		if ((unsigned long)a0 < UK_HNET_MAX_FDS &&
  		    uk_parse_outbound_addr((const void *)a1, (int)a2,
  					   &orig_af, &conn_af, addr16, &port_be)) {
@@ -271,7 +271,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  			ret = uk_hnet_connect_fd((int)a0, orig_af, conn_af, stype, addr16, port_be);
  			goto out;
  		}
-@@ -3475,9 +3486,9 @@ __uk_kstack_bind(long a0, long a1, long a2)
+@@ -3501,9 +3512,9 @@ __uk_kstack_bind(long a0, long a1, long a2)
  			u16 gport = ntohs(sin->sin_port);
  			int hfd = wasm_hnet_claim_port(gport);
  			if (hfd >= 0) {
@@ -283,7 +283,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  				he->hfd_plus1 = hfd + 1;
  				he->local_ip = sin->sin_addr.s_addr;
  				he->peer_ip = 0;
-@@ -3534,21 +3545,21 @@ static long uk_hnet_accept_common(long a0, long a1, long a2, u32 flags)
+@@ -3560,21 +3571,21 @@ static long uk_hnet_accept_common(long a0, long a1, long a2, u32 flags)
  		wasm_hnet_close(new_hfd);
  		return (gfd < 0) ? gfd : -EMFILE;
  	}
@@ -314,7 +314,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		if (take > (int)sizeof(sin))
  			take = (int)sizeof(sin);
  		if (take > 0)
-@@ -3632,7 +3643,7 @@ __uk_kstack_recvmsg(long a0, long a1, long a2)
+@@ -3658,7 +3669,7 @@ __uk_kstack_recvmsg(long a0, long a1, long a2)
  {
  	long ret;
  restart:
@@ -323,7 +323,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		struct uk_hnet_fd *he = uk_hnet_get(a0);
  		struct user_msghdr *mh = (struct user_msghdr *)a1;
  		if (he && mh && mh->msg_iov) {
-@@ -3668,7 +3679,7 @@ __uk_kstack_writev(long a0, long a1, long a2)
+@@ -3694,7 +3705,7 @@ __uk_kstack_writev(long a0, long a1, long a2)
  {
  	long ret;
  restart:
@@ -332,7 +332,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		struct uk_hnet_fd *he = uk_hnet_get(a0);
  		if (he) {
  			const struct iovec *iov = (const struct iovec *)a1;
-@@ -3699,7 +3710,7 @@ __uk_kstack_readv(long a0, long a1, long a2)
+@@ -3725,7 +3736,7 @@ __uk_kstack_readv(long a0, long a1, long a2)
  {
  	long ret;
  restart:
@@ -341,7 +341,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		struct uk_hnet_fd *he = uk_hnet_get(a0);
  		if (he) {
  			const struct iovec *iov = (const struct iovec *)a1;
-@@ -3851,7 +3862,7 @@ __uk_kstack_fcntl(long a0, long a1, long a2)
+@@ -3877,7 +3888,7 @@ __uk_kstack_fcntl(long a0, long a1, long a2)
  		if (he)
  			he->nonblock = nb;
  		if ((unsigned long)a0 < UK_HNET_MAX_FDS)
@@ -350,7 +350,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	}
  	ret = __se_sys_fcntl(a0, a1, a2);
  	UK_KSTACK_EPILOGUE(ret, restart);
-@@ -3862,7 +3873,7 @@ __uk_kstack_close(long a0)
+@@ -3888,7 +3899,7 @@ __uk_kstack_close(long a0)
  {
  	long ret;
  restart:
@@ -359,7 +359,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		struct uk_hnet_fd *he = uk_hnet_get(a0);
  		if (he) {
  			int hfd = he->hfd_plus1 - 1;
-@@ -3870,12 +3881,12 @@ __uk_kstack_close(long a0)
+@@ -3896,12 +3907,12 @@ __uk_kstack_close(long a0)
  			wasm_hnet_close(hfd);
  		}
  		if ((unsigned long)a0 < UK_HNET_MAX_FDS) {
@@ -376,7 +376,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	}
  	ret = __se_sys_close(a0);
  	UK_KSTACK_EPILOGUE(ret, restart);
-@@ -3886,14 +3897,14 @@ __uk_kstack_epoll_ctl(long a0, long a1, long a2, long a3)
+@@ -3912,14 +3923,14 @@ __uk_kstack_epoll_ctl(long a0, long a1, long a2, long a3)
  {
  	long ret;
  restart:
@@ -394,7 +394,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  						found_i = i;
  				} else if (free_i < 0) {
  					free_i = i;
-@@ -3901,23 +3912,23 @@ __uk_kstack_epoll_ctl(long a0, long a1, long a2, long a3)
+@@ -3927,23 +3938,23 @@ __uk_kstack_epoll_ctl(long a0, long a1, long a2, long a3)
  			}
  			if (op == EPOLL_CTL_DEL) {
  				if (found_i >= 0)
@@ -427,7 +427,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  			uk_hnet_guest_dirty = 1;
  	}
  	ret = __se_sys_epoll_ctl(a0, a1, a2, a3);
-@@ -3930,7 +3941,7 @@ __uk_kstack_ppoll(long a0, long a1, long a2, long a3, long a4)
+@@ -3956,7 +3967,7 @@ __uk_kstack_ppoll(long a0, long a1, long a2, long a3, long a4)
  {
  	long ret;
  restart:

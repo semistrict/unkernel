@@ -319,7 +319,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	do_group_exit((code & 0xff) << 8);
  }
  
-@@ -4259,7 +4279,7 @@ int kw_unikernel_exec(void)
+@@ -4256,7 +4276,7 @@ int kw_unikernel_exec(void)
  		extern void rcu_expedite_gp(void);
  		rcu_expedite_gp();
  	}
