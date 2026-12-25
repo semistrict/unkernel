@@ -1,0 +1,758 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 23:24:43 +0000
+Subject: [PATCH] wasm: unikernel: do not wait for a CPU that runs a program's
+ own code
+
+No interrupt reaches a program while it runs its own code: the CPU takes
+what is pending at the next system call. Whatever waits for all CPUs so
+waited for every program that computed. A CPU goes down with the help of
+all others, twice: an RCU grace period, then stop_machine(). And fork()
+waits until the CPUs of ended processes are down, so with one process that
+made no system call for seconds, no other could fork() for as long.
+
+Keep per CPU whether it runs a program's code, from every entry to the
+kernel and every return. RCU sees such a CPU as idle. stop_machine() leaves
+it out, and holds it at its next entry until the machine runs again. One
+that it does stop may be waiting for the answer of one that it holds, in
+smp_call_function() with preemption off: a held CPU answers calls until all
+others have stopped.
+---
+ arch/wasm/include/asm/barrier.h   |   9 ++
+ arch/wasm/include/asm/processor.h |   2 +-
+ arch/wasm/include/asm/unikernel.h |  37 ++++++++
+ arch/wasm/kernel/process.c        |   2 +
+ arch/wasm/kernel/uk_dyn_syscall.c |  11 +--
+ arch/wasm/kernel/uk_syscalls.S    |  40 ++++++++-
+ arch/wasm/kernel/unikernel.c      | 107 +++++++++++++++++------
+ arch/wasm/kernel/wait.c           | 141 ++++++++++++++++++++++++++++++
+ kernel/stop_machine.c             |  38 +++++++-
+ 9 files changed, 350 insertions(+), 37 deletions(-)
+
+diff --git a/arch/wasm/include/asm/barrier.h b/arch/wasm/include/asm/barrier.h
+--- a/arch/wasm/include/asm/barrier.h
++++ b/arch/wasm/include/asm/barrier.h
+@@ -66,6 +66,15 @@ void kw_spin_step(struct kw_spin *s);
+ #define arch_stop_machine_kick(state)	kw_stop_machine_kick(state)
+ void kw_stop_machine_wait(struct kw_spin *s, void *state, unsigned int cur);
+ void kw_stop_machine_kick(void *state);
++#ifdef CONFIG_KW_UNIKERNEL
++struct cpumask;
++#define arch_stop_machine_begin(cpus)	kw_stop_machine_begin(cpus)
++#define arch_stop_machine_gathered()	kw_stop_machine_gathered()
++#define arch_stop_machine_end()		kw_stop_machine_end()
++const struct cpumask *kw_stop_machine_begin(const struct cpumask *cpus);
++void kw_stop_machine_gathered(void);
++void kw_stop_machine_end(void);
++#endif
+ 
+ #define smp_cond_load_relaxed(ptr, cond_expr) ({		\
+ 	typeof(ptr) __PTR = (ptr);				\
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -75,7 +75,7 @@ struct thread_struct {
+ #ifdef CONFIG_KW_UNIKERNEL
+ 	unsigned long uk_tls;
+ 	unsigned long uk_usp;	/* MMU program's user virtual __stack_pointer */
+-	unsigned long uk_in_user; /* MMU program is executing user code (for kw_uk_trap) */
++	unsigned long uk_in_user; /* runs its program's code, not the kernel's (uk_leave_kernel()) */
+ 	int uk_mmu_fork_cpu;	/* target CPU for uk_mmu_fork(), or -1 */
+ 	u8 uk_is_pthread;	/* CLONE_THREAD thread (or forked from one) */
+ 	u8 uk_shares_memory;	/* its process has the memory of the one that made it */
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -164,6 +164,43 @@ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start,
+ 			unsigned long end);
+ int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog);
+ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm);
++#ifdef CONFIG_SMP
++bool kw_user_try_enter(void);
++void kw_user_enter(void);
++void kw_user_exit(void);
++bool kw_cpu_in_user(void);
++#else
++static inline void kw_user_enter(void) { }
++static inline void kw_user_exit(void) { }
++#endif
++
++/*
++ * The running task goes from its program's code into the kernel, where it may
++ * be already, and back. No interrupt comes while a program runs its own code,
++ * so what waits for all CPUs has to know which ones do that (wait.c). Every
++ * function of the kernel that a program calls does this (UK_ENTER and UK_LEAVE
++ * in uk_syscalls.S too), but for those that only look at the task itself or
++ * ask the host.
++ */
++static __always_inline unsigned long uk_enter_kernel(void)
++{
++	unsigned long in_user = current->thread.uk_in_user;
++
++	if (in_user) {
++		current->thread.uk_in_user = 0;
++		kw_user_exit();
++	}
++	return in_user;
++}
++
++static __always_inline void uk_leave_kernel(unsigned long in_user)
++{
++	if (in_user) {
++		current->thread.uk_in_user = in_user;
++		kw_user_enter();
++	}
++}
++
+ #ifdef CONFIG_SMP
+ void kw_uk_cpu_hold(struct task_struct *p, int cpu);
+ void kw_uk_cpu_leave(struct task_struct *p);
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -196,6 +196,8 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 	int is_new = 0;
+ 
+ #if defined(CONFIG_KW_UNIKERNEL) && defined(CONFIG_SMP)
++	/* It came here from an entry to the kernel that does not say so. */
++	WARN_ON_ONCE(kw_cpu_in_user());
+ 	if (unlikely(prev_dead))
+ 		kw_uk_cpu_leave(prev);
+ #endif
+diff --git a/arch/wasm/kernel/uk_dyn_syscall.c b/arch/wasm/kernel/uk_dyn_syscall.c
+--- a/arch/wasm/kernel/uk_dyn_syscall.c
++++ b/arch/wasm/kernel/uk_dyn_syscall.c
+@@ -186,7 +186,7 @@ kw_uk_syscall(long nr, long a0, long a1, long a2,
+ 	default: break;
+ 	}
+ 
+-	unsigned long saved_in_user = current->thread.uk_in_user;
++	unsigned long in_user = uk_enter_kernel();
+ 	unsigned long sp = kw_uk_stack_pointer();
+ 	bool on_kstack = sp - (unsigned long)task_stack_page(current) < THREAD_SIZE;
+ 	long ret;
+@@ -198,15 +198,12 @@ kw_uk_syscall(long nr, long a0, long a1, long a2,
+ 	 * zero kernel stack bytes.
+ 	 */
+ 	do {
+-		current->thread.uk_in_user = 0;
+ 		current->thread.uk_sp = sp;
+ 		ret = uk_dyn_call_body(nr, a0, a1, a2, a3, a4, a5, on_kstack);
+-		if (likely(!current->thread.uk_frame)) {
+-			current->thread.uk_in_user = saved_in_user;
+-			return ret;
+-		}
++		if (likely(!current->thread.uk_frame))
++			break;
+ 		ret = uk_run_signal_handlers();
+ 	} while (ret == -ERESTARTNOINTR);
+-	current->thread.uk_in_user = saved_in_user;
++	uk_leave_kernel(in_user);
+ 	return ret;
+ }
+diff --git a/arch/wasm/kernel/uk_syscalls.S b/arch/wasm/kernel/uk_syscalls.S
+--- a/arch/wasm/kernel/uk_syscalls.S
++++ b/arch/wasm/kernel/uk_syscalls.S
+@@ -12,14 +12,31 @@
+ #include <asm/asm.h>
+ #include <asm/asm-offsets.h>
+ 
+-/* Onto the kernel stack, unless the caller is on it already. */
++#ifdef CONFIG_SMP
++.functype kw_user_enter() -> ()
++.functype kw_user_exit() -> ()
++
++#define KW_USER_ENTER	call kw_user_enter
++#define KW_USER_EXIT	call kw_user_exit
++#else
++#define KW_USER_ENTER
++#define KW_USER_EXIT
++#endif
++
++/* uk_enter_kernel(), and onto the kernel stack, unless the caller is on it already. */
+ .macro UK_ENTER sp, kbase, in_user
+ 	global.get current
+ 	iLONG.load TASK_UK_IN_USER
+ 	local.set \in_user
++	local.get \in_user
++	iLONG.const 0
++	iLONG.ne
++	if
+ 	global.get current
+ 	iLONG.const 0
+ 	iLONG.store TASK_UK_IN_USER
++	KW_USER_EXIT
++	end_if
+ 	loop
+ 	global.get __stack_pointer
+ 	local.set \sp
+@@ -43,7 +60,8 @@
+ 
+ /*
+  * Back to the caller's stack. Signal handlers run from here, where nothing is
+- * left on the kernel's; the system call may have to run again after them.
++ * left on the kernel's; the system call may have to run again after them. Then
++ * uk_leave_kernel().
+  */
+ .macro UK_LEAVE sp, ret, in_user
+ 	local.set \ret
+@@ -61,9 +79,15 @@
+ 	br_if 1
+ 	end_if
+ 	end_loop
++	local.get \in_user
++	iLONG.const 0
++	iLONG.ne
++	if
+ 	global.get current
+ 	local.get \in_user
+ 	iLONG.store TASK_UK_IN_USER
++	KW_USER_ENTER
++	end_if
+ 	local.get \ret
+ 	end_function
+ .endm
+@@ -540,15 +564,27 @@ kw_uk_mmu_fault_pfn:
+ 	global.get current
+ 	iLONG.load TASK_UK_IN_USER
+ 	local.set 2
++	local.get 2
++	iLONG.const 0
++	iLONG.ne
++	if
+ 	global.get current
+ 	iLONG.const 0
+ 	iLONG.store TASK_UK_IN_USER
++	KW_USER_EXIT
++	end_if
+ 	local.get 0
+ 	local.get 1
+ 	call __uk_kstack_mmu_fault
+ 	local.set 3
++	local.get 2
++	iLONG.const 0
++	iLONG.ne
++	if
+ 	global.get current
+ 	local.get 2
+ 	iLONG.store TASK_UK_IN_USER
++	KW_USER_ENTER
++	end_if
+ 	local.get 3
+ 	end_function
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -120,6 +120,31 @@ static inline unsigned long uk_kstack_top(void)
+ 	return uk_task_kstack_top(current);
+ }
+ 
++#ifdef CONFIG_SMP
++static long uk_poll_until_user(void *unused)
++{
++	struct kw_spin s = { 0, 0 };
++
++	do {
++		kw_poll_now();
++		cond_resched();
++		kw_spin_step(&s);
++	} while (!kw_user_try_enter());
++	return 0;
++}
++
++/* uk_leave_kernel(): this CPU is to run the program, once no other waits for it. */
++void kw_user_enter(void)
++{
++	if (likely(kw_user_try_enter()))
++		return;
++	if (uk_on_kstack(kw_uk_stack_pointer()))
++		uk_poll_until_user(NULL);
++	else
++		kw_uk_call_on_stack(uk_poll_until_user, NULL, uk_kstack_top());
++}
++#endif
++
+ /* -------------------------------------------------------------------------
+  * Per-process MAP_PRIVATE state (lives in .uk.user.bss -> COW on fork()!)
+  * ------------------------------------------------------------------------- */
+@@ -1537,8 +1562,11 @@ void kw_uk_tls_set(unsigned long tp)
+ 
+ void kw_uk_poll(void)
+ {
++	unsigned long in_user = uk_enter_kernel();
++
+ 	kw_poll_now();
+ 	cond_resched();
++	uk_leave_kernel(in_user);
+ }
+ 
+ #ifdef CONFIG_SMP
+@@ -1786,12 +1814,14 @@ static long uk_run_handlers(void *arg)
+ 	struct uk_signal_frame *frame = arg;
+ 
+ 	do {
++		uk_leave_kernel(1);
+ 		/* Functions of two types, which Wasm calls only as what they are. */
+ 		if (frame->siginfo)
+ 			((void (*)(int, siginfo_t *, void *))(void *)frame->handler)
+ 				(frame->sig, &frame->info, &frame->uc);
+ 		else
+ 			frame->handler(frame->sig);
++		uk_enter_kernel();
+ 	} while (kw_uk_call_on_stack(uk_end_handler, frame, uk_kstack_top()));
+ 
+ 	if (!uk_call_interrupted(frame->ret))
+@@ -1843,13 +1873,13 @@ static long uk_run_mmu_handlers(struct uk_signal_frame *frame)
+ 
+ 		kw_uk_usp_store(user_sp);
+ 		current->thread.uk_usp = user_sp;
+-		current->thread.uk_in_user = 1;
++		uk_leave_kernel(1);
+ 		if (siginfo)
+ 			prog->call_sigaction((unsigned long)handler, sig,
+ 					     (void *)user_info, (void *)user_uc);
+ 		else
+ 			prog->call_sighandler((unsigned long)handler, sig);
+-		current->thread.uk_in_user = 0;
++		uk_enter_kernel();
+ 		if (siginfo)
+ 			(void)copy_from_user(&sigmask,
+ 					     (void __user *)(user_uc + offsetof(struct ucontext, uc_sigmask)),
+@@ -1896,8 +1926,8 @@ void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size)
+ 	bool unmap_freed = false;
+ 	bool stack_freed = false;
+ 
++	uk_enter_kernel();
+ 	if (uk_current_is_mmu()) {
+-		current->thread.uk_in_user = 0;
+ 		if (unmap_base && unmap_size)
+ 			vm_munmap((unsigned long)unmap_base, unmap_size);
+ 		if (owned_stack) {
+@@ -1977,9 +2007,13 @@ static long uk_thread_call_adapter(void *p)
+ 	struct uk_thread_ctx *ctx = p;
+ 	int (*fn)(void *) = ctx->fn;
+ 	void *arg = ctx->arg;
++	long ret;
+ 
+ 	kfree(ctx);
+-	return fn(arg);
++	uk_leave_kernel(1);
++	ret = fn(arg);
++	uk_enter_kernel();
++	return ret;
+ }
+ 
+ static void __noreturn uk_do_process_exit(long code);
+@@ -2017,9 +2051,9 @@ static int uk_thread_entry(void *p)
+ 		kfree(ctx);
+ 		current->thread.uk_usp = stack_top & ~15UL;
+ 		kw_uk_usp_store(current->thread.uk_usp);
+-		current->thread.uk_in_user = 1;
++		uk_leave_kernel(1);
+ 		ret = prog->call_clone(fn_idx, arg);
+-		current->thread.uk_in_user = 0;
++		uk_enter_kernel();
+ 		if (!is_thread)
+ 			uk_do_process_exit(ret);
+ 		kw_uk_finish_thread(NULL, 0);
+@@ -2236,15 +2270,14 @@ static noinline long uk_vfork_copy(int (*fn)(void *), void *stack, void *arg)
+ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 		 int *ptid, void *tls, int *ctid)
+ {
+-	unsigned long saved_in_user;
++	unsigned long in_user;
+ 	long ret;
+ 
+ 	if (__uk_cow_start && fn && stack && !uk_current_program() &&
+ 	    flags == (CLONE_VM | CLONE_VFORK | SIGCHLD))
+ 		return uk_vfork_copy(fn, stack, arg);
+ 
+-	saved_in_user = current->thread.uk_in_user;
+-	current->thread.uk_in_user = 0;
++	in_user = uk_enter_kernel();
+ 	if (uk_on_kstack(kw_uk_stack_pointer())) {
+ 		ret = uk_clone(fn, stack, flags, arg, ptid, tls, ctid);
+ 	} else {
+@@ -2252,7 +2285,7 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 
+ 		ret = kw_uk_call_on_stack(uk_clone_kstack, &call, uk_kstack_top());
+ 	}
+-	current->thread.uk_in_user = saved_in_user;
++	uk_leave_kernel(in_user);
+ 	return ret;
+ }
+ 
+@@ -2262,6 +2295,7 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ #ifdef CONFIG_SMP
+ struct uk_fork_step {
+ 	unsigned long clone_flags;
++	unsigned long in_user;		/* uk_leave_kernel() */
+ 	int child_cpu;
+ 	struct task_struct *child;
+ 	struct task_struct *prev;
+@@ -2367,11 +2401,13 @@ static long uk_fork_parent_finish_kstack(void *arg)
+ 	mutex_unlock(&uk_fork_bringup_lock);
+ 	if (err) {
+ 		uk_fork_undo(st->child);
+-		return err;
++		pid = err;
++	} else {
++		/* It may end, and be gone, as soon as it runs. */
++		pid = task_pid_vnr(st->child);
++		kw_uk_fork_wake(st->child, st->clone_flags & CLONE_VFORK);
+ 	}
+-	/* It may end, and be gone, as soon as it runs. */
+-	pid = task_pid_vnr(st->child);
+-	kw_uk_fork_wake(st->child, st->clone_flags & CLONE_VFORK);
++	uk_leave_kernel(st->in_user);
+ 	return pid;
+ }
+ 
+@@ -2380,6 +2416,7 @@ static long uk_fork_child_finish_kstack(void *arg)
+ 	struct uk_fork_step *st = arg;
+ 
+ 	schedule_tail(st->prev);
++	uk_leave_kernel(st->in_user);
+ 	return 0;
+ }
+ #endif
+@@ -2408,10 +2445,13 @@ static long uk_sys_fork(unsigned long clone_flags)
+ 
+ 	memset(&st, 0, sizeof(st));
+ 	st.clone_flags = clone_flags;
++	st.in_user = uk_enter_kernel();
+ 
+ 	err = kw_uk_call_on_stack(uk_fork_phase1_kstack, &st, uk_task_kstack_top(parent));
+-	if (err < 0)
++	if (err < 0) {
++		uk_leave_kernel(st.in_user);
+ 		return err;
++	}
+ 
+ 	/* Run host fork() directly on the MAP_PRIVATE COW user stack so child inherits
+ 	 * both native C call stack and Wasm shadow stack with zero-copy hardware COW! */
+@@ -2471,21 +2511,22 @@ static void uk_reset_thread(void)
+ void __noreturn uk_enter_program(void)
+ {
+ 	struct uk_program *prog = uk_current_program();
++	long ret;
+ 
+ 	uk_reset_thread();
+ 	kw_uk_tls_set(0);
+ 	if (prog->mmu) {
+-		long ret;
+-
+ 		current->thread.uk_usp = prog->sp;
+ 		kw_uk_usp_store(prog->sp);
+-		current->thread.uk_in_user = 1;
++		uk_leave_kernel(1);
+ 		prog->init_data();
+ 		ret = prog->entry((void *)prog->sp);
+-		current->thread.uk_in_user = 0;
+-		uk_do_process_exit(ret);
++	} else {
++		uk_leave_kernel(1);
++		ret = kw_uk_call_on_stack(prog->entry, (void *)prog->sp, prog->sp);
+ 	}
+-	uk_do_process_exit(kw_uk_call_on_stack(prog->entry, (void *)prog->sp, prog->sp));
++	uk_enter_kernel();
++	uk_do_process_exit(ret);
+ }
+ 
+ /*
+@@ -2506,10 +2547,10 @@ void __kw_uk_trap(int sig, unsigned long sp)
+ 	if (prog->mmu) {
+ 		if (!current->thread.uk_in_user)
+ 			return;
+-		current->thread.uk_in_user = 0;
+ 	} else if (uk_on_kstack(sp)) {
+ 		return;
+ 	}
++	uk_enter_kernel();
+ 	pr_info("%s[%d]: trapped in user code, signal %d\n", current->comm,
+ 		task_pid_nr(current), sig);
+ 	do_group_exit(sig);
+@@ -3117,7 +3158,14 @@ long __section(".text.kw_sys_gettid") kw_sys_gettid(void)
+ 
+ long __section(".text.kw_sys_getppid") kw_sys_getppid(void)
+ {
+-	return task_tgid_vnr(rcu_dereference_raw(current->real_parent));
++	unsigned long in_user = uk_enter_kernel();
++	pid_t pid;
++
++	rcu_read_lock();
++	pid = task_tgid_vnr(rcu_dereference(current->real_parent));
++	rcu_read_unlock();
++	uk_leave_kernel(in_user);
++	return pid;
+ }
+ 
+ long __section(".text.kw_sys_getuid") kw_sys_getuid(void)
+@@ -4024,7 +4072,11 @@ static long uk_begin_exec(void *unused)
+  */
+ long kw_uk_begin_exec(void)
+ {
+-	return kw_uk_call_on_stack(uk_begin_exec, NULL, uk_kstack_top());
++	unsigned long in_user = uk_enter_kernel();
++	long err = kw_uk_call_on_stack(uk_begin_exec, NULL, uk_kstack_top());
++
++	uk_leave_kernel(in_user);
++	return err;
+ }
+ 
+ long __section(".text.__uk_kstack_epoll_ctl")
+@@ -4277,7 +4329,12 @@ struct uk_main_ctx {
+ static long uk_run_main(void *p)
+ {
+ 	struct uk_main_ctx *c = p;
+-	return kw_unikernel_entry(c->argc, c->argv, c->envp);
++	long ret;
++
++	uk_leave_kernel(1);
++	ret = kw_unikernel_entry(c->argc, c->argv, c->envp);
++	uk_enter_kernel();
++	return ret;
+ }
+ 
+ static char *uk_next_tok(char **p)
+diff --git a/arch/wasm/kernel/wait.c b/arch/wasm/kernel/wait.c
+--- a/arch/wasm/kernel/wait.c
++++ b/arch/wasm/kernel/wait.c
+@@ -33,8 +33,12 @@
+  * clock is a plain import.
+  */
+ 
++#include <linux/context_tracking.h>
++#include <linux/cpumask.h>
++#include <linux/hardirq.h>
+ #include <linux/init.h>
+ #include <linux/moduleparam.h>
++#include <linux/mutex.h>
+ #include <linux/percpu.h>
+ #include <linux/sched.h>
+ #include <linux/smp.h>
+@@ -42,6 +46,9 @@
+ #include <asm/irq.h>
+ #include <asm/time.h>
+ #include <asm/wasm.h>
++#ifdef CONFIG_KW_UNIKERNEL
++#include <asm/unikernel.h>
++#endif
+ 
+ bool kw_spin_unfair __read_mostly = true;
+ EXPORT_SYMBOL(kw_spin_unfair);
+@@ -299,3 +306,137 @@ void notrace kw_stop_machine_kick(void *state)
+ 	if (READ_ONCE(kw_stop_sleepers))
+ 		kw_kick(&kw_stop_waiting, state);
+ }
++
++#ifdef CONFIG_KW_UNIKERNEL
++/*
++ * CPUs that run a program's own code. They take no interrupt until its next
++ * system call, which may be seconds away, and nothing should wait for that: an
++ * RCU grace period and stop_machine() did, so that while one program computed,
++ * no CPU went down and no other process could fork().
++ *
++ * To RCU, such a CPU is as good as idle. stop_machine() leaves it out, and it
++ * waits at its next entry to the kernel until the machine runs again. Another
++ * may be waiting for it in smp_call_function(), and does not stop before it
++ * has the answer: so it answers calls until all others have stopped.
++ */
++enum {
++	KW_STOP_NONE,
++	KW_STOP_ASKING,		/* which CPUs are in the kernel */
++	KW_STOP_KNOWN,		/* those in kw_stop_cpus */
++	KW_STOP_GATHERED,	/* and they have stopped */
++};
++
++static DEFINE_PER_CPU(bool, kw_in_user);
++static DEFINE_MUTEX(kw_stop_mutex);
++static unsigned int kw_stop_phase;
++static struct cpumask kw_stop_cpus;
++/* Held to answer calls, and for the step to KW_STOP_GATHERED. */
++static DEFINE_RAW_SPINLOCK(kw_stop_lock);
++
++/* For the CPUs that must not be. */
++bool kw_cpu_in_user(void)
++{
++	return __this_cpu_read(kw_in_user);
++}
++
++/*
++ * A CPU sets kw_in_user and then reads kw_stop_phase, and here it is the other
++ * way round, with full barriers between: either this sees that the CPU came
++ * into the kernel, and has it stop, or the CPU sees that it has to ask.
++ */
++const struct cpumask *kw_stop_machine_begin(const struct cpumask *cpus)
++{
++	int cpu;
++
++	mutex_lock(&kw_stop_mutex);
++	cpumask_copy(&kw_stop_cpus, cpu_online_mask);
++	WRITE_ONCE(kw_stop_phase, KW_STOP_ASKING);
++	smp_mb();
++	for_each_online_cpu(cpu)
++		if (READ_ONCE(per_cpu(kw_in_user, cpu)) && !(cpus && cpumask_test_cpu(cpu, cpus)))
++			cpumask_clear_cpu(cpu, &kw_stop_cpus);
++	smp_store_release(&kw_stop_phase, KW_STOP_KNOWN);
++	return &kw_stop_cpus;
++}
++
++void kw_stop_machine_gathered(void)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&kw_stop_lock, flags);
++	WRITE_ONCE(kw_stop_phase, KW_STOP_GATHERED);
++	raw_spin_unlock_irqrestore(&kw_stop_lock, flags);
++}
++
++void kw_stop_machine_end(void)
++{
++	smp_store_release(&kw_stop_phase, KW_STOP_NONE);
++	kw_stop_machine_kick(&kw_stop_phase);
++	mutex_unlock(&kw_stop_mutex);
++}
++
++/* What smp_call_function() asked of this CPU, unless all others have stopped. */
++static bool kw_stop_answer(void)
++{
++	u32 *word = kw_word();
++	bool answer;
++
++	if (!(READ_ONCE(*word) & BIT(KW_IPI_CALL_FUNC)))
++		return false;
++	raw_spin_lock(&kw_stop_lock);
++	answer = kw_stop_phase == KW_STOP_KNOWN;
++	if (answer) {
++		atomic_andnot(BIT(KW_IPI_CALL_FUNC), (atomic_t *)word);
++		smp_mb__after_atomic();
++		__irq_enter_raw();
++		generic_smp_call_function_interrupt();
++		__irq_exit_raw();
++	}
++	raw_spin_unlock(&kw_stop_lock);
++	return answer;
++}
++
++/* This CPU came into the kernel, with interrupts off. Wait unless it is one of those to stop. */
++static noinline void kw_stop_hold(void)
++{
++	int cpu = raw_smp_processor_id();
++	struct kw_spin s = { 0, 0 };
++	bool answered = false;
++	unsigned int phase;
++
++	for (;;) {
++		phase = smp_load_acquire(&kw_stop_phase);
++		if (phase == KW_STOP_NONE ||
++		    (phase != KW_STOP_ASKING && cpumask_test_cpu(cpu, &kw_stop_cpus)))
++			break;
++		if (phase == KW_STOP_KNOWN)
++			answered |= kw_stop_answer();
++		kw_stop_machine_wait(&s, &kw_stop_phase, phase);
++	}
++	/* Softirqs that the calls raised run when it takes its interrupts. */
++	if (answered)
++		kw_irq_raise(cpu, BIT(KW_IPI_CALL_FUNC));
++}
++
++/* From a program's code into the kernel. On the program's stack: no interrupt is taken yet. */
++void kw_user_exit(void)
++{
++	kw_irq_flags_set(ARCH_IRQ_DISABLED);
++	__this_cpu_write(kw_in_user, false);
++	ct_idle_exit();		/* a full barrier */
++	if (unlikely(READ_ONCE(kw_stop_phase) != KW_STOP_NONE))
++		kw_stop_hold();
++	kw_irq_flags_set(ARCH_IRQ_ENABLED);
++}
++
++/* And back. Not while a stopper may wait for this CPU: then the caller is to let that run. */
++bool kw_user_try_enter(void)
++{
++	__this_cpu_write(kw_in_user, true);
++	ct_idle_enter();	/* a full barrier */
++	if (likely(READ_ONCE(kw_stop_phase) == KW_STOP_NONE))
++		return true;
++	kw_user_exit();
++	return false;
++}
++#endif
+diff --git a/kernel/stop_machine.c b/kernel/stop_machine.c
+--- a/kernel/stop_machine.c
++++ b/kernel/stop_machine.c
+@@ -159,6 +159,26 @@ struct arch_stop_machine_spin { };
+ #define arch_stop_machine_kick(state)				do { } while (0)
+ #endif
+ 
++#ifndef arch_stop_machine_begin
++/*
++ * The online CPUs that stop_machine() has to stop, @cpus among them, where it
++ * runs the function. An arch may leave out those that cannot be in the kernel
++ * until arch_stop_machine_end().
++ */
++static const struct cpumask *arch_stop_machine_begin(const struct cpumask *cpus)
++{
++	return cpu_online_mask;
++}
++
++/*
++ * All of them run the stopper now, and nothing else: until here one may have
++ * been waiting for a CPU that was left out to answer smp_call_function().
++ */
++static void arch_stop_machine_gathered(void) { }
++
++static void arch_stop_machine_end(void) { }
++#endif
++
+ /* This controls the threads on each CPU. */
+ enum multi_stop_state {
+ 	/* Dummy starting state for thread. */
+@@ -179,6 +199,8 @@ struct multi_stop_data {
+ 	/* Like num_online_cpus(), but hotplug cpu uses us, so we need this. */
+ 	unsigned int		num_threads;
+ 	const struct cpumask	*active_cpus;
++	/* stop_machine(), between arch_stop_machine_begin() and _end() */
++	bool			machine;
+ 
+ 	enum multi_stop_state	state;
+ 	atomic_t		thread_ack;
+@@ -187,6 +209,9 @@ struct multi_stop_data {
+ static void set_state(struct multi_stop_data *msdata,
+ 		      enum multi_stop_state newstate)
+ {
++	if (msdata->machine && newstate == MULTI_STOP_DISABLE_IRQ)
++		arch_stop_machine_gathered();
++
+ 	/* Reset ack counter. */
+ 	atomic_set(&msdata->thread_ack, msdata->num_threads);
+ 	smp_wmb();
+@@ -601,6 +626,8 @@ int stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
+ 		.num_threads = num_online_cpus(),
+ 		.active_cpus = cpus,
+ 	};
++	const struct cpumask *stop;
++	int err;
+ 
+ 	lockdep_assert_cpus_held();
+ 
+@@ -623,9 +650,16 @@ int stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
+ 		return ret;
+ 	}
+ 
+-	/* Set the initial state and stop all online cpus. */
++	/* Set the initial state and stop all online cpus that may be in the kernel. */
++	stop = arch_stop_machine_begin(cpus);
++	msdata.machine = true;
++	msdata.num_threads = cpumask_weight(stop);
++	if (!cpus)
++		msdata.active_cpus = cpumask_of(cpumask_first(stop));
+ 	set_state(&msdata, MULTI_STOP_PREPARE);
+-	return stop_cpus(cpu_online_mask, multi_cpu_stop, &msdata);
++	err = stop_cpus(stop, multi_cpu_stop, &msdata);
++	arch_stop_machine_end();
++	return err;
+ }
+ 
+ int stop_machine(cpu_stop_fn_t fn, void *data, const struct cpumask *cpus)
