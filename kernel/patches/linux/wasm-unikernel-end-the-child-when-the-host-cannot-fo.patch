@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 18:30:36 +0000
+Subject: [PATCH] wasm: unikernel: end the child when the host cannot fork()
+
+The child's task was left as copy_process() made it, never to run, and its
+parent waited for it for ever.
+---
+ arch/wasm/kernel/unikernel.c | 28 +++++++++++++++++++++++++++-
+ 1 file changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -53,6 +53,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
++#include <uapi/linux/wait.h>
+ #include <asm/irq.h>
+ #include <asm/processor.h>
+ #include <asm/ptrace.h>
+@@ -2268,6 +2269,31 @@ static long uk_fork_phase1_kstack(void *arg)
+ 	return 0;
+ }
+ 
++static int uk_fork_undone(void *unused)
++{
++	do_exit(SIGKILL);
++}
++
++/*
++ * The host made no process for @child, which so has never run: it ends as a
++ * task of this CPU, which also gives up its slot, and is waited for here. No
++ * other wait sees a child without an exit signal.
++ */
++static void uk_fork_undo(struct task_struct *child)
++{
++	pid_t pid = task_pid_vnr(child);
++	int cpu = raw_smp_processor_id();
++
++	child->exit_signal = 0;
++	child->thread.fn = uk_fork_undone;
++	child->thread.fn_arg = NULL;
++	set_ti_thread_flag(task_thread_info(child), TIF_NEVER_RUN);
++	child->thread_info.cpu = cpu;
++	cpumask_copy(&child->cpus_mask, cpumask_of(cpu));
++	kw_uk_fork_wake(child);
++	kernel_wait4(pid, NULL, __WALL, NULL);
++}
++
+ static long uk_fork_parent_finish_kstack(void *arg)
+ {
+ 	struct uk_fork_step *st = arg;
+@@ -2276,7 +2302,7 @@ static long uk_fork_parent_finish_kstack(void *arg)
+ 	if (st->rc < 0) {
+ 		WRITE_ONCE(kw_fork_started_cpu, -1);
+ 		mutex_unlock(&uk_fork_bringup_lock);
+-		uk_free_cpu_slot(st->child_cpu);
++		uk_fork_undo(st->child);
+ 		return st->rc;
+ 	}
+ 	err = kw_uk_cpu_up_target(st->child_cpu, CPUHP_ONLINE);

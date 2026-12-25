@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 18:30:35 +0000
+Subject: [PATCH] wasm: unikernel: a larger private arena, with the main stack
+ at its end
+
+The arena of a process's private memory is up to 512 MiB. It starts after
+all that is shared: the host maps it copy-on-write per process, from the
+end of the image on, so the word at wasm_init_flag() and the pages of the
+gap up to the arena's alignment must not be in it, nor given to the page
+allocator.
+
+The main stack is at the arena's end, apart from the heap
+(kw_uk_priv_heap_end), so that execve() can give up the heap whole while it
+runs on that stack.
+
+Memory that was never handed out is zero as it is. Clear only what may have
+been used, instead of faulting in every page of a large mmap() or brk().
+---
+ arch/wasm/kernel/setup.c     | 34 +++++++++++--------
+ arch/wasm/kernel/unikernel.c | 65 +++++++++++++++++++++++++-----------
+ 2 files changed, 67 insertions(+), 32 deletions(-)
+
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -74,19 +74,6 @@ void __init setup_arch(char **cmdline_p)
+ 
+ 	memblock_add(memory_start, memory_end - memory_start);
+ 	memblock_reserve(memory_start, kernel_end - memory_start);
+-#ifdef CONFIG_KW_UNIKERNEL
+-	{
+-		extern unsigned long kw_uk_cow_heap_start, kw_uk_cow_heap_end;
+-		unsigned long arena_base = ALIGN(kernel_end, 65536UL);
+-		unsigned long avail = (memory_end > arena_base) ? (memory_end - arena_base) : 0;
+-		unsigned long arena_sz = min_t(unsigned long, 192UL << 20, ALIGN_DOWN(avail / 2, 65536UL));
+-		if (arena_sz >= (16UL << 20)) {
+-			memblock_reserve(arena_base, arena_sz);
+-			kw_uk_cow_heap_start = arena_base;
+-			kw_uk_cow_heap_end = arena_base + arena_sz;
+-		}
+-	}
+-#endif
+ #ifdef CONFIG_SMP
+ 	/*
+ 	 * With a shared memory the data segments are passive, and the start
+@@ -99,6 +86,27 @@ void __init setup_arch(char **cmdline_p)
+ 	if (wasm_init_flag())
+ 		memblock_reserve(wasm_init_flag(), sizeof(u32));
+ #endif
++#ifdef CONFIG_KW_UNIKERNEL
++	{
++		extern unsigned long kw_uk_cow_heap_start, kw_uk_cow_heap_end;
++		unsigned long cow_floor = kernel_end;
++#ifdef CONFIG_SMP
++		if (wasm_init_flag() && wasm_init_flag() + sizeof(u32) > cow_floor)
++			cow_floor = PAGE_ALIGN(wasm_init_flag() + sizeof(u32));
++#endif
++		unsigned long arena_base = ALIGN(cow_floor, 65536UL);
++		unsigned long avail = (memory_end > arena_base) ? (memory_end - arena_base) : 0;
++		unsigned long arena_sz = min_t(unsigned long, 512UL << 20, ALIGN_DOWN(avail / 2, 65536UL));
++		if (arena_sz >= (16UL << 20)) {
++			/* Reserve [kernel_end .. arena_base + arena_sz) contiguously so no
++			 * kernel page/slab/kstack can ever be allocated from the alignment
++			 * gap between _end and kw_uk_cow_heap_start (mapped MAP_PRIVATE). */
++			memblock_reserve(kernel_end, (arena_base + arena_sz) - kernel_end);
++			kw_uk_cow_heap_start = arena_base;
++			kw_uk_cow_heap_end = arena_base + arena_sz;
++		}
++	}
++#endif
+ 
+ #ifdef CONFIG_BLK_DEV_INITRD
+ 	wasm_load_initrd();
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -88,6 +88,7 @@ static DEFINE_MUTEX(uk_fork_bringup_lock);
+ /* Set by setup.c right after kernel_end (MAP_SHARED metadata read before COW init). */
+ unsigned long kw_uk_cow_heap_start;
+ unsigned long kw_uk_cow_heap_end;
++unsigned long kw_uk_priv_heap_end;
+ 
+ int __weak kw_unikernel_entry(int argc, char **argv, char **envp)
+ {
+@@ -123,6 +124,7 @@ struct uk_priv_node {
+ 
+ static unsigned long uk_priv_cur __section(".uk.user.bss");
+ static unsigned long uk_priv_end __section(".uk.user.bss");
++static unsigned long uk_priv_high __section(".uk.user.bss");
+ static struct uk_priv_node uk_priv_frees[UK_PRIV_MAX_FREES] __section(".uk.user.bss");
+ static unsigned int uk_priv_free_cnt __section(".uk.user.bss");
+ static unsigned long uk_brk_base __section(".uk.user.bss");
+@@ -145,8 +147,10 @@ static void uk_priv_init(void)
+ static DEFINE_SPINLOCK(uk_priv_lock);
+ static DEFINE_MUTEX(uk_brk_lock);
+ 
+-/* Under uk_priv_lock: first fit from the free list, else the arena's end. */
+-static unsigned long uk_priv_take(size_t size)
++/* Under uk_priv_lock: first fit from the free list, else the arena's end.
++ * Fresh untouched pages >= uk_priv_high are guaranteed zero (MAP_PRIVATE anon /
++ * MADV_DONTNEED), so avoid eager memset() and page-fault storms on large brk/mmap. */
++static unsigned long uk_priv_take(size_t size, size_t *zero_len_out)
+ {
+ 	unsigned int i;
+ 
+@@ -159,6 +163,7 @@ static unsigned long uk_priv_take(size_t size)
+ 				uk_priv_frees[i].addr += size;
+ 				uk_priv_frees[i].size -= size;
+ 			}
++			*zero_len_out = size;
+ 			return addr;
+ 		}
+ 	}
+@@ -166,23 +171,33 @@ static unsigned long uk_priv_take(size_t size)
+ 	if (uk_priv_cur && size <= uk_priv_end - uk_priv_cur) {
+ 		unsigned long addr = uk_priv_cur;
+ 		uk_priv_cur += size;
++		if (addr < uk_priv_high) {
++			unsigned long overlap = uk_priv_high - addr;
++			*zero_len_out = overlap < size ? overlap : size;
++		} else {
++			*zero_len_out = 0;
++		}
++		if (addr + size > uk_priv_high)
++			uk_priv_high = addr + size;
+ 		return addr;
+ 	}
++	*zero_len_out = 0;
+ 	return 0;
+ }
+ 
+ static void *uk_priv_alloc(size_t size)
+ {
+ 	unsigned long addr;
++	size_t zero_len = 0;
+ 
+ 	size = PAGE_ALIGN(size);
+ 	if (!size)
+ 		return NULL;
+ 	spin_lock(&uk_priv_lock);
+-	addr = uk_priv_take(size);
++	addr = uk_priv_take(size, &zero_len);
+ 	spin_unlock(&uk_priv_lock);
+-	if (addr)
+-		memset((void *)addr, 0, size);
++	if (addr && zero_len)
++		memset((void *)addr, 0, zero_len);
+ 	return (void *)addr;
+ }
+ 
+@@ -4182,22 +4197,34 @@ static int kw_unikernel_after_snap(void *from_snap)
+ 	argv_buf[argc] = NULL;
+ 	envp_buf[envc] = NULL;
+ 
+-	stack = uk_priv_alloc(stack_kb << 10);
+-	if (!stack)
+-		stack = vzalloc(stack_kb << 10);
+-	if (!stack)
+-		panic("unkernel: failed to allocate %zu KiB user stack", stack_kb);
++	{
++		unsigned long stack_bytes = ALIGN(stack_kb << 10, 65536UL);
++		if (uk_priv_cur && uk_priv_end > uk_priv_cur + stack_bytes + (4UL << 20)) {
++			uk_priv_end -= stack_bytes;
++			kw_uk_priv_heap_end = uk_priv_end;
++			stack = (void *)uk_priv_end;
++		} else {
++			kw_uk_priv_heap_end = uk_priv_end;
++			stack = uk_priv_alloc(stack_bytes);
++			if (!stack)
++				stack = vzalloc(stack_bytes);
++		}
++		if (!stack)
++			panic("unkernel: failed to allocate %zu KiB user stack", stack_kb);
+ 
+-	ctx.argc = argc;
+-	ctx.argv = argv_buf;
+-	ctx.envp = envp_buf;
++		ctx.argc = argc;
++		ctx.argv = argv_buf;
++		ctx.envp = envp_buf;
+ 
+-	rc = kw_uk_call_on_stack(uk_run_main, &ctx,
+-				 ((unsigned long)stack + (stack_kb << 10)) & ~15UL);
+-	if (uk_priv_owns((unsigned long)stack))
+-		uk_priv_free((unsigned long)stack, stack_kb << 10);
+-	else
+-		vfree(stack);
++		rc = kw_uk_call_on_stack(uk_run_main, &ctx,
++					 ((unsigned long)stack + stack_bytes) & ~15UL);
++		if (uk_priv_owns((unsigned long)stack)) {
++			if ((unsigned long)stack < kw_uk_priv_heap_end)
++				uk_priv_free((unsigned long)stack, stack_bytes);
++		} else {
++			vfree(stack);
++		}
++	}
+ 
+ 	ksys_sync();
+ #ifdef CONFIG_BLK_DEV_KWDAX

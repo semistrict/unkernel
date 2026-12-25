@@ -90,3 +90,11 @@ wasm-unikernel-mount-directories-of-the-host.patch
 wasm-unikernel-fork-of-programs-from-files.patch
 wasm-unikernel-memory-for-programs-when-it-is-fragme.patch
 wasm-unikernel-software-MMU-and-CoW-fork-for-program.patch
+wasm-unikernel-a-larger-private-arena-with-the-main-.patch
+wasm-unikernel-finish-fork-in-the-child-on-the-child.patch
+wasm-a-CPU-s-new-host-starts-with-interrupts-off-and.patch
+wasm-unikernel-free-a-process-s-CPU-when-its-last-ta.patch
+wasm-unikernel-end-the-child-when-the-host-cannot-fo.patch
+wasm-stop_machine-block-while-the-host-runs-the-CPU-.patch
+wasm-unikernel-keep-what-a-process-s-descriptors-are.patch
+wasm-16-KiB-of-command-line-and-an-error-for-what-do.patch

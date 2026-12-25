@@ -1,0 +1,438 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 18:33:09 +0000
+Subject: [PATCH] wasm: unikernel: keep what a process's descriptors are over
+ execve()
+
+A program linked into the kernel is replaced by giving the process its
+private memory back as it was at boot. That took the table of its host
+sockets with it, though the descriptors stay open: a connection that a
+server passed to the program it ran was gone. Put the table on pages of its
+own and say where they are (kw_uk_exec_keep).
+---
+ arch/wasm/kernel/unikernel.c | 157 +++++++++++++++++++----------------
+ 1 file changed, 84 insertions(+), 73 deletions(-)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -2555,8 +2555,23 @@ struct uk_hnet_ep_entry {
+ 	u64 data;
+ };
+ 
+-static struct uk_hnet_fd uk_hnet_fds[UK_HNET_MAX_FDS] __section(".uk.user.bss");
+-static struct uk_sock_meta uk_sock_meta[UK_HNET_MAX_FDS] __section(".uk.user.bss");
++
++/*
++ * What the process's descriptors are, as far as the kernel's file table does
++ * not say. It stays when execve() gives the rest of the process's private
++ * memory back (rekernel's execve() leaves out these pages), as they do.
++ */
++struct uk_hnet_state {
++	struct uk_hnet_fd fds[UK_HNET_MAX_FDS];
++	struct uk_sock_meta meta[UK_HNET_MAX_FDS];
++	struct uk_hnet_ep_entry ep[UK_HNET_MAX_EP];
++	u32 has_fds;
++	u32 ep_hi;
++} __aligned(SZ_64K);	/* pages of any host */
++
++static struct uk_hnet_state uk_hnet __section(".uk.user.bss");
++void * const kw_uk_exec_keep = &uk_hnet;
++const unsigned long kw_uk_exec_keep_size = sizeof(uk_hnet);
+ 
+ static bool uk_parse_outbound_addr(const void *sa, int salen,
+ 				   u8 *orig_af_out, u8 *conn_af_out,
+@@ -2655,12 +2670,10 @@ static void uk_fill_peer_sockaddr(const struct uk_hnet_fd *he, void *sa_out, int
+ 	}
+ }
+ 
+-static u32 uk_hnet_has_fds __section(".uk.user.bss");
+-
+ static long uk_hnet_connect_fd(int fd, u8 orig_af, u8 conn_af, u8 sock_type,
+ 			       const u8 addr16[16], u16 port_be)
+ {
+-	struct uk_hnet_fd *he = &uk_hnet_fds[fd];
++	struct uk_hnet_fd *he = &uk_hnet.fds[fd];
+ 	long fl;
+ 	u8 nonblock;
+ 	int rc;
+@@ -2670,11 +2683,11 @@ static long uk_hnet_connect_fd(int fd, u8 orig_af, u8 conn_af, u8 sock_type,
+ 		he->hfd_plus1 = 0;
+ 	}
+ 	fl = __se_sys_fcntl(fd, F_GETFL, 0);
+-	nonblock = (fl >= 0 && (fl & O_NONBLOCK)) ? 1 : uk_sock_meta[fd].nonblock;
++	nonblock = (fl >= 0 && (fl & O_NONBLOCK)) ? 1 : uk_hnet.meta[fd].nonblock;
+ 	rc = wasm_hnet_connect(conn_af, sock_type, addr16, (u32)port_be, nonblock);
+ 	if (rc < 0)
+ 		return rc;
+-	uk_hnet_has_fds = 1;
++	uk_hnet.has_fds = 1;
+ 	he->hfd_plus1 = (rc & 0x3fffffff) + 1;
+ 	he->orig_af = orig_af;
+ 	he->conn_af = conn_af;
+@@ -2691,12 +2704,10 @@ static long uk_hnet_connect_fd(int fd, u8 orig_af, u8 conn_af, u8 sock_type,
+ 	}
+ 	return (rc & 0x40000000) ? -EINPROGRESS : 0;
+ }
+-static struct uk_hnet_ep_entry uk_hnet_ep[UK_HNET_MAX_EP] __section(".uk.user.bss");
+ static int uk_hnet_poll_hfds[UK_HNET_MAX_EP] __section(".uk.user.bss");
+ static u32 uk_hnet_poll_evs[UK_HNET_MAX_EP] __section(".uk.user.bss");
+ static u32 uk_hnet_poll_revs[UK_HNET_MAX_EP] __section(".uk.user.bss");
+ static u64 uk_hnet_poll_datas[UK_HNET_MAX_EP] __section(".uk.user.bss");
+-static u32 uk_hnet_ep_hi __section(".uk.user.bss");
+ static u32 uk_hnet_guest_dirty __section(".uk.user.bss");
+ static s64 uk_hnet_seen_gen __section(".uk.user.bss");
+ static u32 uk_fast_ticks __section(".uk.user.bss");
+@@ -2709,13 +2720,13 @@ static inline int uk_hnet_poll_blocking(const int *hfds, const u32 *evs,
+ 
+ static inline struct uk_hnet_fd *uk_hnet_get(long fd)
+ {
+-	if (likely(!uk_hnet_has_fds))
++	if (likely(!uk_hnet.has_fds))
+ 		return NULL;
+ 	if ((unsigned long)fd >= UK_HNET_MAX_FDS)
+ 		return NULL;
+-	if (uk_hnet_fds[fd].hfd_plus1 <= 0)
++	if (uk_hnet.fds[fd].hfd_plus1 <= 0)
+ 		return NULL;
+-	return &uk_hnet_fds[fd];
++	return &uk_hnet.fds[fd];
+ }
+ 
+ typedef long (*uk_sys_fn_t)(const struct pt_regs *);
+@@ -2767,8 +2778,8 @@ static void uk_hnet_ep_del_fd(int fd)
+ 	int i;
+ 
+ 	for (i = 0; i < UK_HNET_MAX_EP; i++) {
+-		if (uk_hnet_ep[i].used && (uk_hnet_ep[i].fd == fd || uk_hnet_ep[i].epfd == fd))
+-			uk_hnet_ep[i].used = 0;
++		if (uk_hnet.ep[i].used && (uk_hnet.ep[i].fd == fd || uk_hnet.ep[i].epfd == fd))
++			uk_hnet.ep[i].used = 0;
+ 	}
+ }
+ 
+@@ -2787,16 +2798,16 @@ static long uk_hnet_epoll_pwait(int epfd, struct epoll_event *events,
+ 	if (maxevents <= 0 || !events)
+ 		return __se_sys_epoll_pwait(epfd, (long)events, maxevents, timeout_ms, sigmask, sigsetsize);
+ 
+-	for (i = 0; i < (int)uk_hnet_ep_hi && n_hnet < UK_HNET_MAX_EP; i++) {
+-		if (uk_hnet_ep[i].used && uk_hnet_ep[i].epfd == epfd) {
+-			struct uk_hnet_fd *he = uk_hnet_get(uk_hnet_ep[i].fd);
++	for (i = 0; i < (int)uk_hnet.ep_hi && n_hnet < UK_HNET_MAX_EP; i++) {
++		if (uk_hnet.ep[i].used && uk_hnet.ep[i].epfd == epfd) {
++			struct uk_hnet_fd *he = uk_hnet_get(uk_hnet.ep[i].fd);
+ 			if (!he) {
+-				uk_hnet_ep[i].used = 0;
++				uk_hnet.ep[i].used = 0;
+ 				continue;
+ 			}
+ 			hfds[n_hnet] = he->hfd_plus1 - 1;
+-			evs[n_hnet] = uk_hnet_ep[i].events;
+-			datas[n_hnet] = uk_hnet_ep[i].data;
++			evs[n_hnet] = uk_hnet.ep[i].events;
++			datas[n_hnet] = uk_hnet.ep[i].data;
+ 			revs[n_hnet] = 0;
+ 			n_hnet++;
+ 		}
+@@ -3154,7 +3165,7 @@ __uk_kstack_read(long a0, long a1, long a2)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			for (;;) {
+@@ -3175,7 +3186,7 @@ __uk_kstack_read(long a0, long a1, long a2)
+ 
+ long __section(".text.kw_sys_read") kw_sys_read(long a0, long a1, long a2)
+ {
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			long r = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)a1, (unsigned long)a2, 0);
+@@ -3191,7 +3202,7 @@ __uk_kstack_write(long a0, long a1, long a2)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			for (;;) {
+@@ -3211,13 +3222,13 @@ __uk_kstack_write(long a0, long a1, long a2)
+ 
+ long __section(".text.kw_sys_write") kw_sys_write(long a0, long a1, long a2)
+ {
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			long r = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)a1, (unsigned long)a2, 0);
+ 			if (r != -EAGAIN || he->nonblock)
+ 				return r;
+-		} else if (uk_hnet_ep_hi > 0) {
++		} else if (uk_hnet.ep_hi > 0) {
+ 			uk_hnet_guest_dirty = 1;
+ 		}
+ 	}
+@@ -3229,7 +3240,7 @@ __uk_kstack_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			u32 fl = (u32)a3;
+@@ -3254,7 +3265,7 @@ __uk_kstack_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
+ long __section(".text.kw_sys_recvfrom")
+ kw_sys_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
+ {
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			u32 fl = (u32)a3;
+@@ -3318,14 +3329,14 @@ __uk_kstack_sendto(long a0, long a1, long a2, long a3, long a4, long a5)
+ long __section(".text.kw_sys_sendto")
+ kw_sys_sendto(long a0, long a1, long a2, long a3, long a4, long a5)
+ {
+-	if (unlikely(uk_hnet_has_fds) && a4 == 0) {
++	if (unlikely(uk_hnet.has_fds) && a4 == 0) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			u32 fl = (u32)a3;
+ 			long r = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)a1, (unsigned long)a2, fl);
+ 			if (r != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
+ 				return r;
+-		} else if (uk_hnet_ep_hi > 0) {
++		} else if (uk_hnet.ep_hi > 0) {
+ 			uk_hnet_guest_dirty = 1;
+ 		}
+ 	}
+@@ -3337,7 +3348,7 @@ __uk_kstack_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_ep_hi > 0))
++	if (unlikely(uk_hnet.ep_hi > 0))
+ 		ret = uk_hnet_epoll_pwait((int)a0, (struct epoll_event *)a1,
+ 					  (int)a2, (int)a3, a4, a5);
+ 	else
+@@ -3348,7 +3359,7 @@ __uk_kstack_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
+ long __section(".text.kw_sys_epoll_pwait")
+ kw_sys_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
+ {
+-	if (unlikely(uk_hnet_ep_hi > 0) && a1 != 0 && a2 > 0 && a4 == 0) {
++	if (unlikely(uk_hnet.ep_hi > 0) && a1 != 0 && a2 > 0 && a4 == 0) {
+ 		unsigned int cpu = smp_processor_id();
+ 		if (likely((++uk_fast_ticks & 1023U) != 0) &&
+ 		    !uk_hnet_guest_dirty &&
+@@ -3361,13 +3372,13 @@ kw_sys_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
+ 			u64 *datas = uk_hnet_poll_datas;
+ 			u32 n_hnet = 0, i;
+ 			int epfd = (int)a0;
+-			for (i = 0; i < uk_hnet_ep_hi && n_hnet < UK_HNET_MAX_EP; i++) {
+-				if (uk_hnet_ep[i].used && uk_hnet_ep[i].epfd == epfd) {
+-					struct uk_hnet_fd *he = uk_hnet_get(uk_hnet_ep[i].fd);
++			for (i = 0; i < uk_hnet.ep_hi && n_hnet < UK_HNET_MAX_EP; i++) {
++				if (uk_hnet.ep[i].used && uk_hnet.ep[i].epfd == epfd) {
++					struct uk_hnet_fd *he = uk_hnet_get(uk_hnet.ep[i].fd);
+ 					if (he) {
+ 						hfds[n_hnet] = he->hfd_plus1 - 1;
+-						evs[n_hnet] = uk_hnet_ep[i].events;
+-						datas[n_hnet] = uk_hnet_ep[i].data;
++						evs[n_hnet] = uk_hnet.ep[i].events;
++						datas[n_hnet] = uk_hnet.ep[i].data;
+ 						revs[n_hnet] = 0;
+ 						n_hnet++;
+ 					}
+@@ -3433,9 +3444,9 @@ __uk_kstack_socket(long a0, long a1, long a2)
+ restart:
+ 	ret = __se_sys_socket(a0, a1, a2);
+ 	if (ret >= 0 && ret < UK_HNET_MAX_FDS) {
+-		uk_sock_meta[ret].af = (u8)a0;
+-		uk_sock_meta[ret].type = (u8)(a1 & 0xf);
+-		uk_sock_meta[ret].nonblock = (a1 & SOCK_NONBLOCK) ? 1 : 0;
++		uk_hnet.meta[ret].af = (u8)a0;
++		uk_hnet.meta[ret].type = (u8)(a1 & 0xf);
++		uk_hnet.meta[ret].nonblock = (a1 & SOCK_NONBLOCK) ? 1 : 0;
+ 	}
+ 	UK_KSTACK_EPILOGUE(ret, restart);
+ }
+@@ -3451,7 +3462,7 @@ __uk_kstack_connect(long a0, long a1, long a2)
+ 		if ((unsigned long)a0 < UK_HNET_MAX_FDS &&
+ 		    uk_parse_outbound_addr((const void *)a1, (int)a2,
+ 					   &orig_af, &conn_af, addr16, &port_be)) {
+-			u8 stype = uk_sock_meta[a0].type ? uk_sock_meta[a0].type : SOCK_STREAM;
++			u8 stype = uk_hnet.meta[a0].type ? uk_hnet.meta[a0].type : SOCK_STREAM;
+ 			ret = uk_hnet_connect_fd((int)a0, orig_af, conn_af, stype, addr16, port_be);
+ 			goto out;
+ 		}
+@@ -3475,9 +3486,9 @@ __uk_kstack_bind(long a0, long a1, long a2)
+ 			u16 gport = ntohs(sin->sin_port);
+ 			int hfd = wasm_hnet_claim_port(gport);
+ 			if (hfd >= 0) {
+-				struct uk_hnet_fd *he = &uk_hnet_fds[a0];
++				struct uk_hnet_fd *he = &uk_hnet.fds[a0];
+ 				long fl = __se_sys_fcntl(a0, F_GETFL, 0);
+-				uk_hnet_has_fds = 1;
++				uk_hnet.has_fds = 1;
+ 				he->hfd_plus1 = hfd + 1;
+ 				he->local_ip = sin->sin_addr.s_addr;
+ 				he->peer_ip = 0;
+@@ -3534,21 +3545,21 @@ static long uk_hnet_accept_common(long a0, long a1, long a2, u32 flags)
+ 		wasm_hnet_close(new_hfd);
+ 		return (gfd < 0) ? gfd : -EMFILE;
+ 	}
+-	uk_hnet_fds[gfd].hfd_plus1 = new_hfd + 1;
+-	uk_hnet_fds[gfd].local_ip = he->local_ip;
+-	uk_hnet_fds[gfd].guest_port = he->guest_port;
+-	memcpy(&uk_hnet_fds[gfd].peer_ip, &peer[0], 4);
+-	memcpy(&uk_hnet_fds[gfd].peer_port, &peer[4], 2);
+-	uk_hnet_fds[gfd].is_listener = 0;
+-	uk_hnet_fds[gfd].nonblock = (flags & SOCK_NONBLOCK) ? 1 : 0;
++	uk_hnet.fds[gfd].hfd_plus1 = new_hfd + 1;
++	uk_hnet.fds[gfd].local_ip = he->local_ip;
++	uk_hnet.fds[gfd].guest_port = he->guest_port;
++	memcpy(&uk_hnet.fds[gfd].peer_ip, &peer[0], 4);
++	memcpy(&uk_hnet.fds[gfd].peer_port, &peer[4], 2);
++	uk_hnet.fds[gfd].is_listener = 0;
++	uk_hnet.fds[gfd].nonblock = (flags & SOCK_NONBLOCK) ? 1 : 0;
+ 	if (a1 && a2) {
+ 		struct sockaddr_in sin;
+ 		int *alen = (int *)a2;
+ 		int take = *alen;
+ 		memset(&sin, 0, sizeof(sin));
+ 		sin.sin_family = AF_INET;
+-		sin.sin_port = uk_hnet_fds[gfd].peer_port;
+-		sin.sin_addr.s_addr = uk_hnet_fds[gfd].peer_ip;
++		sin.sin_port = uk_hnet.fds[gfd].peer_port;
++		sin.sin_addr.s_addr = uk_hnet.fds[gfd].peer_ip;
+ 		if (take > (int)sizeof(sin))
+ 			take = (int)sizeof(sin);
+ 		if (take > 0)
+@@ -3632,7 +3643,7 @@ __uk_kstack_recvmsg(long a0, long a1, long a2)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		struct user_msghdr *mh = (struct user_msghdr *)a1;
+ 		if (he && mh && mh->msg_iov) {
+@@ -3668,7 +3679,7 @@ __uk_kstack_writev(long a0, long a1, long a2)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			const struct iovec *iov = (const struct iovec *)a1;
+@@ -3699,7 +3710,7 @@ __uk_kstack_readv(long a0, long a1, long a2)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			const struct iovec *iov = (const struct iovec *)a1;
+@@ -3851,7 +3862,7 @@ __uk_kstack_fcntl(long a0, long a1, long a2)
+ 		if (he)
+ 			he->nonblock = nb;
+ 		if ((unsigned long)a0 < UK_HNET_MAX_FDS)
+-			uk_sock_meta[a0].nonblock = nb;
++			uk_hnet.meta[a0].nonblock = nb;
+ 	}
+ 	ret = __se_sys_fcntl(a0, a1, a2);
+ 	UK_KSTACK_EPILOGUE(ret, restart);
+@@ -3862,7 +3873,7 @@ __uk_kstack_close(long a0)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		struct uk_hnet_fd *he = uk_hnet_get(a0);
+ 		if (he) {
+ 			int hfd = he->hfd_plus1 - 1;
+@@ -3870,12 +3881,12 @@ __uk_kstack_close(long a0)
+ 			wasm_hnet_close(hfd);
+ 		}
+ 		if ((unsigned long)a0 < UK_HNET_MAX_FDS) {
+-			if (uk_hnet_ep_hi > 0)
++			if (uk_hnet.ep_hi > 0)
+ 				uk_hnet_ep_del_fd((int)a0);
+-			memset(&uk_sock_meta[a0], 0, sizeof(uk_sock_meta[a0]));
++			memset(&uk_hnet.meta[a0], 0, sizeof(uk_hnet.meta[a0]));
+ 		}
+-	} else if (unlikely((unsigned long)a0 < UK_HNET_MAX_FDS && uk_sock_meta[a0].af != 0)) {
+-		memset(&uk_sock_meta[a0], 0, sizeof(uk_sock_meta[a0]));
++	} else if (unlikely((unsigned long)a0 < UK_HNET_MAX_FDS && uk_hnet.meta[a0].af != 0)) {
++		memset(&uk_hnet.meta[a0], 0, sizeof(uk_hnet.meta[a0]));
+ 	}
+ 	ret = __se_sys_close(a0);
+ 	UK_KSTACK_EPILOGUE(ret, restart);
+@@ -3886,14 +3897,14 @@ __uk_kstack_epoll_ctl(long a0, long a1, long a2, long a3)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_has_fds)) {
++	if (unlikely(uk_hnet.has_fds)) {
+ 		int epfd = (int)a0, op = (int)a1, fd = (int)a2;
+ 		const struct epoll_event *ev = (const struct epoll_event *)a3;
+ 		if (uk_hnet_get(fd)) {
+ 			int i, free_i = -1, found_i = -1;
+ 			for (i = 0; i < UK_HNET_MAX_EP; i++) {
+-				if (uk_hnet_ep[i].used) {
+-					if (uk_hnet_ep[i].epfd == epfd && uk_hnet_ep[i].fd == fd)
++				if (uk_hnet.ep[i].used) {
++					if (uk_hnet.ep[i].epfd == epfd && uk_hnet.ep[i].fd == fd)
+ 						found_i = i;
+ 				} else if (free_i < 0) {
+ 					free_i = i;
+@@ -3901,23 +3912,23 @@ __uk_kstack_epoll_ctl(long a0, long a1, long a2, long a3)
+ 			}
+ 			if (op == EPOLL_CTL_DEL) {
+ 				if (found_i >= 0)
+-					uk_hnet_ep[found_i].used = 0;
++					uk_hnet.ep[found_i].used = 0;
+ 			} else if (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) {
+ 				int slot = (found_i >= 0) ? found_i : free_i;
+ 				if (slot >= 0 && ev) {
+-					uk_hnet_ep[slot].used = 1;
+-					uk_hnet_ep[slot].epfd = epfd;
+-					uk_hnet_ep[slot].fd = fd;
+-					uk_hnet_ep[slot].events = ev->events;
+-					uk_hnet_ep[slot].data = ev->data;
+-					if ((u32)(slot + 1) > uk_hnet_ep_hi)
+-						uk_hnet_ep_hi = (u32)(slot + 1);
++					uk_hnet.ep[slot].used = 1;
++					uk_hnet.ep[slot].epfd = epfd;
++					uk_hnet.ep[slot].fd = fd;
++					uk_hnet.ep[slot].events = ev->events;
++					uk_hnet.ep[slot].data = ev->data;
++					if ((u32)(slot + 1) > uk_hnet.ep_hi)
++						uk_hnet.ep_hi = (u32)(slot + 1);
+ 				}
+ 			}
+ 			ret = 0;
+ 			goto out;
+ 		}
+-		if (uk_hnet_ep_hi > 0)
++		if (uk_hnet.ep_hi > 0)
+ 			uk_hnet_guest_dirty = 1;
+ 	}
+ 	ret = __se_sys_epoll_ctl(a0, a1, a2, a3);
+@@ -3930,7 +3941,7 @@ __uk_kstack_ppoll(long a0, long a1, long a2, long a3, long a4)
+ {
+ 	long ret;
+ restart:
+-	if (unlikely(uk_hnet_has_fds))
++	if (unlikely(uk_hnet.has_fds))
+ 		ret = uk_hnet_ppoll((struct pollfd *)a0, (unsigned long)a1,
+ 				    (const struct __kernel_timespec *)a2, a3, a4);
+ 	else

@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 18:36:13 +0000
+Subject: [PATCH] wasm-ld: thread-local data of a program linked with a script
+
+A linker script gave every output segment a numbered name, ".tdata.12" too.
+wasm-ld knows the thread-local segment by its name, so __wasm_init_tls
+copied nothing, and __tls_size and __tls_align, which are set where segments
+are laid out without a script, stayed 0. Keep the name of .tdata and set
+both.
+---
+ lld/wasm/Writer.cpp | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/lld/wasm/Writer.cpp b/lld/wasm/Writer.cpp
+index 6c8c74781..f7135cce3 100644
+--- a/lld/wasm/Writer.cpp
++++ b/lld/wasm/Writer.cpp
+@@ -587,7 +587,9 @@ void Writer::runScript() {
+             // so that the startVA can move (and the assignments will work). This means that
+             // there can be several output segments with the same name (a bit unfortunate).
+             OutputSegment *segment = make<OutputSegment>(
+-                saver().save(osec->name + "." + Twine(osecUid++)));
++                osec->name == ".tdata"
++                    ? StringRef(".tdata")
++                    : saver().save(osec->name + "." + Twine(osecUid++)));
+             segment->isBss = osec->name.starts_with(".bss");
+             if (ctx.arg.sharedMemory)
+               segment->initFlags = WASM_DATA_SEGMENT_IS_PASSIVE;
+@@ -647,6 +649,16 @@ void Writer::runScript() {
+               log(formatv("mem: {0,-15} offset={1,-8} size={2,-8} align={3}", segment->name,
+                       segment->startVA, segment->size, segment->alignment));
+ 
++              if (!ctx.arg.relocatable && segment->isTLS()) {
++                if (ctx.sym.tlsSize) {
++                  auto *tlsSize = cast<DefinedGlobal>(ctx.sym.tlsSize);
++                  setGlobalPtr(tlsSize, segment->size);
++                }
++                if (ctx.sym.tlsAlign) {
++                  auto *tlsAlign = cast<DefinedGlobal>(ctx.sym.tlsAlign);
++                  setGlobalPtr(tlsAlign, 1ULL << segment->alignment);
++                }
++              }
+               segments.push_back(segment);
+             }
+           }

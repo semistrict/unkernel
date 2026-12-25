@@ -1,0 +1,362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 18:30:36 +0000
+Subject: [PATCH] wasm: unikernel: free a process's CPU when its last task has
+ ended
+
+Each forked process has a CPU of its own, which went down only when its
+first thread returned from main() or called exit(). A process that a signal
+killed, or that another of its threads ended, kept its CPU: after some
+thirty of them every fork() failed. And with threads still running, the CPU
+could go down under them, which moves them to CPU 0 and starts them there
+again.
+
+Count the tasks that hold the CPU. The last one gives it up as it is
+switched out for good.
+
+The CPUs of ended processes go down before new ones come up. One worker
+takes them down and every online CPU helps with each, so when four or more
+processes forked at once, it fell behind, which made it slower still, until
+all CPUs were taken: 14 shell pipelines per second instead of 190.
+---
+ arch/wasm/include/asm/processor.h |   2 +-
+ arch/wasm/include/asm/unikernel.h |   4 +
+ arch/wasm/kernel/process.c        |  15 ++-
+ arch/wasm/kernel/unikernel.c      | 154 +++++++++++++++++-------------
+ kernel/fork.c                     |   7 +-
+ 5 files changed, 109 insertions(+), 73 deletions(-)
+
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -84,7 +84,7 @@ struct thread_struct {
+ 	void *uk_stack;
+ 	size_t uk_stack_size;
+ 	int __user *uk_clear_child_tid;
+-	int uk_fork_cpu;
++	int uk_fork_cpu;	/* the CPU slot it holds (kw_uk_cpu_hold()), or 0 */
+ #endif
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -148,6 +148,10 @@ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start,
+ 			unsigned long end);
+ int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog);
+ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm);
++#ifdef CONFIG_SMP
++void kw_uk_cpu_hold(struct task_struct *p, int cpu);
++void kw_uk_cpu_leave(struct task_struct *p);
++#endif
+ void uk_mmu_put_program(struct uk_program *prog);
+ 
+ #endif /* _ASM_WASM_UNIKERNEL_H */
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -192,8 +192,13 @@ fs_initcall(kw_move_proc_init);
+ struct task_struct *__sched
+ __switch_to(struct task_struct *prev, struct task_struct *next)
+ {
++	bool prev_dead = READ_ONCE(prev->__state) == TASK_DEAD;
+ 	int is_new = 0;
+ 
++#if defined(CONFIG_KW_UNIKERNEL) && defined(CONFIG_SMP)
++	if (unlikely(prev_dead))
++		kw_uk_cpu_leave(prev);
++#endif
+ #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	int cpu = smp_processor_id();
+ 
+@@ -242,15 +247,14 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 	kw_uk_tls_store(next->thread.uk_tls);
+ 	kw_uk_usp_store(next->thread.uk_usp);
+ 	{
+-		struct task_struct *last = wasm_arch_switch(prev, next, is_new,
+-				READ_ONCE(prev->__state) == TASK_DEAD);
++		struct task_struct *last = wasm_arch_switch(prev, next, is_new, prev_dead);
++
+ 		kw_uk_tls_store(current->thread.uk_tls);
+ 		kw_uk_usp_store(current->thread.uk_usp);
+ 		return last;
+ 	}
+ #else
+-	return wasm_arch_switch(prev, next, is_new,
+-				READ_ONCE(prev->__state) == TASK_DEAD);
++	return wasm_arch_switch(prev, next, is_new, prev_dead);
+ #endif
+ }
+ 
+@@ -518,6 +522,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	p->thread.park_arg = NULL;
+ 	p->thread.park_state = KW_PARK_NONE;
+ #ifdef CONFIG_SMP
++#ifdef CONFIG_KW_UNIKERNEL
++	p->thread.uk_fork_cpu = 0;	/* the parent's: kw_uk_cpu_hold() */
++#endif
+ 	p->thread.restart_fn = NULL;
+ 	p->thread.movable = 0;
+ 	p->thread.move_to = 0;
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -21,6 +21,7 @@
+ #include <linux/futex.h>
+ #include <linux/hrtimer.h>
+ #include <linux/if.h>
++#include <linux/irq_work.h>
+ #include <linux/in.h>
+ #include <linux/in6.h>
+ #include <linux/init.h>
+@@ -1539,88 +1540,112 @@ void kw_uk_poll(void)
+ }
+ 
+ #ifdef CONFIG_SMP
++/*
++ * A process that uk_sys_fork() makes has a CPU slot: a CPU brought up in a
++ * host process of its own, which holds the wasm stacks of all its tasks. Its
++ * threads and its children in the same memory hold the slot too, and when the
++ * last of them has left its stack for good, however it ended, the CPU goes
++ * down and the slot is free for another process.
++ */
++struct uk_cpu_slot {
++	bool used;			/* under uk_cpu_slot_lock */
++	atomic_t tasks;			/* that hold it: thread.uk_fork_cpu */
++	struct irq_work left;		/* the last one did, under its runqueue's lock */
++	struct work_struct reap;
++};
++
++static void uk_cpu_slot_left(struct irq_work *w);
++static void uk_reap_cpu_fn(struct work_struct *w);
++
++static struct uk_cpu_slot uk_cpu_slots[NR_CPUS] = {
++	[0 ... NR_CPUS - 1] = {
++		.left = IRQ_WORK_INIT_HARD(uk_cpu_slot_left),
++	},
++};
+ static DEFINE_SPINLOCK(uk_cpu_slot_lock);
+-static unsigned long uk_cpu_slot_used;
++static DECLARE_WAIT_QUEUE_HEAD(uk_cpu_slot_wait);
++static atomic_t uk_cpus_leaving;	/* slots with no task left, not yet free */
++static struct workqueue_struct *uk_reap_wq;
+ 
++/* A free CPU slot, now the caller's, or -1. */
+ static int uk_alloc_cpu_slot(void)
+ {
+-	unsigned long flags;
+ 	int cpu, chosen = -1;
+ 
+-	spin_lock_irqsave(&uk_cpu_slot_lock, flags);
+-	for (cpu = 1; cpu < nr_cpu_ids && cpu < 64; cpu++) {
+-		if (!cpu_possible(cpu))
+-			continue;
+-		if (!cpu_online(cpu) && !(uk_cpu_slot_used & (1UL << cpu))) {
+-			uk_cpu_slot_used |= (1UL << cpu);
++	spin_lock(&uk_cpu_slot_lock);
++	for_each_possible_cpu(cpu) {
++		if (cpu && !cpu_online(cpu) && !uk_cpu_slots[cpu].used) {
++			uk_cpu_slots[cpu].used = true;
+ 			chosen = cpu;
+ 			break;
+ 		}
+ 	}
+-	spin_unlock_irqrestore(&uk_cpu_slot_lock, flags);
++	spin_unlock(&uk_cpu_slot_lock);
+ 	return chosen;
+ }
+ 
+ static void uk_free_cpu_slot(int cpu)
+ {
+-	unsigned long flags;
++	spin_lock(&uk_cpu_slot_lock);
++	uk_cpu_slots[cpu].used = false;
++	spin_unlock(&uk_cpu_slot_lock);
++	wake_up_all(&uk_cpu_slot_wait);
++}
+ 
+-	if (cpu <= 0 || cpu >= 64)
+-		return;
+-	spin_lock_irqsave(&uk_cpu_slot_lock, flags);
+-	uk_cpu_slot_used &= ~(1UL << cpu);
+-	spin_unlock_irqrestore(&uk_cpu_slot_lock, flags);
++/* @p, which has not run yet, is to have its stack in the host of @cpu's slot (0: has none). */
++void kw_uk_cpu_hold(struct task_struct *p, int cpu)
++{
++	p->thread.uk_fork_cpu = cpu;
++	if (cpu > 0)
++		atomic_inc(&uk_cpu_slots[cpu].tasks);
+ }
+ 
+-struct uk_reap_work {
+-	struct work_struct work;
+-	struct task_struct *task;
+-	int cpu;
+-};
++/*
++ * @p is dead and about to be switched out (__switch_to()). To take its CPU
++ * down, the CPU must switch to other tasks, so this comes not too early.
++ */
++void kw_uk_cpu_leave(struct task_struct *p)
++{
++	int cpu = p->thread.uk_fork_cpu;
+ 
+-static struct workqueue_struct *uk_reap_wq;
++	if (cpu > 0 && atomic_dec_and_test(&uk_cpu_slots[cpu].tasks)) {
++		atomic_inc(&uk_cpus_leaving);
++		irq_work_queue_on(&uk_cpu_slots[cpu].left, 0);
++	}
++}
++
++static void uk_cpu_slot_left(struct irq_work *w)
++{
++	struct uk_cpu_slot *slot = container_of(w, struct uk_cpu_slot, left);
++
++	queue_work_on(0, uk_reap_wq, &slot->reap);
++}
+ 
+ static void uk_reap_cpu_fn(struct work_struct *w)
+ {
+-	struct uk_reap_work *rw = container_of(w, struct uk_reap_work, work);
+-	struct task_struct *t = rw->task;
+-	int cpu = rw->cpu;
++	int cpu = container_of(w, struct uk_cpu_slot, reap) - uk_cpu_slots;
++	int err = 0;
+ 
+-	kfree(rw);
+-	if (t) {
+-		while (READ_ONCE(t->__state) != TASK_DEAD || READ_ONCE(t->on_cpu))
+-			usleep_range(20, 100);
+-		put_task_struct(t);
+-	}
+ 	mutex_lock(&uk_fork_bringup_lock);
+ #ifdef CONFIG_HOTPLUG_CPU
+-	if (cpu_online(cpu))
+-		kw_uk_cpu_down(cpu);
++	err = kw_uk_cpu_down(cpu);
+ #endif
+-	uk_free_cpu_slot(cpu);
+ 	mutex_unlock(&uk_fork_bringup_lock);
++	if (err)
++		pr_err("unkernel: CPU%d of an ended process does not go down (%d)\n", cpu, err);
++	atomic_dec(&uk_cpus_leaving);
++	uk_free_cpu_slot(cpu);
+ }
+ 
+-static void uk_schedule_cpu_reap(int cpu)
++static void uk_cpu_slots_init(void)
+ {
+-	struct uk_reap_work *rw;
+-
+-	if (cpu <= 0)
+-		return;
+-	rw = kmalloc(sizeof(*rw), GFP_KERNEL);
+-	if (!rw)
+-		return;
+-	INIT_WORK(&rw->work, uk_reap_cpu_fn);
+-	get_task_struct(current);
+-	rw->task = current;
+-	rw->cpu = cpu;
+-	queue_work_on(0, uk_reap_wq ? uk_reap_wq : system_percpu_wq, &rw->work);
+-}
++	int cpu;
+ 
+-static void uk_flush_cpu_reap(void)
+-{
+-	if (uk_reap_wq)
+-		flush_workqueue(uk_reap_wq);
++	for_each_possible_cpu(cpu)
++		INIT_WORK(&uk_cpu_slots[cpu].reap, uk_reap_cpu_fn);
++	uk_reap_wq = alloc_workqueue("uk_reap", WQ_PERCPU, 1);
++	if (!uk_reap_wq)
++		panic("unkernel: no workqueue for the CPUs of ended processes");
+ }
+ #endif
+ 
+@@ -1969,8 +1994,6 @@ static int uk_thread_entry(void *p)
+ 	kw_uk_tls_store(ctx->tls);
+ 	current->thread.uk_stack = ctx->owned_stack;
+ 	current->thread.uk_stack_size = ctx->owned_stack_size;
+-	/* Copied with the task too, but the parent's alone. */
+-	current->thread.uk_fork_cpu = 0;
+ 	current->thread.uk_in_handler = 0;
+ 	current->thread.uk_clear_child_tid =
+ 		(ctx->flags & CLONE_CHILD_CLEARTID) ? (int __user *)ctx->ctid : NULL;
+@@ -2209,15 +2232,16 @@ static long uk_fork_phase1_kstack(void *arg)
+ 	struct uk_fork_step *st = arg;
+ 	int err;
+ 
+-	st->child_cpu = uk_alloc_cpu_slot();
+-	for (int retry = 0; st->child_cpu < 0 && retry < 16; retry++) {
+-		uk_flush_cpu_reap();
+-		st->child_cpu = uk_alloc_cpu_slot();
+-		if (st->child_cpu < 0)
+-			msleep(1);
+-	}
+-	if (st->child_cpu < 0) {
+-		pr_warn("unkernel: fork: no free SMP CPU slots (NR_CPUS=%d)\n", nr_cpu_ids);
++	/*
++	 * The CPUs of ended processes go down first. One worker does that, with
++	 * the help of every online CPU (stop_machine()), so if forks outran it,
++	 * the CPUs left behind would slow it down further, until all are taken.
++	 */
++	wait_event(uk_cpu_slot_wait, !atomic_read(&uk_cpus_leaving));
++	/* A process that ended gives up its CPU a little after its parent knows. */
++	if (!wait_event_timeout(uk_cpu_slot_wait,
++				(st->child_cpu = uk_alloc_cpu_slot()) >= 0, HZ / 4)) {
++		pr_warn_ratelimited("unkernel: fork: no free SMP CPU slots (NR_CPUS=%d)\n", nr_cpu_ids);
+ 		return -EAGAIN;
+ 	}
+ 
+@@ -2323,10 +2347,6 @@ static void __noreturn uk_do_process_exit(long code)
+ 		ksys_sync();
+ 		wasm_halt((int)(code & 0xff));
+ 	}
+-#ifdef CONFIG_SMP
+-	if (current->thread.uk_fork_cpu > 0)
+-		uk_schedule_cpu_reap(current->thread.uk_fork_cpu);
+-#endif
+ 	do_group_exit((code & 0xff) << 8);
+ }
+ 
+@@ -4259,7 +4279,7 @@ int kw_unikernel_exec(void)
+ 		extern void rcu_expedite_gp(void);
+ 		rcu_expedite_gp();
+ 	}
+-	uk_reap_wq = alloc_workqueue("uk_reap", WQ_PERCPU, 1);
++	uk_cpu_slots_init();
+ 	set_cpus_allowed_ptr(current, cpumask_of(0));
+ #endif
+ 	set_thread_flag(TIF_UNIKERNEL);
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -3419,6 +3419,8 @@ static int __init init_fork_sysctl(void)
+ subsys_initcall(init_fork_sysctl);
+ 
+ #ifdef CONFIG_KW_UNIKERNEL
++#include <asm/unikernel.h>
++
+ struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu)
+ {
+ 	struct kernel_clone_args args = {
+@@ -3434,8 +3436,8 @@ struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu
+ 	task_thread_info(p)->flags &= ~_TIF_NEVER_RUN;
+ 	set_ti_thread_flag(task_thread_info(p), TIF_UNIKERNEL);
+ 	p->thread.uk_tls = current->thread.uk_tls;
+-	p->thread.uk_fork_cpu = target_cpu;
+ #ifdef CONFIG_SMP
++	kw_uk_cpu_hold(p, target_cpu);
+ 	p->thread.stack_cpu = target_cpu;
+ 	p->thread.stack_gen = kw_cpu_gen[target_cpu];
+ 	p->thread_info.cpu = target_cpu;
+@@ -3462,6 +3464,9 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
+ 	if (IS_ERR(p))
+ 		return PTR_ERR(p);
+ #ifdef CONFIG_SMP
++	/* A thread, or a child in its creator's memory, is on its host's CPU too. */
++	if (target_cpu == current->thread.uk_fork_cpu)
++		kw_uk_cpu_hold(p, target_cpu);
+ 	if (target_cpu >= 0) {
+ 		p->thread_info.cpu = target_cpu;
+ 		cpumask_copy(&p->cpus_mask, cpumask_of(target_cpu));

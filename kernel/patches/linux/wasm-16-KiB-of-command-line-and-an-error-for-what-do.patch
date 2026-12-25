@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 19:00:36 +0000
+Subject: [PATCH] wasm: 16 KiB of command line, and an error for what does not
+ fit
+
+The command line has the environment and the arguments of the first program
+of a unikernel. Of more than 511 bytes the rest was cut off, with a warning
+that "quiet" hides: `bash -c` ran the first half of a script.
+
+Take 16 KiB, and 1024 arguments. Say so at the level of an error when there
+is more, and do not start a program with some of its arguments. Read the
+command line in one place, before and after a snapshot.
+---
+ arch/wasm/include/uapi/asm/setup.h |  2 +-
+ arch/wasm/kernel/unikernel.c       | 13 +++++--
+ arch/wasm/kernel/wasi.c            | 59 ++++++++----------------------
+ init/Kconfig                       |  1 +
+ 4 files changed, 27 insertions(+), 48 deletions(-)
+
+diff --git a/arch/wasm/include/uapi/asm/setup.h b/arch/wasm/include/uapi/asm/setup.h
+--- a/arch/wasm/include/uapi/asm/setup.h
++++ b/arch/wasm/include/uapi/asm/setup.h
+@@ -3,6 +3,6 @@
+ #ifndef _UAPI_ASM_WASM_SETUP_H
+ #define _UAPI_ASM_WASM_SETUP_H
+ 
+-#define COMMAND_LINE_SIZE	512
++#define COMMAND_LINE_SIZE	16384
+ 
+ #endif /* _UAPI_ASM_WASM_SETUP_H */
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -4130,8 +4130,8 @@ static void uk_setup_net(void)
+ static void uk_setup_net(void) {}
+ #endif
+ 
+-#define UK_MAX_ARGS 128
+-#define UK_MAX_ENV  64
++#define UK_MAX_ARGS 1024
++#define UK_MAX_ENV  256
+ 
+ struct uk_main_ctx {
+ 	int argc;
+@@ -4233,7 +4233,10 @@ static int kw_unikernel_after_snap(void *from_snap)
+ 		if (!after_sep) {
+ 			if (strcmp(tok, "--") == 0) {
+ 				after_sep = true;
+-			} else if (strncmp(tok, "kw.env.", 7) == 0 && envc < UK_MAX_ENV) {
++			} else if (strncmp(tok, "kw.env.", 7) == 0) {
++				if (envc == UK_MAX_ENV)
++					panic("unkernel: more than %d variables in the environment",
++					      UK_MAX_ENV);
+ 				envp_buf[envc++] = tok + 7;
+ 			} else if (strncmp(tok, "kw.argv0=", 9) == 0) {
+ 				argv_buf[0] = tok + 9;
+@@ -4261,7 +4264,9 @@ static int kw_unikernel_after_snap(void *from_snap)
+ 				if (!kstrtoul(tok + 9, 10, &v) && v >= 64 && v <= 16384)
+ 					stack_kb = v;
+ 			}
+-		} else if (argc < UK_MAX_ARGS) {
++		} else {
++			if (argc == UK_MAX_ARGS)
++				panic("unkernel: more than %d arguments", UK_MAX_ARGS);
+ 			argv_buf[argc++] = tok;
+ 		}
+ 	}
+diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
+--- a/arch/wasm/kernel/wasi.c
++++ b/arch/wasm/kernel/wasi.c
+@@ -276,75 +276,48 @@ void wasm_yield(void)
+  * spaces: `wasmtime run vmlinux32.wasm console=hvc0 rdinit=/init`, or one
+  * argument holding the whole line (what the unkernel host passes).
+  */
+-static char wasi_argv_buf[4 * COMMAND_LINE_SIZE] __initdata;
+-static u32 wasi_argv[64] __initdata;
+-static u32 wasi_argc __initdata;
+-static u32 wasi_argv_size __initdata;
++static char wasi_argv_buf[2 * COMMAND_LINE_SIZE];
++static u32 wasi_argv[64];
++static u32 wasi_argc;
++static u32 wasi_argv_size;
+ 
+-void __init wasm_setup_cmdline(void)
++/* Also after a snapshot was restored, whose host has a command line of its own. */
++void wasm_read_runtime_cmdline(char *out, size_t out_size)
+ {
+ 	unsigned long lo = (unsigned long)wasi_argv_buf;
+ 	unsigned long hi = lo + sizeof(wasi_argv_buf);
+ 	size_t len = 0;
+ 	u32 i;
+ 
++	out[0] = '\0';
+ 	if (wasi_args_sizes_get(wasi_ptr(&wasi_argc), wasi_ptr(&wasi_argv_size)))
+ 		return;
+ 	if (wasi_argc > ARRAY_SIZE(wasi_argv) ||
+ 	    wasi_argv_size > sizeof(wasi_argv_buf)) {
+-		pr_warn("wasi: command line too long (%u arguments, %u bytes), ignored\n",
+-			wasi_argc, wasi_argv_size);
++		pr_err("wasi: command line too long (%u arguments, %u bytes), ignored\n",
++		       wasi_argc, wasi_argv_size);
+ 		return;
+ 	}
+ 	if (wasi_args_get(wasi_ptr(wasi_argv), wasi_ptr(wasi_argv_buf)))
+ 		return;
+ 
+-	boot_command_line[0] = '\0';
+ 	for (i = 1; i < wasi_argc; i++) {
+ 		unsigned long arg = wasi_argv[i];
+ 
+ 		if (arg < lo || arg >= hi)
+ 			continue;
+-		len += scnprintf(boot_command_line + len, COMMAND_LINE_SIZE - len,
+-				 "%s%.*s", len ? " " : "", (int)(hi - arg),
++		len += scnprintf(out + len, out_size - len, "%s%.*s",
++				 len ? " " : "", (int)(hi - arg),
+ 				 (const char *)arg);
+ 	}
+-	if (len >= COMMAND_LINE_SIZE - 1)
+-		pr_warn("wasi: command line truncated to %d bytes\n",
+-			COMMAND_LINE_SIZE - 1);
++	if (len >= out_size - 1)
++		pr_err("wasi: command line truncated to %zu bytes\n",
++		       out_size - 1);
+ }
+ 
+-static char wasi_rt_argv_buf[4 * COMMAND_LINE_SIZE];
+-static u32 wasi_rt_argv[64];
+-static u32 wasi_rt_argc;
+-static u32 wasi_rt_argv_size;
+-
+-void wasm_read_runtime_cmdline(char *out, size_t out_size)
++void __init wasm_setup_cmdline(void)
+ {
+-	unsigned long lo = (unsigned long)wasi_rt_argv_buf;
+-	unsigned long hi = lo + sizeof(wasi_rt_argv_buf);
+-	size_t len = 0;
+-	u32 i;
+-
+-	if (!out || !out_size)
+-		return;
+-	out[0] = '\0';
+-	if (wasi_args_sizes_get(wasi_ptr(&wasi_rt_argc), wasi_ptr(&wasi_rt_argv_size)))
+-		return;
+-	if (wasi_rt_argc > ARRAY_SIZE(wasi_rt_argv) ||
+-	    wasi_rt_argv_size > sizeof(wasi_rt_argv_buf))
+-		return;
+-	if (wasi_args_get(wasi_ptr(wasi_rt_argv), wasi_ptr(wasi_rt_argv_buf)))
+-		return;
+-	for (i = 1; i < wasi_rt_argc; i++) {
+-		unsigned long arg = wasi_rt_argv[i];
+-
+-		if (arg < lo || arg >= hi)
+-			continue;
+-		len += scnprintf(out + len, out_size - len,
+-				 "%s%.*s", len ? " " : "", (int)(hi - arg),
+-				 (const char *)arg);
+-	}
++	wasm_read_runtime_cmdline(boot_command_line, COMMAND_LINE_SIZE);
+ }
+ 
+ #ifdef CONFIG_BLK_DEV_INITRD
+diff --git a/init/Kconfig b/init/Kconfig
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -37,6 +37,7 @@ config BROKEN_ON_SMP
+ 
+ config INIT_ENV_ARG_LIMIT
+ 	int
++	default 1024 if KW_UNIKERNEL
+ 	default 32 if !UML
+ 	default 128 if UML
+ 	help
