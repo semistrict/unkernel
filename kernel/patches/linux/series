@@ -98,3 +98,4 @@ wasm-unikernel-end-the-child-when-the-host-cannot-fo.patch
 wasm-stop_machine-block-while-the-host-runs-the-CPU-.patch
 wasm-unikernel-keep-what-a-process-s-descriptors-are.patch
 wasm-16-KiB-of-command-line-and-an-error-for-what-do.patch
+sched-deadline-a-CPU-brings-the-bandwidth-for-its-ow.patch

@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 19:15:23 +0000
+Subject: [PATCH] sched/deadline: a CPU brings the bandwidth for its own
+ servers
+
+A CPU that comes up after boot is in def_root_domain when its fair server
+is set up, until the domains are built again. Every time they are built,
+each CPU passes through def_root_domain, which adds the bandwidth of its
+servers and does not take it away when the CPU leaves. So after some CPU
+hotplug there was "no deadline bandwidth" for the fair server of a CPU,
+each time it came up: 3348 warnings in five seconds of fork(), which
+brings up a CPU for the child.
+
+Such a CPU adds more capacity than its servers reserve. Compare their
+bandwidth with what sched_rt_runtime_us leaves of this one CPU.
+---
+ kernel/sched/deadline.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/sched/deadline.c b/kernel/sched/deadline.c
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -1944,7 +1944,19 @@ int dl_server_apply_params(struct sched_dl_entity *dl_se, u64 runtime, u64 perio
+ 	guard(raw_spinlock)(&dl_b->lock);
+ 
+ 	cpus = dl_bw_cpus(cpu);
+-	cap = dl_bw_capacity(cpu);
++
++	/*
++	 * A CPU brings the capacity for its own servers. The total of its root
++	 * domain is no use when they are set up: a CPU that comes up is in
++	 * def_root_domain until the domains are built again, and that still
++	 * counts the servers of CPUs that have left it.
++	 */
++	if (init) {
++		cap = arch_scale_cpu_capacity(cpu);
++		old_bw = dl_b->total_bw;
++	} else {
++		cap = dl_bw_capacity(cpu);
++	}
+ 
+ 	if (__dl_overflow(dl_b, cap, old_bw, new_bw))
+ 		return -EBUSY;
