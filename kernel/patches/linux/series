@@ -105,3 +105,6 @@ wasm-unikernel-thread-local-data-for-each-thread-of-.patch
 wasm-unikernel-do-not-wait-for-a-CPU-that-runs-a-pro.patch
 wasm-kw_irq_pending-without-SMP.patch
 wasm-unikernel-a-handler-that-forks-returns-in-its-c.patch
+workqueue-workers-of-a-CPU-that-comes-and-goes-with-.patch
+sched-a-CPU-waits-for-the-kernel-threads-that-it-hol.patch
+sched-the-load-balancer-leaves-the-kernel-s-threads-.patch

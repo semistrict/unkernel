@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 02:05:46 +0000
+Subject: [PATCH] workqueue: workers of a CPU that comes and goes, with
+ ARCH_TASKS_STAY_ON_CPU
+
+A worker or a rescuer is held by its stack on the CPU that it runs on, and
+there it stayed in three cases where it must not:
+
+- A rescuer slept on the CPU of the pool that it served last. When that CPU
+  had gone down, and its stack with it, the rescuer went on without one: the
+  kernel jumped into nothing. It sleeps where it can start again now, as an
+  idle worker does.
+
+- A rescuer that could not be moved to the pool's CPU, as that was about to
+  come or to go, served the pool from where it was, and ran one CPU's work
+  items on another. It looks again a moment later: then it can move, or the
+  pool is no longer the CPU's.
+
+- A worker that ran an item while its pool's CPU was down could not be moved
+  back when the CPU came up: set_cpus_allowed_ptr() failed, and the worker went
+  on with the pool's items on the wrong CPU for good, where it changed the
+  pool's count of running workers without a lock. The new affinity is recorded
+  now, as it is for user tasks, and the worker moves when it is idle next. It
+  takes no other item before that.
+---
+ arch/wasm/kernel/process.c |  8 ++++---
+ kernel/sched/core.c        |  4 +++-
+ kernel/workqueue.c         | 46 ++++++++++++++++++++++++++++----------
+ 3 files changed, 42 insertions(+), 16 deletions(-)
+
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -273,7 +273,8 @@ void arch_kthread_restart_point(int (*fn)(void *), void *arg)
+ {
+ 	current->thread.restart_arg = arg;
+ 	WRITE_ONCE(current->thread.restart_fn, fn);
+-	migrate_enable();
++	/* To where an affinity change says that found it held (arch_stay_may_move()). */
++	sched_stay_release(-1);
+ }
+ 
+ /* It woke without switching out: still on its stack, so it stays here. */
+@@ -390,13 +391,14 @@ static void __noreturn kw_user_resume(struct task_struct *prev)
+ 
+ /*
+  * An affinity change that excludes a held task's CPU (kernel/sched/core.c):
+- * a user task moves on its way to user mode, a kthread only as
++ * a user task moves on its way to user mode, a workqueue's worker when it is
++ * idle next (arch_kthread_restart_point()), another kthread only as
+  * arch_kthread_move() moves itself. Others get EBUSY.
+  */
+ bool arch_stay_may_move(struct task_struct *p)
+ {
+ 	if (p->flags & PF_KTHREAD)
+-		return p == current && p->thread.restart_fn;
++		return (p->flags & PF_WQ_WORKER) || (p == current && p->thread.restart_fn);
+ 	return !(p->flags & PF_USER_WORKER);
+ }
+ 
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2908,7 +2908,9 @@ bool sched_stay_release(int dest)
+ 		p->migration_flags &= ~MDF_PUSH;
+ 	} else {
+ 		/* Recorded while it was held, with nobody waiting. */
+-		int dest = cpumask_any_and_distribute(cpu_active_mask, &p->cpus_mask);
++		int dest = cpumask_any_and_distribute(kthread_is_per_cpu(p) ? /* is_cpu_allowed() */
++						      cpu_online_mask : cpu_active_mask,
++						      &p->cpus_mask);
+ 
+ 		if (dest < nr_cpu_ids) {
+ 			arg = this_cpu_ptr(&stay_move_arg);
+diff --git a/kernel/workqueue.c b/kernel/workqueue.c
+--- a/kernel/workqueue.c
++++ b/kernel/workqueue.c
+@@ -2921,6 +2921,18 @@ static void worker_attach_to_pool(struct worker *worker,
+ 	mutex_unlock(&wq_pool_attach_mutex);
+ }
+ 
++/*
++ * ARCH_TASKS_STAY_ON_CPU: a worker that runs an item somewhere else when the
++ * CPU of @pool comes online stays there (rebind_workers()) until it is idle. It
++ * is not to take another item before that.
++ */
++static bool worker_is_elsewhere(struct worker_pool *pool)
++{
++	return IS_ENABLED(CONFIG_ARCH_TASKS_STAY_ON_CPU) && pool->cpu >= 0 &&
++	       !(pool->flags & POOL_DISASSOCIATED) &&
++	       pool->cpu != raw_smp_processor_id();
++}
++
+ static void unbind_worker(struct worker *worker)
+ {
+ 	lockdep_assert_held(&wq_pool_attach_mutex);
+@@ -3422,7 +3434,9 @@ __acquires(&pool->lock)
+ #endif
+ 	/* ensure we're on the correct CPU */
+ 	WARN_ON_ONCE(!(pool->flags & POOL_DISASSOCIATED) &&
+-		     raw_smp_processor_id() != pool->cpu);
++		     raw_smp_processor_id() != pool->cpu &&
++		     !(IS_ENABLED(CONFIG_ARCH_TASKS_STAY_ON_CPU) &&
++		       (worker->flags & WORKER_REBOUND)));
+ 
+ 	/* claim and dequeue */
+ 	debug_work_deactivate(work);
+@@ -3647,7 +3661,7 @@ static int worker_thread(void *__worker)
+ 	worker_leave_idle(worker);
+ recheck:
+ 	/* no more worker necessary? */
+-	if (!need_more_worker(pool))
++	if (!need_more_worker(pool) || worker_is_elsewhere(pool))
+ 		goto sleep;
+ 
+ 	/* do we need to manage? */
+@@ -3677,7 +3691,7 @@ static int worker_thread(void *__worker)
+ 
+ 		if (assign_work(work, worker, NULL))
+ 			process_scheduled_works(worker);
+-	} while (keep_working(pool));
++	} while (keep_working(pool) && !worker_is_elsewhere(pool));
+ 
+ 	worker_set_flags(worker, WORKER_PREP);
+ sleep:
+@@ -3690,6 +3704,9 @@ static int worker_thread(void *__worker)
+ 	 */
+ 	worker_enter_idle(worker);
+ 	__set_current_state(TASK_IDLE);
++	/* What it leaves is for another, or for itself when it is there. */
++	if (worker_is_elsewhere(pool))
++		kick_pool(pool);
+ 	raw_spin_unlock_irq(&pool->lock);
+ 	/*
+ 	 * Idle, no locks: it may start again at woke_up, on a fresh stack
+@@ -3817,25 +3834,24 @@ static int rescuer_thread(void *__rescuer)
+ 		unsigned int count = 0;
+ 
+ 		__set_current_state(TASK_RUNNING);
+-		list_del_init(&pwq->mayday_node);
+ 
+ 		/*
+ 		 * ARCH_TASKS_STAY_ON_CPU: a running rescuer cannot be moved to
+ 		 * a per-CPU pool's CPU (worker_attach_to_pool() would leave it
+ 		 * where it is). Leave the request queued and start again
+-		 * there.
++		 * there. If it does not move, the CPU is about to come or to
++		 * go: look again in a moment, when it can be moved, or the pool
++		 * no longer is the CPU's and may be served from here.
+ 		 */
+-		if (IS_ENABLED(CONFIG_ARCH_TASKS_STAY_ON_CPU) && pool->cpu >= 0 &&
+-		    !(pool->flags & POOL_DISASSOCIATED) &&
+-		    pool->cpu != raw_smp_processor_id()) {
+-			list_add(&pwq->mayday_node, &wq->maydays);
++		if (worker_is_elsewhere(pool)) {
+ 			raw_spin_unlock_irq(&wq_mayday_lock);
+ 			arch_kthread_move(pool->cpu, rescuer_thread, __rescuer);
+-			/* It could not move: serve the pool from here. */
++			schedule_timeout_idle(1);
+ 			raw_spin_lock_irq(&wq_mayday_lock);
+-			list_del_init(&pwq->mayday_node);
++			continue;
+ 		}
+ 
++		list_del_init(&pwq->mayday_node);
+ 		raw_spin_unlock_irq(&wq_mayday_lock);
+ 
+ 		worker_attach_to_pool(rescuer, pool);
+@@ -3844,7 +3860,7 @@ static int rescuer_thread(void *__rescuer)
+ 
+ 		WARN_ON_ONCE(!list_empty(&rescuer->scheduled));
+ 
+-		while (assign_rescuer_work(pwq, rescuer)) {
++		while (!worker_is_elsewhere(pool) && assign_rescuer_work(pwq, rescuer)) {
+ 			process_scheduled_works(rescuer);
+ 
+ 			/*
+@@ -3894,7 +3910,13 @@ static int rescuer_thread(void *__rescuer)
+ 
+ 	/* rescuers should never participate in concurrency management */
+ 	WARN_ON_ONCE(!(rescuer->flags & WORKER_NOT_RUNNING));
++	/*
++	 * As worker_thread() does: the CPU of the pool that it served last may
++	 * go down before the next request.
++	 */
++	arch_kthread_restart_point(rescuer_thread, __rescuer);
+ 	schedule();
++	arch_kthread_restart_cancel();
+ 	goto repeat;
+ }
+ 

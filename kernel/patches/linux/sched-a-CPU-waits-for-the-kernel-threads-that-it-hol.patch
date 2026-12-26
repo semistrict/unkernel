@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 02:05:46 +0000
+Subject: [PATCH] sched: a CPU waits for the kernel threads that it holds
+
+With ARCH_TASKS_STAY_ON_CPU a task that sleeps cannot go to another CPU, but
+for the few places where it can start again. A CPU went down regardless, and
+where its stacks go with it (a process of the unikernel, whose CPU is a host
+process) the thread had none when it woke. A process that removed files of an
+XFS and ended was enough: a worker of its CPU frees their blocks, and waits for
+the disk meanwhile.
+
+Wait for such threads where others wait for tasks with migration disabled. A
+worker comes to such a place when it has finished its item.
+---
+ kernel/sched/core.c | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -8833,6 +8833,29 @@ static void balance_push_set(int cpu, bool on)
+ 	rq_unlock_irqrestore(rq, &rf);
+ }
+ 
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++/*
++ * Does a kernel thread sleep that @cpu holds by its stack (sched_stay_release())
++ * and that is not one of the CPU's own? Such as a worker in the middle of a
++ * work item, or a rescuer. The stack may go with the CPU, so that has to wait
++ * until the thread is where it can start again. rq->nr_pinned does not tell:
++ * tasks that ended are in it, and the CPU's own threads.
++ */
++static bool stay_holds_kthread(int cpu)
++{
++	struct task_struct *p;
++
++	guard(rcu)();
++	for_each_process(p) {
++		if ((p->flags & PF_KTHREAD) && task_cpu(p) == cpu &&
++		    is_migration_disabled(p) && !kthread_is_per_cpu(p) &&
++		    !READ_ONCE(p->exit_state))
++			return true;
++	}
++	return false;
++}
++#endif
++
+ /*
+  * Invoked from a CPUs hotplug control thread after the CPU has been marked
+  * inactive. All tasks which are not per CPU kernel threads are either
+@@ -8845,7 +8868,7 @@ static void balance_hotplug_wait(void)
+ 
+ #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	rcuwait_wait_event(&rq->hotplug_wait,
+-			   rq->nr_running == 1,
++			   rq->nr_running == 1 && !stay_holds_kthread(cpu_of(rq)),
+ 			   TASK_UNINTERRUPTIBLE);
+ #else
+ 	rcuwait_wait_event(&rq->hotplug_wait,
