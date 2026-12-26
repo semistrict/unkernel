@@ -12,16 +12,20 @@ the disk meanwhile.
 
 Wait for such threads where others wait for tasks with migration disabled. A
 worker comes to such a place when it has finished its item.
+
+The idle task does not wake the hotplug thread for as long. The two would wake
+each other for ever otherwise, and the CPU never gets to the timer that such a
+thread may sleep on.
 ---
- kernel/sched/core.c | 25 ++++++++++++++++++++++++-
- 1 file changed, 24 insertions(+), 1 deletion(-)
+ kernel/sched/core.c | 33 ++++++++++++++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 3 deletions(-)
 
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -8833,6 +8833,29 @@ static void balance_push_set(int cpu, bool on)
- 	rq_unlock_irqrestore(rq, &rf);
- }
+@@ -8744,6 +8744,29 @@ static int __balance_push_cpu_stop(void *arg)
+ 
+ static DEFINE_PER_CPU(struct cpu_stop_work, push_work);
  
 +#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
 +/*
@@ -47,9 +51,26 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 +#endif
 +
  /*
-  * Invoked from a CPUs hotplug control thread after the CPU has been marked
-  * inactive. All tasks which are not per CPU kernel threads are either
-@@ -8845,7 +8868,7 @@ static void balance_hotplug_wait(void)
+  * Ensure we only run per-cpu kthreads once the CPU goes !active.
+  *
+@@ -8785,10 +8808,14 @@ static void balance_push(struct rq *rq)
+ 		 *
+ 		 * On RT kernels this also has to check whether there are
+ 		 * pinned and scheduled out tasks on the runqueue. They
+-		 * need to leave the migrate disabled section first.
++		 * need to leave the migrate disabled section first. So do
++		 * the threads that the CPU holds by their stack. To wake the
++		 * hotplug thread for nothing would keep the CPU from idling,
++		 * and from the timers that such a thread may sleep on.
+ 		 */
+ #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+-		if (!rq->nr_running && rcuwait_active(&rq->hotplug_wait)) {
++		if (!rq->nr_running && rcuwait_active(&rq->hotplug_wait) &&
++		    !stay_holds_kthread(rq->cpu)) {
+ #else
+ 		if (!rq->nr_running && !rq_has_pinned_tasks(rq) &&
+ 		    rcuwait_active(&rq->hotplug_wait)) {
+@@ -8845,7 +8872,7 @@ static void balance_hotplug_wait(void)
  
  #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
  	rcuwait_wait_event(&rq->hotplug_wait,
