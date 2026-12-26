@@ -103,3 +103,5 @@ wasm-unikernel-a-copy-of-the-memory-for-posix_spawn-.patch
 wasm-unikernel-the-kernel-s-part-of-execve-of-a-prog.patch
 wasm-unikernel-thread-local-data-for-each-thread-of-.patch
 wasm-unikernel-do-not-wait-for-a-CPU-that-runs-a-pro.patch
+wasm-kw_irq_pending-without-SMP.patch
+wasm-unikernel-a-handler-that-forks-returns-in-its-c.patch
