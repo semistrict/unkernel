@@ -6,25 +6,21 @@
 // asks for, and kwjs with the T3 Code server.
 
 #define _GNU_SOURCE
-#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <net/if.h>
-#include <net/route.h>
-#include <netinet/in.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/mount.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "kw_net_up.h"
 
 extern char **environ;
 
@@ -75,52 +71,12 @@ static void write_file_str(const char *path, const char *content) {
 }
 
 static void setup_net(void) {
-	int s = socket(AF_INET, SOCK_DGRAM, 0);
-	if (s < 0) return;
-
-	/* Bring up lo 127.0.0.1/8 */
-	struct ifreq ifr;
-	memset(&ifr, 0, sizeof(ifr));
-	strcpy(ifr.ifr_name, "lo");
-	struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
-	sin->sin_family = AF_INET;
-	inet_pton(AF_INET, "127.0.0.1", &sin->sin_addr);
-	(void)ioctl(s, SIOCSIFADDR, &ifr);
-	inet_pton(AF_INET, "255.0.0.0", &sin->sin_addr);
-	(void)ioctl(s, SIOCSIFNETMASK, &ifr);
-	if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
-		ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
-		(void)ioctl(s, SIOCSIFFLAGS, &ifr);
-	}
-
-	/* Bring up eth0 10.0.2.15/24 + default gw 10.0.2.2 (unkernel Wisp NetStack) */
-	memset(&ifr, 0, sizeof(ifr));
-	strcpy(ifr.ifr_name, "eth0");
-	if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
-		sin->sin_family = AF_INET;
-		inet_pton(AF_INET, "10.0.2.15", &sin->sin_addr);
-		(void)ioctl(s, SIOCSIFADDR, &ifr);
-		inet_pton(AF_INET, "255.255.255.0", &sin->sin_addr);
-		(void)ioctl(s, SIOCSIFNETMASK, &ifr);
-		ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
-		(void)ioctl(s, SIOCSIFFLAGS, &ifr);
-
-		struct rtentry rt;
-		memset(&rt, 0, sizeof(rt));
-		((struct sockaddr_in *)&rt.rt_dst)->sin_family = AF_INET;
-		((struct sockaddr_in *)&rt.rt_genmask)->sin_family = AF_INET;
-		((struct sockaddr_in *)&rt.rt_gateway)->sin_family = AF_INET;
-		inet_pton(AF_INET, "10.0.2.2", &((struct sockaddr_in *)&rt.rt_gateway)->sin_addr);
-		rt.rt_flags = RTF_UP | RTF_GATEWAY;
-		rt.rt_dev = (char *)"eth0";
-		(void)ioctl(s, SIOCADDRT, &rt);
-	}
-	close(s);
+	(void)kw_net_up();
 
 	mkdir("/etc", 0755);
 	mkdir("/etc/t3code", 0755);
 	write_file_str("/etc/t3code/policy.json", "{\"schemaVersion\":1,\"organization\":\"rekernel\",\"limits\":{\"connect\":false,\"telemetry\":false}}\n");
-	write_file_str("/etc/resolv.conf", "nameserver 10.0.2.3\nnameserver 1.1.1.1\n");
+	write_file_str("/etc/resolv.conf", "nameserver " KW_NET_DNS "\nnameserver 1.1.1.1\n");
 	write_file_str("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n");
 	write_file_str("/etc/passwd", "root:x:0:0:root:/data:/bin/sh\n");
 	write_file_str("/etc/group", "root:x:0:\n");

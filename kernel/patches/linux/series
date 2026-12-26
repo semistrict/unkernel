@@ -114,3 +114,4 @@ wasm-unikernel-larger-alignment-for-programs-in-addr.patch
 wasm-unikernel-fork-in-a-child-of-clone-with-address.patch
 wasm-unikernel-pages-of-16-KiB.patch
 wasm-unikernel-no-private-memory-where-only-the-init.patch
+kwtcp-TCP-connections-that-are-sockets-of-the-host.patch
