@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include "suite.h"
 
 static int cpus;
@@ -314,6 +315,80 @@ static int test_spread(void)
 	return 0;
 }
 
+static long faults(void)
+{
+	struct rusage usage;
+
+	getrusage(RUSAGE_SELF, &usage);
+	return usage.ru_minflt;
+}
+
+static size_t differs(const char *memory, char from, size_t len)
+{
+	size_t n = 0;
+
+	for (size_t i = 0; i < len; i++)
+		n += memory[i] != from;
+	return n;
+}
+
+/* A fault costs a program in a window much more than the memory does that it gets, so there have to be few. */
+static int test_faults(void)
+{
+	enum { BLOCKS = 32, BLOCK = 128 << 10, HEAP = 4 << 20, LEAST = 64 << 10 };
+	char *blocks[BLOCKS], *heap, byte;
+	int parent_wrote[2];
+	long before = faults(), taken;
+	pid_t pid;
+
+	/* As malloc() has them for its larger blocks. */
+	for (int i = 0; i < BLOCKS; i++) {
+		blocks[i] = mmap(NULL, BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		CHECK(blocks[i] != MAP_FAILED);
+		memset(blocks[i], 1, BLOCK);
+	}
+	taken = faults() - before;
+	if (taken > BLOCKS * (BLOCK / LEAST + 1))
+		return fail("%ld faults in %d new mappings of 128 KiB", taken, BLOCKS);
+	for (int i = 0; i < BLOCKS; i++)
+		CHECK(!munmap(blocks[i], BLOCK));
+
+	heap = mmap(NULL, HEAP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(heap != MAP_FAILED);
+	memset(heap, 1, HEAP);
+
+	/* The memory is the parent's alone again once the child is gone, */
+	CHECK((pid = fork()) >= 0);
+	if (!pid)
+		_exit(differs(heap, 1, HEAP) != 0);
+	CHECK(!failed(pid));
+	before = faults();
+	memset(heap, 2, HEAP);
+	taken = faults() - before;
+	if (taken > HEAP / LEAST + 16)
+		return fail("%ld faults in 4 MiB after a fork()", taken);
+
+	/* and not before that. */
+	CHECK(!pipe(parent_wrote));
+	CHECK((pid = fork()) >= 0);
+	if (!pid) {
+		CHILD_CHECK(read(parent_wrote[0], &byte, 1) == 1);
+		CHILD_CHECK(!differs(heap, 2, HEAP));
+		_exit(0);
+	}
+	for (size_t i = 0; i < HEAP; i += 5000)
+		heap[i] = 3;
+	CHECK(write(parent_wrote[1], "", 1) == 1);
+	CHECK(!failed(pid));
+	CHECK(differs(heap, 2, HEAP) == (HEAP + 4999) / 5000);
+	memset(heap, 4, HEAP);
+	CHECK(!differs(heap, 4, HEAP));
+	close(parent_wrote[0]);
+	close(parent_wrote[1]);
+	munmap(heap, HEAP);
+	return 0;
+}
+
 static const struct test tests[] = {
 	{ "affinity", test_affinity },
 	{ "moves", test_moves },
@@ -323,6 +398,7 @@ static const struct test tests[] = {
 	{ "threads", test_threads },
 	{ "fork", test_fork },
 	{ "spread", test_spread },
+	{ "faults", test_faults },
 };
 
 int main(int argc, char **argv)

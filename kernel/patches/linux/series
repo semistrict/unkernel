@@ -118,3 +118,5 @@ kwtcp-TCP-connections-that-are-sockets-of-the-host.patch
 wasm-unikernel-a-program-in-a-window-can-change-CPUs.patch
 wasm-let-the-host-ask-the-first-program-to-end.patch
 wasm-unikernel-overlayfs.patch
+wasm-unikernel-fewer-changes-to-windows-and-shorter-.patch
+wasm-unikernel-place-the-memory-of-programs-where-la.patch
