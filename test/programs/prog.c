@@ -13,7 +13,6 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,33 +27,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <vfork_call.h>
+#include "suite.h"
 
 extern char **environ;
 
 #define SELF "/bin/prog"
-
-/* Why the test failed. */
-static char why[256];
-
-static int fail(const char *format, ...)
-{
-	va_list ap;
-
-	va_start(ap, format);
-	vsnprintf(why, sizeof(why), format, ap);
-	va_end(ap);
-	return 1;
-}
-
-#define CHECK(cond) do { if (!(cond)) return fail("line %d: %s (errno %d)", __LINE__, #cond, errno); } while (0)
-
-static double now(void)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return t.tv_sec + t.tv_nsec / 1e9;
-}
 
 /* Start `prog args...`; its stdout is *out if given. */
 static pid_t start(int *out, char *const args[])
@@ -761,10 +738,7 @@ static int test_memory(void)
 	return 0;
 }
 
-static const struct {
-	const char *name;
-	int (*run)(void);
-} tests[] = {
+static const struct test tests[] = {
 	{ "state", test_state },
 	{ "exit-status", test_exit_status },
 	{ "args", test_args },
@@ -789,25 +763,6 @@ static const struct {
 	{ "runaway", test_runaway },
 	{ "memory", test_memory },
 };
-
-static int suite(const char *only)
-{
-	int failed = 0;
-
-	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
-		if (only && strcmp(only, tests[i].name))
-			continue;
-		why[0] = 0;
-		if (tests[i].run()) {
-			failed++;
-			printf("not ok %s: %s\n", tests[i].name, why);
-		} else {
-			printf("ok %s\n", tests[i].name);
-		}
-		fflush(stdout);
-	}
-	return failed != 0;
-}
 
 static int bench(int spawns)
 {
@@ -881,7 +836,7 @@ int main(int argc, char **argv)
 	pthread_t t;
 
 	if (!strcmp(mode, "suite"))
-		return suite(argc > 2 ? argv[2] : NULL);
+		return RUN_TESTS(tests, "", argc > 2 ? argv[2] : NULL);
 	if (!strcmp(mode, "bench"))
 		return bench(argc > 2 ? atoi(argv[2]) : 100);
 	if (!strcmp(mode, "state")) {

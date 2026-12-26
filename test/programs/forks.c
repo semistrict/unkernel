@@ -11,7 +11,6 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <vfork_call.h>
+#include "suite.h"
 
 /* Where the program is, for exec. */
 static const char *self;
@@ -32,47 +32,6 @@ enum { own_addresses = 1 };
 #else
 enum { own_addresses = 0 };
 #endif
-
-static char why[256];
-
-static int fail(const char *format, ...)
-{
-	va_list ap;
-
-	va_start(ap, format);
-	vsnprintf(why, sizeof(why), format, ap);
-	va_end(ap);
-	return 1;
-}
-
-#define CHECK(cond) do { if (!(cond)) return fail("line %d: %s (errno %d)", __LINE__, #cond, errno); } while (0)
-/* In a child, which tells its parent by its exit status. */
-#define CHILD_CHECK(cond) do { if (!(cond)) { \
-	fprintf(stderr, "child, line %d: %s (errno %d)\n", __LINE__, #cond, errno); _exit(99); } } while (0)
-
-static double now(void)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return t.tv_sec + t.tv_nsec / 1e9;
-}
-
-static int status_of(pid_t pid)
-{
-	int status;
-
-	while (waitpid(pid, &status, 0) != pid)
-		if (errno != EINTR)
-			return -1;
-	return status;
-}
-
-/* 0 if `pid` exited with 0. */
-static int failed(pid_t pid)
-{
-	return status_of(pid) != 0;
-}
 
 static int data = 1;
 static int zeroed[1000];
@@ -765,10 +724,7 @@ static int test_leaks(void)
 	return fail("%ld pages are gone after each 600 children", lost);
 }
 
-static const struct {
-	const char *name;
-	int (*run)(void);
-} tests[] = {
+static const struct test tests[] = {
 	{ "memory", test_memory },
 	{ "turns", test_turns },
 	{ "deep", test_deep },
@@ -784,25 +740,6 @@ static const struct {
 	{ "crash", test_crash },
 	{ "leaks", test_leaks },
 };
-
-static int suite(const char *only)
-{
-	int bad = 0;
-
-	for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
-		if (only && strcmp(only, tests[i].name))
-			continue;
-		fflush(stdout);
-		if (tests[i].run()) {
-			printf("not ok fork %s: %s\n", tests[i].name, why);
-			bad++;
-		} else {
-			printf("ok fork %s\n", tests[i].name);
-		}
-	}
-	fflush(stdout);
-	return bad != 0;
-}
 
 static void measure(const char *what, int n, int exec)
 {
@@ -855,5 +792,5 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(mode, "bench"))
 		return bench();
-	return suite(argc > 2 ? argv[2] : NULL);
+	return RUN_TESTS(tests, "fork ", argc > 2 ? argv[2] : NULL);
 }

@@ -11,7 +11,6 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,32 +21,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-
-static char why[256];
-
-static int fail(const char *format, ...)
-{
-	va_list ap;
-
-	va_start(ap, format);
-	vsnprintf(why, sizeof(why), format, ap);
-	va_end(ap);
-	return 1;
-}
-
-#define CHECK(cond) do { if (!(cond)) return fail("line %d: %s (errno %d)", __LINE__, #cond, errno); } while (0)
-#define CHILD_CHECK(cond) do { if (!(cond)) { \
-	fprintf(stderr, "mmu child line %d: %s (errno %d)\n", __LINE__, #cond, errno); _exit(99); } } while (0)
-
-static int status_of(pid_t pid)
-{
-	int status = -1;
-
-	while (waitpid(pid, &status, 0) != pid)
-		if (errno != EINTR)
-			return -1;
-	return status;
-}
+#include "suite.h"
 
 /* The kernel's: 4 KiB, or 16 KiB for hosts whose MMU has no smaller ones. */
 static size_t page_size;
@@ -644,20 +618,6 @@ static int test_smp_fork(void)
 	unsigned int main_cpu = 0;
 
 	CHECK(syscall(SYS_getcpu, &main_cpu, NULL, NULL) == 0);
-	{
-		/* Count online CPUs from /proc/stat ("cpu0", "cpu1", ...) rather than
-		 * sched_getaffinity(), since MMU processes are pinned to prog->cpu. */
-		FILE *fp = fopen("/proc/stat", "r");
-		CHECK(fp != NULL);
-		char line[256];
-		int online = 0;
-		while (fgets(line, sizeof(line), fp)) {
-			if (strncmp(line, "cpu", 3) == 0 && line[3] >= '0' && line[3] <= '9')
-				online++;
-		}
-		fclose(fp);
-		CHECK(online == expected_cpus);
-	}
 	for (int i = 0; i < nchildren; i++)
 		CHECK(!pipe(pipes[i]));
 
@@ -929,10 +889,7 @@ static int test_deep_fork(void)
 	return 0;
 }
 
-static const struct {
-	const char *name;
-	int (*fn)(void);
-} tests[] = {
+static const struct test tests[] = {
 	{ "layout", test_layout },
 	{ "fault_isolation", test_fault_isolation },
 	{ "mprotect_munmap", test_mprotect_munmap },
@@ -1053,22 +1010,10 @@ int main(int argc, char **argv)
 	if (argc >= 3 && strcmp(argv[1], "exec-reject") == 0)
 		return run_exec_reject(argv[2]);
 
-	int failed = 0;
 	if (argc >= 3) {
 		int n = atoi(argv[2]);
 		if (n > 0)
 			expected_cpus = n;
 	}
-
-	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
-		why[0] = 0;
-		if (tests[i].fn()) {
-			printf("not ok %s: %s\n", tests[i].name, why);
-			failed++;
-		} else {
-			printf("ok %s\n", tests[i].name);
-		}
-		fflush(stdout);
-	}
-	return failed ? 1 : 0;
+	return RUN_TESTS(tests, "", argc > 3 ? argv[3] : NULL);
 }

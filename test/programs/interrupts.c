@@ -9,7 +9,6 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,38 +19,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-
-static char why[256];
-
-static int fail(const char *format, ...)
-{
-	va_list ap;
-
-	va_start(ap, format);
-	vsnprintf(why, sizeof(why), format, ap);
-	va_end(ap);
-	return 1;
-}
-
-#define CHECK(cond) do { if (!(cond)) return fail("line %d: %s (errno %d)", __LINE__, #cond, errno); } while (0)
-
-static double now(void)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return t.tv_sec + t.tv_nsec / 1e9;
-}
-
-static int status_of(pid_t pid)
-{
-	int status;
-
-	while (waitpid(pid, &status, 0) != pid)
-		if (errno != EINTR)
-			return -1;
-	return status;
-}
+#include "suite.h"
 
 /* Uses the stack, floating point, a system call and errno. */
 static volatile sig_atomic_t alarms;
@@ -152,6 +120,7 @@ static int test_leave(void)
 {
 	volatile int in_loop = 0, before = 0;
 
+	alarm_each(0);
 	signal(SIGALRM, on_leave);
 	for (volatile int i = 0; i < 200; i++) {
 		volatile uint64_t spins = 0;
@@ -168,6 +137,7 @@ static int test_leave(void)
 		else
 			before++; /* on the way out of ualarm() */
 	}
+	signal(SIGALRM, on_alarm);
 	CHECK(in_loop > before);
 	return 0;
 }
@@ -264,10 +234,7 @@ static int test_kill(void)
 	return 0;
 }
 
-static const struct {
-	const char *name;
-	int (*run)(void);
-} tests[] = {
+static const struct test tests[] = {
 	{ "registers", test_registers },
 	{ "fork", test_fork },
 	{ "leave", test_leave },
@@ -278,22 +245,6 @@ static const struct {
 
 int main(int argc, char **argv)
 {
-	const char *only = argc > 2 ? argv[2] : NULL;
-	int bad = 0;
-
-	for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
-		if (only && strcmp(only, tests[i].name))
-			continue;
-		fflush(stdout);
-		sigaction(SIGALRM, &(struct sigaction){ .sa_handler = on_alarm, .sa_flags = SA_RESTART }, NULL);
-		if (tests[i].run()) {
-			alarm_each(0);
-			printf("not ok interrupt %s: %s\n", tests[i].name, why);
-			bad++;
-		} else {
-			printf("ok interrupt %s\n", tests[i].name);
-		}
-	}
-	fflush(stdout);
-	return bad != 0;
+	signal(SIGALRM, on_alarm);
+	return RUN_TESTS(tests, "interrupt ", argc > 2 ? argv[2] : NULL);
 }
