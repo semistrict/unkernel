@@ -99,6 +99,26 @@ describe("MMU load-time verifier: valid instrumented patterns", () => {
 		assertAccepted(mod);
 	});
 
+	it("accepts constant addresses, of a program that is linked for the address that it has", () => {
+		const load = (address: number[], pageOff: number, tee: number[] = []) => [
+			...address, ...tee,
+			0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+			0x04, 0x40, 0x05,
+			0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, pageOff), 0x1a,
+			0x0b,
+		];
+		assertAccepted(buildMmuModule({
+			targetLocals: [[1, VAL_I32], [1, VAL_I64]], // 1: p, 2: va
+			targetCode: [
+				...load([0x42, ...sleb(0x10_0010)], 0x10),
+				// The offset of the instruction, and a local for the slow path
+				...load([0x42, ...sleb(0x10_0000), 0x42, ...sleb(0xffc), 0x7c], 0xffc, [0x22, 2]),
+				...load([0x42, ...sleb(0xffff_f000n)], 0),
+				0x42, 0,
+			],
+		}));
+	});
+
 	it("accepts valid SIMD128, atomic, and page-chunked memory.fill / memory.copy / memory.init", () => {
 		const mod = buildMmuModule({
 			dataSegments: [{ mode: 1, bytes: [1, 2, 3, 4] }],
@@ -235,6 +255,27 @@ describe("MMU load-time verifier: Attack Class 2 — forged addresses, wraparoun
 				0x0b, 0x42, 0,
 			],
 		}), /static PA offset .* exceeds page/);
+	});
+
+	it("rejects a constant address that is >= 4 GiB, negative, or at another place of the page", () => {
+		const load = (address: number[], pageOff: number) => buildMmuModule({
+			targetLocals: [[1, VAL_I32]],
+			targetCode: [
+				...address,
+				0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x04, 0x40, 0x05,
+				0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, pageOff), 0x1a,
+				0x0b, 0x42, 0,
+			],
+		});
+		assertAccepted(load([0x42, ...sleb(0x10_0010)], 0x10));
+		assertRejected(load([0x42, ...sleb(0x1_0000_0010n)], 0x10), /unverified memory 0/);
+		assertRejected(load([0x42, ...sleb(-0xff0)], 0x10), /unverified memory 0/);
+		// The sum wraps around: 2^63 + 2^63 + 16
+		assertAccepted(load([0x42, ...sleb(-(1n << 63n)), 0x42, ...sleb(-(1n << 63n) + 16n), 0x7c], 0x10));
+		assertRejected(load([0x42, ...sleb(0xffff_fff0n), 0x42, ...sleb(0x20), 0x7c], 0x10), /unverified memory 0/);
+		assertRejected(load([0x42, ...sleb(0x10_0ffe)], 0xffe), /static PA offset .* exceeds page/);
+		assertRejected(load([0x42, ...sleb(0x10_0010)], 0xffe), /unverified memory 0/);
 	});
 
 	it("rejects double-counted static offset: ((pfn << 12) | 4092) + memarg.offset=4092", () => {
@@ -482,6 +523,23 @@ describe("MMU load-time verifier: Attack Class 5 — stale translations, epochs,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, 0), 0x1a,
 				0x0b,
 				// Mutate loc 2 to attacker address on backedge!
+				0x20, 0, 0x21, 2,
+				0x0c, 0,
+				0x0b, 0x42, 0,
+			],
+		}), /unverified memory 0/);
+	});
+
+	it("rejects loop backedge mutation of a local with a constant address", () => {
+		assertRejected(buildMmuModule({
+			targetLocals: [[1, VAL_I32], [1, VAL_I64]], // 1: p, 2: va
+			targetCode: [
+				0x42, ...sleb(0x10_0000), 0x21, 2,
+				0x03, 0x40, // loop
+				0x20, 2, 0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x04, 0x40, 0x05,
+				0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, 0), 0x1a,
+				0x0b,
 				0x20, 0, 0x21, 2,
 				0x0c, 0,
 				0x0b, 0x42, 0,

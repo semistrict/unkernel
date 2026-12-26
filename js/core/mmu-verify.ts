@@ -983,6 +983,14 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 
 	const stack: SymVal[] = [];
 	let proven: ProvenState = emptyProven();
+	/** `vaId` is the address `offset` in a program that is linked for the address it has, or `__memory_base + offset`,
+	 *  which is as far from a page boundary: so it is below 4 GiB, and its place in its page is known. */
+	const proveStaticAddress = (vaId: number, offset: bigint): void => {
+		const pageOff = Number(offset & BigInt(PAGE_MASK));
+		addUniq(proven.vaLt4G, vaId);
+		setMap(proven.staticOffK, proven.staticOffV, vaId, pageOff);
+		setMap(proven.maxSizeK, proven.maxSizeV, vaId, PAGE_SIZE - pageOff);
+	};
 	let unreachable = false;
 	let hasSavedEpoch = false;
 	let lastSavedEpochLoc = -1;
@@ -2022,12 +2030,10 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				} else if (v.k === "pb") {
 					stored = { ...v, srcLoc: idx, srcVer: nextVer };
 				} else if (v.k === "mem_base_plus") {
-					addUniq(proven.vaLt4G, newVaId);
-					const pageOff = Number(v.off & BigInt(PAGE_MASK));
-					setMap(proven.staticOffK, proven.staticOffV, newVaId, pageOff);
-					setMap(proven.maxSizeK, proven.maxSizeV, newVaId, PAGE_SIZE - pageOff);
+					proveStaticAddress(newVaId, v.off);
 					stored = { k: "mem_base_plus", off: v.off, vaId: newVaId };
 				} else if (v.k === "const") {
+					if (localTypes[idx] === VAL_I64 && isStaticAddress(v.v)) proveStaticAddress(newVaId, v.v);
 					stored = { k: "const", v: v.v, vaId: newVaId };
 				} else if (v.k === "saved_epoch") {
 					stored = { k: "saved_epoch", loc: idx, locVer: nextVer, tag: v.tag };
@@ -2311,6 +2317,8 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				const a = pop();
 				if (a.k === "epoch" && b.k === "const" && b.v === 1n) {
 					push({ k: "epoch_plus1" });
+				} else if (a.k === "const" && a.vaId === undefined && b.k === "const") {
+					push({ k: "const", v: BigInt.asIntN(64, a.v + b.v) });
 				} else if (a.k === "mem_base_plus" && b.k === "const" && b.v >= 0n && a.off + b.v < MAX_STATIC_FAST_OFFSET) {
 					push({ k: "mem_base_plus", off: a.off + b.v });
 				} else if (a.k === "va_minus1_off" && b.k === "const" && b.v === 1n) {
@@ -2408,10 +2416,12 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				const a = pop();
 				if (a.k === "mem_base_plus") {
 					const id = a.vaId ?? nextVaId++;
-					addUniq(proven.vaLt4G, id);
-					const pageOff = Number(a.off & BigInt(PAGE_MASK));
-					setMap(proven.staticOffK, proven.staticOffV, id, pageOff);
-					setMap(proven.maxSizeK, proven.maxSizeV, id, PAGE_SIZE - pageOff);
+					proveStaticAddress(id, a.off);
+					push({ k: "va32", vaId: id });
+				} else if (a.k === "const" && a.vaId === undefined && isStaticAddress(a.v)) {
+					// (That a local is constant may be known in this branch only: `local.set` proved what is always so.)
+					const id = nextVaId++;
+					proveStaticAddress(id, a.v);
 					push({ k: "va32", vaId: id });
 				} else if (a.k === "va_hi") {
 					push({ k: "cond", factsOnZero: [{ f: "va_lt4g", vaId: a.vaId }], factsOnNonZero: [] });
@@ -2607,6 +2617,11 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 		}
 	}
 	void codeStart;
+}
+
+/** Whether a constant is an address below 4 GiB. */
+function isStaticAddress(v: bigint): boolean {
+	return v >= 0n && v < 0x1_0000_0000n;
 }
 
 function extractVaId(v: SymVal): number | undefined {
