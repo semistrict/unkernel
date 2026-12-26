@@ -1,0 +1,584 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 16:42:27 +0200
+Subject: [PATCH] wasm: unikernel: a program in a window can change CPUs
+
+The programs of a unikernel stayed on the CPU that they started on, since
+the frames of the kernel's code are on a stack of that CPU's instance. A
+program in a window has nothing there while it runs code of its own. Let
+go of it when it is about to go back to that and the scheduler wants it
+elsewhere: it leaves the frames of the system call behind, and goes on as a
+task does that returns from fork, on the other CPU, where the host has its
+stack and its instance.
+
+The load balancer finds programs in the middle of system calls nearly all
+of the time, where they have to stay. Have it leave them a note with the
+CPU to go to, which they read on their way out.
+
+Tasks that cannot move are held with migrate_disable() rather than with an
+affinity to one CPU, so sched_getaffinity(), and nproc with it, has all of
+the CPUs in every program of a unikernel.
+---
+ arch/wasm/include/asm/processor.h      |   4 +-
+ arch/wasm/include/asm/uk_syscalls_se.h |   2 +-
+ arch/wasm/include/asm/unikernel.h      |  13 +++
+ arch/wasm/include/asm/wasm.h           |  12 +++
+ arch/wasm/kernel/process.c             |  45 +++++++---
+ arch/wasm/kernel/uk_syscalls.S         |   6 ++
+ arch/wasm/kernel/unikernel.c           | 115 ++++++++++++++++++-------
+ include/linux/sched.h                  |   9 +-
+ kernel/fork.c                          |  14 +--
+ kernel/sched/fair.c                    |  13 +++
+ 10 files changed, 177 insertions(+), 56 deletions(-)
+
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -79,6 +79,7 @@ struct thread_struct {
+ 	int uk_mmu_fork_cpu;	/* target CPU for uk_mmu_fork(), or -1 */
+ 	u8 uk_on_given_stack;	/* from clone(CLONE_VM), or forked by a task on one */
+ 	u8 uk_shares_memory;	/* its process has the memory of the one that made it */
++	u8 uk_any_cpu;		/* its program is in a window (uk_may_move()) */
+ 	unsigned long uk_sp;	/* the program's stack at its last entry to the kernel */
+ 	struct uk_signal_frame *uk_frame; /* a handler to run on the way out of it */
+ 	unsigned long uk_in_handler; /* signal handlers run (uk_run_signal_handlers()) */
+@@ -102,7 +103,8 @@ struct thread_struct {
+ 	int movable;
+ 	/*
+ 	 * 1 + a CPU the scheduler named as better while the task was held
+-	 * (arch_stay_move_to(): exec, a wakeup on a busy CPU), 0 for none.
++	 * (arch_stay_move_to(): exec, a wakeup on a busy CPU, the load
++	 * balancer), 0 for none.
+ 	 */
+ 	int move_to;
+ 	int (*restart_fn)(void *);
+diff --git a/arch/wasm/include/asm/uk_syscalls_se.h b/arch/wasm/include/asm/uk_syscalls_se.h
+--- a/arch/wasm/include/asm/uk_syscalls_se.h
++++ b/arch/wasm/include/asm/uk_syscalls_se.h
+@@ -20,7 +20,7 @@ static __always_inline bool uk_epilogue_fast_need(long ret)
+ 	if (unlikely(task_work_pending(current)))
+ 		return true;
+ 	if (unlikely(READ_ONCE(current_thread_info()->flags) &
+-		     (_TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL | _TIF_NEED_RESCHED)))
++		     (_TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL | _TIF_NEED_RESCHED | _TIF_KW_MOVE)))
+ 		return true;
+ #ifdef CONFIG_SMP
+ 	if (unlikely(kw_irq_pending()))
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -132,6 +132,16 @@ static inline bool uk_in_window(const struct uk_program *prog)
+ 	return prog && prog->mmu && prog->cpu == UK_ANY_CPU;
+ }
+ 
++/*
++ * Can another CPU go on with the running task, once this call of the kernel is
++ * done? A program in a window keeps its stack then (process.c). A signal
++ * handler returns into the kernel, whose part of the stack stays here.
++ */
++static inline bool uk_may_move(void)
++{
++	return current->thread.uk_any_cpu && !current->thread.uk_in_handler;
++}
++
+ void uk_space_init(struct uk_space *space);
+ void *uk_space_alloc(struct uk_space *space, size_t size);
+ void uk_space_free(struct uk_space *space);
+@@ -141,6 +151,8 @@ struct uk_view *uk_view_fork(struct uk_program *parent, struct uk_program *child
+ bool uk_view_put(struct uk_view *view);
+ void uk_program_switch_in(struct uk_program *prog);
+ void __noreturn uk_enter_program(void);
++void __noreturn uk_resume_program(void);
++void __noreturn kw_uk_program_ended(long code);
+ 
+ long kw_uk_syscall(long nr, long a0, long a1, long a2,
+ 		   long a3, long a4, long a5);
+@@ -163,6 +175,7 @@ void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size);
+ void kw_poll_now(void);
+ void __kw_uk_trap(int sig, unsigned long sp);
+ long __uk_kstack_preempt(void);
++long __uk_kstack_yield(long movable);
+ long __uk_kstack_fork_stack(void);
+ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write);
+ bool kw_mmu_walk(unsigned long addr, bool write, pte_t *pte);
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -206,6 +206,18 @@ void wasm_program_unpublish(u64 share_id)
+ int wasm_program_start_mmu(int handle, int pt_handle, unsigned long mem_base,
+ 			   struct wasm_mmu_exports *exports_out)
+ 	__unkernel_import(wasm_program_start_mmu);
++/*
++ * For programs in windows. Once the kernel has returned to the program, and
++ * before that goes on, the host is to call kw_uk_yield().
++ */
++void wasm_program_yield(void)
++	__unkernel_import(wasm_program_yield);
++/* In place of the return from a kw_uk_yield() that another CPU was in. */
++void __noreturn wasm_program_resume(void)
++	__unkernel_import(wasm_program_resume);
++/* An exception of the program passed through the kernel, and leaves it now. */
++void wasm_program_rethrow(void)
++	__unkernel_import(wasm_program_rethrow);
+ /* The pages that an MMU program sees at its addresses: none at first. */
+ int wasm_mmu_create(void)
+ 	__unkernel_import(wasm_mmu_create);
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -40,6 +40,10 @@
+  *   (kw_exit_to_user_schedule(), called by exit_to_user_mode_loop() after
+  *   a system call, a fault or an interrupt, the slice end among them): its
+  *   state is all in pt_regs and task_struct;
++ * - the same at the end of a call of the kernel by a program in a window
++ *   (__uk_kstack_yield(), unikernel.c), whose own part of the stack any CPU's
++ *   thread can go on with (uk_mmu.c). Other programs that call the kernel
++ *   directly are held for good;
+  * - a kthread at a restart point (arch_kthread_restart_point()).
+  *
+  * There sched_stay_release() lets it go until it runs again. Switched in on
+@@ -48,7 +52,8 @@
+  * change sent it there), it starts on a fresh stack (__ret_from_fork()): a
+  * user task finishes the switch and runs the exit to user mode again from
+  * the top (kw_user_resume()), which finds whatever work the interrupted
+- * pass had left in the TIF flags; a kthread calls its restart function.
++ * pass had left in the TIF flags, or goes back to its program
++ * (uk_resume_program()); a kthread calls its restart function.
+  * The old stack never runs again: the CPU that holds it tells its host to
+  * drop it at its next switch or idle (kw_stack_drain()), before it could
+  * switch to that task again.
+@@ -78,7 +83,7 @@ struct kw_move_stats {
+ 	unsigned long restarted;	/* kthreads started again on another CPU */
+ 	unsigned long dropped;		/* stacks this CPU's host was told to drop */
+ 	unsigned long lost;		/* drops that found the list full */
+-	unsigned long hinted;		/* exits that found a better CPU named (exec, wakeup) */
++	unsigned long hinted;		/* exits that found a better CPU named (exec, wakeup, balancer) */
+ 	unsigned long followed;		/* ... and moved to an idle one (this CPU was busy) */
+ };
+ 
+@@ -339,9 +344,8 @@ static int kw_move_idle_cpu(struct task_struct *p, int cpu)
+ void kw_exit_to_user_move(void)
+ {
+ 	struct task_struct *p = current;
+-	int dest = p->thread.move_to - 1;
++	int dest = xchg(&p->thread.move_to, 0) - 1;
+ 
+-	p->thread.move_to = 0;
+ 	if (dest >= 0) {
+ 		this_cpu_inc(kw_move_stats.hinted);
+ 		dest = single_task_running() ? -1 : kw_move_idle_cpu(p, dest);
+@@ -356,18 +360,29 @@ void kw_exit_to_user_move(void)
+ 	kw_stay_schedule(dest);
+ }
+ 
++/* Is there anywhere that user task @p can move? */
++static bool kw_user_may_move(const struct task_struct *p)
++{
++#ifdef CONFIG_KW_UNIKERNEL
++	return p->thread.uk_any_cpu;
++#else
++	return true;
++#endif
++}
++
+ /*
+  * The scheduler would have moved @p, held, to @cpu (sched_exec(), a wakeup
+- * on a busy CPU while @cpu was idle): let a user task try on its way to
+- * user mode (kw_exit_to_user_move()). Called with p->pi_lock held, for
+- * current or a task being woken, so no kick.
++ * on a busy CPU while @cpu was idle, the load balancer): let a user task try
++ * on its way to user mode (kw_exit_to_user_move()). @p is current, or is
++ * being woken, or waits for its CPU, so no kick.
+  */
+-void arch_stay_move_to(struct task_struct *p, int cpu)
++bool arch_stay_move_to(struct task_struct *p, int cpu)
+ {
+-	if (p->flags & (PF_KTHREAD | PF_USER_WORKER))
+-		return;
+-	p->thread.move_to = cpu + 1;
++	if (p->flags & (PF_KTHREAD | PF_USER_WORKER) || !kw_user_may_move(p))
++		return false;
++	WRITE_ONCE(p->thread.move_to, cpu + 1);
+ 	set_tsk_thread_flag(p, TIF_KW_MOVE);
++	return true;
+ }
+ 
+ /*
+@@ -384,6 +399,9 @@ static void __noreturn kw_user_resume(struct task_struct *prev)
+ 	struct pt_regs *regs = current_pt_regs();
+ 
+ 	sched_stay_switch_tail(prev);
++#ifdef CONFIG_KW_UNIKERNEL
++	uk_resume_program();
++#endif
+ 	local_irq_disable();
+ 	irqentry_exit_to_user_mode(regs);
+ 	user_mode_loop(regs);
+@@ -404,7 +422,7 @@ bool arch_stay_may_move(struct task_struct *p)
+ 
+ void arch_stay_move(struct task_struct *p)
+ {
+-	if (p->flags & PF_KTHREAD)
++	if (p->flags & PF_KTHREAD || !kw_user_may_move(p))
+ 		return;
+ 	set_tsk_thread_flag(p, TIF_KW_MOVE);
+ 	/* In user mode on another CPU: make it enter the kernel and leave again. */
+@@ -453,7 +471,10 @@ asmlinkage void __ret_from_fork(struct task_struct *prev)
+ 	 * From now on the task's wasm stack lives in this CPU's thread, which
+ 	 * alone can resume it: hold it here (ARCH_TASKS_STAY_ON_CPU). Still
+ 	 * in the switch, with the runqueue locked, so nothing moved it yet.
++	 * A new task may be held already, by the one that made it, so that
++	 * it starts here (kw_uk_clone_held()).
+ 	 */
++	current->migration_disabled = 0;
+ 	migrate_disable();
+ 	if (current->thread.restart_fn) {
+ 		int (*fn)(void *) = current->thread.restart_fn;
+diff --git a/arch/wasm/kernel/uk_syscalls.S b/arch/wasm/kernel/uk_syscalls.S
+--- a/arch/wasm/kernel/uk_syscalls.S
++++ b/arch/wasm/kernel/uk_syscalls.S
+@@ -98,6 +98,9 @@
+  * an exception, which passes through here.
+  */
+ .functype __uk_run_signal_handlers() -> (iLONG)
++.functype wasm_program_rethrow() -> ()
++.import_module wasm_program_rethrow, unkernel
++.import_name wasm_program_rethrow, wasm_program_rethrow
+ .section .text.uk_run_signal_handlers,"",@
+ .globl uk_run_signal_handlers
+ uk_run_signal_handlers:
+@@ -127,6 +130,7 @@ uk_run_signal_handlers:
+ 	global.get current
+ 	local.get 0
+ 	iLONG.store TASK_UK_IN_HANDLER
++	call wasm_program_rethrow
+ 	throw_ref
+ 	end_function
+ 
+@@ -550,6 +554,8 @@ UK_KSTACK_WRAP2 kw_sys_fchroot, __uk_kstack_fchroot
+ 
+ /* Not a system call: what a loop of a program calls now and then (unikernel.c). */
+ UK_KSTACK_WRAP0 kw_uk_preempt, __uk_kstack_preempt
++/* Nor this: what the host calls when the kernel asked for it (wasm_program_yield()). */
++UK_KSTACK_WRAP1 kw_uk_yield, __uk_kstack_yield
+ /* Nor this: what fork() asks (unikernel.c). */
+ UK_KSTACK_WRAP0 kw_uk_fork_stack, __uk_kstack_fork_stack
+ UK_KSTACK_WRAP3 kw_sys_mprotect, __uk_kstack_mprotect
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -57,6 +57,7 @@
+ #include <linux/workqueue.h>
+ #include <uapi/linux/wait.h>
+ #include <asm/irq.h>
++#include <asm/entry-common.h>
+ #include <asm/processor.h>
+ #include <asm/ptrace.h>
+ #include <asm/syscall.h>
+@@ -73,8 +74,8 @@ extern void * const sys_call_table[];
+ extern char __uk_cow_start[] __weak;
+ extern struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu);
+ extern void kw_uk_fork_wake(struct task_struct *p, bool vfork);
+-extern pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
+-				int *parent_tid, int *child_tid);
++extern pid_t kw_uk_clone_held(struct kernel_clone_args *args, int target_cpu,
++			      int *parent_tid, int *child_tid);
+ extern void schedule_tail(struct task_struct *prev);
+ extern void *wasm_arch_uk_fork(int child_cpu, struct task_struct *idle,
+ 			       struct task_struct *child, int *is_child_out);
+@@ -1561,12 +1562,25 @@ void kw_uk_tls_set(unsigned long tp)
+ 	kw_uk_tls_store(tp);
+ }
+ 
++/*
++ * Time for other tasks, if there are any. A task that can move does that once
++ * nothing of the kernel is left on its stack: __uk_kstack_yield().
++ */
++static void uk_resched(void)
++{
++	if (uk_may_move() &&
++	    READ_ONCE(current_thread_info()->flags) & (_TIF_NEED_RESCHED | _TIF_KW_MOVE))
++		wasm_program_yield();
++	else
++		cond_resched();
++}
++
+ void kw_uk_poll(void)
+ {
+ 	unsigned long in_user = uk_enter_kernel();
+ 
+ 	kw_poll_now();
+-	cond_resched();
++	uk_resched();
+ 	uk_leave_kernel(in_user);
+ }
+ 
+@@ -1924,7 +1938,7 @@ long __uk_run_signal_handlers(void)
+ }
+ 
+ /* -------------------------------------------------------------------------
+- * Threads and vfork() children (kw_uk_clone), each pinned to the CPU it starts on
++ * Threads and vfork() children (kw_uk_clone)
+  * ------------------------------------------------------------------------- */
+ static void __noreturn uk_exit_task(long code)
+ {
+@@ -2026,6 +2040,18 @@ static long uk_end_clone(void *code)
+ 	kw_uk_finish_thread(NULL, 0);
+ }
+ 
++/*
++ * What a task of an MMU program was to call returned @code. In a window, the
++ * program may have changed CPUs since it was called: nothing of the kernel is
++ * left on the stack then, and the host calls this in place of the return.
++ */
++void __noreturn kw_uk_program_ended(long code)
++{
++	uk_enter_kernel();
++	uk_end_clone((void *)code);
++	BUG();
++}
++
+ /*
+  * The function of a clone() returned, or in a child that it forked, as after
+  * uk_call_handler(): the task ends on its own kernel stack, whichever it is.
+@@ -2053,8 +2079,6 @@ static int uk_thread_entry(void *p)
+ 	struct uk_thread_ctx *ctx = p;
+ 	unsigned long stack_top = (unsigned long)ctx->stack_top;
+ 	struct uk_program *prog = uk_current_program();
+-	bool is_thread;
+-	long ret;
+ 
+ 	current->thread.uk_tls = ctx->tls;
+ 	/* The switch into a new task stored its parent's (copied with the task). */
+@@ -2064,8 +2088,8 @@ static int uk_thread_entry(void *p)
+ 	current->thread.uk_in_handler = 0;
+ 	current->thread.uk_clear_child_tid =
+ 		(ctx->flags & CLONE_CHILD_CLEARTID) ? (int __user *)ctx->ctid : NULL;
+-	is_thread = ctx->flags & CLONE_THREAD;
+ 	current->thread.uk_mmu_fork_cpu = -1;
++	current->thread.uk_any_cpu = uk_in_window(prog);
+ 	if (ctx->flags & CLONE_VM)
+ 		current->thread.uk_on_given_stack = 1;
+ 
+@@ -2080,11 +2104,7 @@ static int uk_thread_entry(void *p)
+ 		current->thread.uk_usp = stack_top & ~15UL;
+ 		kw_uk_usp_store(current->thread.uk_usp);
+ 		uk_leave_kernel(1);
+-		ret = prog->call_clone(fn_idx, arg);
+-		uk_enter_kernel();
+-		if (!is_thread)
+-			uk_do_process_exit(ret);
+-		kw_uk_finish_thread(NULL, 0);
++		kw_uk_program_ended(prog->call_clone(fn_idx, arg));
+ 	}
+ 
+ 	set_thread_flag(TIF_UNIKERNEL);
+@@ -2107,18 +2127,6 @@ static int uk_next_cpu(void)
+ 
+ 	return cpu < nr_cpu_ids ? (int)cpu : (int)raw_smp_processor_id();
+ }
+-
+-/* An idle one is worth looking for: the new task stays there. */
+-static int uk_idle_cpu(void)
+-{
+-	int next = uk_next_cpu(), cpu;
+-
+-	for_each_cpu_wrap(cpu, cpu_online_mask, next)
+-		if (idle_cpu(cpu))
+-			return cpu;
+-	/* Whoever starts tasks for all CPUs is about to wait for them. */
+-	return single_task_running() ? (int)raw_smp_processor_id() : next;
+-}
+ #endif
+ 
+ /*
+@@ -2129,7 +2137,7 @@ static int uk_idle_cpu(void)
+  *
+  * A program from a file is in the function table of the one CPU that ran its exec, so its
+  * threads stay there, and so does a vfork() child, which returns into its parent's code. One in a
+- * window (uk_mmu.c) is in those of all CPUs.
++ * window (uk_mmu.c) is in those of all CPUs, and its tasks can move: -1, for the scheduler to choose.
+  */
+ static int uk_clone_cpu(unsigned long flags)
+ {
+@@ -2143,7 +2151,7 @@ static int uk_clone_cpu(unsigned long flags)
+ 	 * online CPUs.
+ 	 */
+ 	if (uk_in_window(uk_current_program()))
+-		return uk_idle_cpu();
++		return -1;
+ 	if (uk_current_program()) {
+ 		if (!uk_current_is_mmu() || (flags & CLONE_VM))
+ 			return (int)raw_smp_processor_id();
+@@ -2256,7 +2264,7 @@ static long uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 		int target_cpu = uk_clone_cpu(flags);
+ 
+ 		current->thread.uk_mmu_fork_cpu = (uk_current_is_mmu() && !(flags & CLONE_VM)) ? target_cpu : -1;
+-		tid = kw_uk_clone_pinned(&kargs, target_cpu, parent_tid, child_tid);
++		tid = kw_uk_clone_held(&kargs, target_cpu, parent_tid, child_tid);
+ 		current->thread.uk_mmu_fork_cpu = -1;
+ 	}
+ 	if (tid < 0) {
+@@ -2554,6 +2562,7 @@ static void uk_reset_thread(void)
+ 	current->thread.uk_on_given_stack = 0;
+ 	current->thread.uk_shares_memory = 0;
+ 	current->thread.uk_mmu_fork_cpu = -1;
++	current->thread.uk_any_cpu = 0;
+ }
+ 
+ /* Run the program that exec installed in current->mm. */
+@@ -2569,11 +2578,12 @@ void __noreturn uk_enter_program(void)
+ 		kw_uk_usp_store(prog->sp);
+ 		uk_leave_kernel(1);
+ 		prog->init_data();
+-		ret = prog->entry((void *)prog->sp);
+-	} else {
+-		uk_leave_kernel(1);
+-		ret = kw_uk_call_on_stack(prog->entry, (void *)prog->sp, prog->sp);
++		/* That returned to here, which is on this CPU's stack only. */
++		current->thread.uk_any_cpu = uk_in_window(prog);
++		kw_uk_program_ended(prog->entry((void *)prog->sp));
+ 	}
++	uk_leave_kernel(1);
++	ret = kw_uk_call_on_stack(prog->entry, (void *)prog->sp, prog->sp);
+ 	uk_enter_kernel();
+ 	uk_do_process_exit(ret);
+ }
+@@ -2616,6 +2626,43 @@ long __uk_kstack_preempt(void)
+ 	return ret;
+ }
+ 
++/*
++ * The host calls this once the program would go on that uk_resched() had to let
++ * other tasks run for. If @movable, there is nothing above it on the stack but
++ * the program's code, which can do without this call's part: another CPU may
++ * go on with the task, in uk_resume_program(), and this never returns then.
++ */
++long __uk_kstack_yield(long movable)
++{
++	long ret = 0;
++
++#ifdef CONFIG_SMP
++	if (movable && uk_may_move()) {
++		if (test_and_clear_thread_flag(TIF_KW_MOVE))
++			kw_exit_to_user_move();
++		if (need_resched())
++			kw_exit_to_user_schedule();
++	}
++#endif
++	cond_resched();
++	if (unlikely(uk_epilogue_fast_need(ret)))
++		uk_syscall_epilogue_slow(&ret);
++	return ret;
++}
++
++/*
++ * This CPU goes on with a task that left its program in __uk_kstack_yield() on
++ * another. What else there was to do before the program runs again (a signal)
++ * is left to another call of that.
++ */
++void __noreturn uk_resume_program(void)
++{
++	if (uk_epilogue_fast_need(0))
++		wasm_program_yield();
++	uk_leave_kernel(1);
++	wasm_program_resume();
++}
++
+ /*
+  * May the caller fork()? Its call stack is unwound for that to the start of
+  * the program, or of the task in it, and wound up again, in the child too, so
+@@ -3189,7 +3236,7 @@ noinline int uk_syscall_epilogue_slow(long *retp)
+ 	if (unlikely(uk_deliver_pending_signals(retp)))
+ 		return 1;
+ 	kw_poll_now();
+-	cond_resched();
++	uk_resched();
+ 	return 0;
+ }
+ 
+@@ -4560,7 +4607,9 @@ int kw_unikernel_exec(void)
+ 		rcu_expedite_gp();
+ 	}
+ 	uk_cpu_slots_init();
+-	set_cpus_allowed_ptr(current, cpumask_of(0));
++	/* The CPU of its host process, as each process has one of its own that it forks. */
++	if (__uk_cow_start)
++		set_cpus_allowed_ptr(current, cpumask_of(0));
+ #endif
+ 	set_thread_flag(TIF_UNIKERNEL);
+ 
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1963,11 +1963,12 @@ extern void sched_stay_switch_tail(struct task_struct *prev);
+ extern bool arch_stay_may_move(struct task_struct *p);
+ extern void arch_stay_move(struct task_struct *p);
+ /*
+- * Arch, called with p->pi_lock held: @p, held, would do better on @cpu
+- * (sched_exec(), or a wakeup on its busy CPU). The arch may pass @cpu to
+- * sched_stay_release() on @p's way back to user mode.
++ * Arch, called with p->pi_lock held, or the lock of the runqueue that @p waits
++ * in: @p, held, would do better on @cpu (sched_exec(), a wakeup on its busy
++ * CPU, the load balancer). If the arch can, it passes @cpu to
++ * sched_stay_release() on @p's way back to user mode, and returns true.
+  */
+-extern void arch_stay_move_to(struct task_struct *p, int cpu);
++extern bool arch_stay_move_to(struct task_struct *p, int cpu);
+ extern bool sched_stay_idle_soon(int cpu);
+ #else
+ static inline bool arch_stay_may_move(struct task_struct *p) { return false; }
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -3471,8 +3471,13 @@ void kw_uk_vfork_done(void)
+ 		complete_vfork_done(current);
+ }
+ 
+-pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
+-			 int *parent_tid, int *child_tid)
++/*
++ * The new task starts on @target_cpu, which holds it from now on as it would
++ * from its first run (__ret_from_fork()), or where the scheduler puts it if
++ * that is -1. Its affinity is its parent's in any case.
++ */
++pid_t kw_uk_clone_held(struct kernel_clone_args *args, int target_cpu,
++		       int *parent_tid, int *child_tid)
+ {
+ 	struct task_struct *p;
+ 	pid_t nr;
+@@ -3486,9 +3491,8 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
+ 		kw_uk_cpu_hold(p, target_cpu);
+ 	if (target_cpu >= 0) {
+ 		p->thread_info.cpu = target_cpu;
+-		cpumask_copy(&p->cpus_mask, cpumask_of(target_cpu));
+-		p->cpus_ptr = &p->cpus_mask;
+-		p->nr_cpus_allowed = 1;
++		p->cpus_ptr = cpumask_of(target_cpu);
++		p->migration_disabled = 1;
+ 	}
+ #endif
+ 	/* Its threads are copies of it. */
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -11204,6 +11204,19 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
+ 	if (task_is_blocked(p))
+ 		return 0;
+ 
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++	/*
++	 * Held by its stack, it waits here in the middle of a system call: it
++	 * cannot be taken, but it can go there itself once that call is over.
++	 */
++	if (is_migration_disabled(p) && !task_on_cpu(env->src_rq, p) &&
++	    cpumask_test_cpu(env->dst_cpu, &p->cpus_mask) &&
++	    arch_stay_move_to(p, env->dst_cpu)) {
++		env->flags &= ~LBF_ALL_PINNED;
++		return 0;
++	}
++#endif
++
+ 	if (!cpumask_test_cpu(env->dst_cpu, p->cpus_ptr)) {
+ 		int cpu;
+ 

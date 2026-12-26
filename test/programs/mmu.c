@@ -618,6 +618,7 @@ static int test_smp_fork(void)
 	unsigned int main_cpu = 0;
 
 	CHECK(syscall(SYS_getcpu, &main_cpu, NULL, NULL) == 0);
+	CHECK(sysconf(_SC_NPROCESSORS_ONLN) == expected_cpus);
 	for (int i = 0; i < nchildren; i++)
 		CHECK(!pipe(pipes[i]));
 

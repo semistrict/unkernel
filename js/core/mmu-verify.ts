@@ -2818,6 +2818,8 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 							field === "_start" ||
 							field === "kw_resume" ||
 							field === "kw_uk_trap" ||
+							field === "kw_uk_yield" ||
+							field === "kw_uk_program_ended" ||
 							field === "kw_uk_usp" ||
 							field === "kw_uk_mmu_fault_pfn" ||
 							field === "__indirect_function_table"

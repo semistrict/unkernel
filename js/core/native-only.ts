@@ -15,6 +15,10 @@ export const NATIVE_ONLY = {
 	wasm_uk_cpu_is_dead: (): number => 0,
 	wasm_cpu_kick: nothing,
 
+	wasm_program_yield: nothing,
+	wasm_program_resume: nothing,
+	wasm_program_rethrow: nothing,
+
 	wasm_tcp_init: none,
 	wasm_tcp_connect: none,
 	wasm_tcp_accept: none,
