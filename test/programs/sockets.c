@@ -829,14 +829,20 @@ static int test_shutdown_wakes(void)
 	return 0;
 }
 
-/* Whether @size bytes come back that are all @byte; an error is -1. Datagrams may be lost. */
+static int send_datagram(int s, int byte, int size)
+{
+	char message[1200];
+
+	memset(message, byte, size);
+	return send(s, message, size, 0) == size;
+}
+
+/* Whether the @size bytes come back that are all @byte. They may be lost, but another answer is an error: -1. */
 static int comes_back(int s, int byte, int size)
 {
 	char message[1200], back[1300];
 
 	memset(message, byte, size);
-	if (send(s, message, size, 0) != size)
-		return -1;
 	if (wait_for(s, POLLIN, 500) != POLLIN)
 		return 0;
 	return recv(s, back, sizeof(back), 0) == size && !memcmp(message, back, size) ? 1 : -1;
@@ -851,11 +857,15 @@ static int test_datagrams(void)
 		CHECK(sockets[i] >= 0);
 		CHECK(connect(sockets[i], (struct sockaddr *)&server, sizeof(server)) == 0);
 	}
-	for (int i = 0; i < 20; i++, answers += n)
+	for (int i = 0; i < 20; i++, answers += n) {
+		CHECK(send_datagram(sockets[0], i, 1 + i * 60));
 		CHECK((n = comes_back(sockets[0], i, 1 + i * 60)) >= 0);
+	}
 	CHECK(answers >= 19);
-	/* However many there are that the network between has to remember. */
-	for (int i = 1; i < 100; i++, others += n)
+	/* All of them wait for an answer, which the network between has to know from each other. */
+	for (int i = 0; i < 100; i++)
+		CHECK(send_datagram(sockets[i], i, 100));
+	for (int i = 0; i < 100; i++, others += n)
 		CHECK((n = comes_back(sockets[i], i, 100)) >= 0);
 	CHECK(others >= 95);
 	for (int i = 0; i < 100; i++)
