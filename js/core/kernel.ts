@@ -1487,6 +1487,7 @@ export class Kernel {
 			wasm_hnet_recv: (): bigint => -38n,
 			wasm_hnet_send: (): bigint => -38n,
 			wasm_hnet_poll: (): number => -38,
+			wasm_cpu_kick: (): void => {}, // programs poll here
 			wasm_hnet_wake: (): void => {},
 			wasm_hnet_connect: (): number => -38,
 			wasm_hnet_so_error: (): number => -38,

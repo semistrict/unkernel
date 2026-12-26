@@ -582,20 +582,23 @@ export class ProgramHost {
 			wasm_mmu_destroy: (ptHandle: number): void => {
 				this.#pts.delete(ptHandle);
 			},
-			wasm_mmu_set_pte: (ptHandle: number, vpn: number, rEntry: number, wEntry: number): void => {
+			wasm_mmu_map_range: (ptHandle: number, vpn: number, count: number, pfn: number, write: number): void => {
 				const pt = this.#pts.get(ptHandle);
-				const idx = vpn >>> 0;
-				if (!pt || idx >= MMU_VPN_COUNT) return;
-				Atomics.store(pt.i32, idx, rEntry | 0);
-				Atomics.store(pt.i32, MMU_VPN_COUNT + idx, wEntry | 0);
-				const chunk = idx >>> MMU_CHUNK_SHIFT;
-				if (rEntry) {
-					if (chunk < 32) pt.rMaskLo |= 1 << chunk;
-					else pt.rMaskHi |= 1 << (chunk - 32);
+				const start = vpn >>> 0;
+				const end = Math.min(start + (count >>> 0), MMU_VPN_COUNT);
+				if (!pt || start >= end) return;
+				for (let i = start; i < end; i++) {
+					const entry = ((pfn >>> 0) + i - start) | 0;
+					Atomics.store(pt.i32, i, entry);
+					Atomics.store(pt.i32, MMU_VPN_COUNT + i, write ? entry : 0);
 				}
-				if (wEntry) {
-					if (chunk < 32) pt.wMaskLo |= 1 << chunk;
-					else pt.wMaskHi |= 1 << (chunk - 32);
+				for (let c = start >>> MMU_CHUNK_SHIFT; c <= (end - 1) >>> MMU_CHUNK_SHIFT; c++) {
+					const bit = 1 << (c & 31);
+					if (c < 32) pt.rMaskLo |= bit;
+					else pt.rMaskHi |= bit;
+					if (!write) continue;
+					if (c < 32) pt.wMaskLo |= bit;
+					else pt.wMaskHi |= bit;
 				}
 			},
 			wasm_mmu_clear_range: (ptHandle: number, vpn: number, count: number, writeOnly: number): void => {
