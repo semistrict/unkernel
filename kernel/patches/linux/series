@@ -112,3 +112,4 @@ wasm-unikernel-tell-the-host-of-ranges-of-pages-not-.patch
 wasm-unikernel-programs-in-windows-of-the-host-s-add.patch
 wasm-unikernel-larger-alignment-for-programs-in-addr.patch
 wasm-unikernel-fork-in-a-child-of-clone-with-address.patch
+wasm-unikernel-pages-of-16-KiB.patch

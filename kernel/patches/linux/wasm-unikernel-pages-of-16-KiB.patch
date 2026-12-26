@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 13:10:29 +0200
+Subject: [PATCH] wasm: unikernel: pages of 16 KiB
+
+A host whose own pages have 16 KiB cannot map smaller ones into the address
+space of a program, so the kernel for it has to use the same (CONFIG_PAGE_SIZE_
+16KB). The sizes of the tables follow from that, and the kernel stack, the
+largest allocation and what the host is told stay as large as they are.
+---
+ arch/wasm/Kconfig                     |  5 +++++
+ arch/wasm/configs/kw_pages_16k.config |  4 ++++
+ arch/wasm/include/asm/pgtable.h       | 19 ++++++++++++-------
+ arch/wasm/include/asm/thread_info.h   |  4 ++--
+ 4 files changed, 23 insertions(+), 9 deletions(-)
+ create mode 100644 arch/wasm/configs/kw_pages_16k.config
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -40,6 +40,9 @@ config WASM
+ 	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
+ 	select ARCH_HAS_PTE_SPECIAL
+ 	select HAVE_PAGE_SIZE_4KB
++	# For hosts whose own pages are as large: they map those of a program. kwemu
++	# knows only the smaller ones.
++	select HAVE_PAGE_SIZE_16KB if KW_UNIKERNEL
+ 	# For folios smaller than a PMD. No entry of a PMD is ever a page itself.
+ 	select HAVE_ARCH_TRANSPARENT_HUGEPAGE if KW_UNIKERNEL
+ 	select ARCH_ENABLE_MEMORY_HOTPLUG
+@@ -86,6 +89,8 @@ config KW_UNIKERNEL
+ 
+ config ARCH_FORCE_MAX_ORDER
+ 	int
++	# 64 MiB
++	default 12 if KW_UNIKERNEL && PAGE_SIZE_16KB
+ 	default 14 if KW_UNIKERNEL
+ 	default 10
+ 
+diff --git a/arch/wasm/configs/kw_pages_16k.config b/arch/wasm/configs/kw_pages_16k.config
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/configs/kw_pages_16k.config
+@@ -0,0 +1,4 @@
++# Over kw_unikernel_smp_defconfig: pages of 16 KiB, for hosts that have such.
++CONFIG_PAGE_SIZE_16KB=y
++# 2 MiB, as with pages of 4 KiB
++CONFIG_PAGE_BLOCK_MAX_ORDER=7
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -8,6 +8,9 @@
+  * entries per level). They are walked in software by the kwemu CPU (see
+  * kw_emu.h) and by the uaccess code. Physical address == linear address
+  * (kw_cpu.phys_base == 0). Kernel memory is never mapped by these tables.
++ *
++ * With 16 KiB pages, a table has 2048 entries, and the first one only what is
++ * left of the 48 bits.
+  */
+ 
+ #include <asm-generic/pgtable-nop4d.h>
+@@ -17,22 +20,24 @@
+ #include <asm/page.h>
+ #include <asm/processor.h>
+ 
+-#define PGDIR_SHIFT	39
++#define PTRS_PER_TABLE_SHIFT	(PAGE_SHIFT - 3)
++#define PMD_SHIFT	(PAGE_SHIFT + PTRS_PER_TABLE_SHIFT)
++#define PUD_SHIFT	(PMD_SHIFT + PTRS_PER_TABLE_SHIFT)
++#define PGDIR_SHIFT	(PUD_SHIFT + PTRS_PER_TABLE_SHIFT)
++
+ #define PGDIR_SIZE	(_AC(1, UL) << PGDIR_SHIFT)
+ #define PGDIR_MASK	(~(PGDIR_SIZE - 1))
+ 
+-#define PUD_SHIFT	30
+ #define PUD_SIZE	(_AC(1, UL) << PUD_SHIFT)
+ #define PUD_MASK	(~(PUD_SIZE - 1))
+ 
+-#define PMD_SHIFT	21
+ #define PMD_SIZE	(_AC(1, UL) << PMD_SHIFT)
+ #define PMD_MASK	(~(PMD_SIZE - 1))
+ 
+-#define PTRS_PER_PGD	512
+-#define PTRS_PER_PUD	512
+-#define PTRS_PER_PMD	512
+-#define PTRS_PER_PTE	512
++#define PTRS_PER_PGD	(1 << (48 - PGDIR_SHIFT))
++#define PTRS_PER_PUD	(1 << PTRS_PER_TABLE_SHIFT)
++#define PTRS_PER_PMD	(1 << PTRS_PER_TABLE_SHIFT)
++#define PTRS_PER_PTE	(1 << PTRS_PER_TABLE_SHIFT)
+ 
+ #define USER_PTRS_PER_PGD	(TASK_SIZE / PGDIR_SIZE)
+ #define FIRST_USER_ADDRESS	0UL
+diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
+--- a/arch/wasm/include/asm/thread_info.h
++++ b/arch/wasm/include/asm/thread_info.h
+@@ -10,9 +10,9 @@
+  * The kernel stack is the C "shadow" stack in linear memory, addressed by the
+  * __stack_pointer Wasm global. Wasm locals and return addresses live on the
+  * engine's own stack (one per task, switched with JSPI), so usage is modest,
+- * but the emulator and deep VFS paths share it: use 16 KiB.
++ * but the emulator and deep VFS paths share it: use 32 KiB, whatever a page is.
+  */
+-#define THREAD_SIZE_ORDER	(3)
++#define THREAD_SIZE_ORDER	(15 - PAGE_SHIFT)
+ #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
+ #define THREAD_MASK		(~(THREAD_SIZE - 1))
+ 

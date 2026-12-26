@@ -49,11 +49,14 @@ static int status_of(pid_t pid)
 	return status;
 }
 
+/* The kernel's: 4 KiB, or 16 KiB for hosts whose MMU has no smaller ones. */
+static size_t page_size;
+
 static int global_data = 0x12345678;
 static int global_bss[1024];
 static _Thread_local int tls_var = 77;
 /* Aligned to more than a page, and of more than one. */
-#define TLS_WIDE_ALIGN 8192
+#define TLS_WIDE_ALIGN 32768
 static _Thread_local _Alignas(TLS_WIDE_ALIGN) struct {
 	int first;
 	char middle[2 * TLS_WIDE_ALIGN];
@@ -64,6 +67,7 @@ static int ctor_ran;
 __attribute__((constructor)) static void init_ctor(void)
 {
 	ctor_ran = 1;
+	page_size = (size_t)sysconf(_SC_PAGESIZE);
 }
 
 static int expect_segv(void (*fn)(void))
@@ -175,7 +179,7 @@ static void warm_and_mprotect_ro_write(void)
 	g_prot_page[123] = 77;
 	if (g_prot_page[123] != 77)
 		_exit(91);
-	if (mprotect((void *)g_prot_page, 4096, PROT_READ) != 0)
+	if (mprotect((void *)g_prot_page, page_size, PROT_READ) != 0)
 		_exit(92);
 	/* Read must still succeed; write must trap via invalidated pt_write! */
 	if (g_prot_page[123] != 77)
@@ -188,7 +192,7 @@ static void warm_and_mprotect_none_read(void)
 	g_prot_page[123] = 77;
 	if (g_prot_page[123] != 77)
 		_exit(91);
-	if (mprotect((void *)g_prot_page, 4096, PROT_NONE) != 0)
+	if (mprotect((void *)g_prot_page, page_size, PROT_NONE) != 0)
 		_exit(92);
 	/* Read must trap via invalidated pt_read! */
 	(void)g_prot_page[123];
@@ -199,7 +203,7 @@ static void warm_and_munmap_read(void)
 	g_prot_page[123] = 77;
 	if (g_prot_page[123] != 77)
 		_exit(91);
-	if (munmap((void *)g_prot_page, 4096) != 0)
+	if (munmap((void *)g_prot_page, page_size) != 0)
 		_exit(92);
 	/* Read must trap via invalidated pt_read! */
 	(void)g_prot_page[123];
@@ -207,11 +211,11 @@ static void warm_and_munmap_read(void)
 
 static int test_mprotect_munmap(void)
 {
-	char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	char *p = mmap(NULL, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
 	CHECK(p != MAP_FAILED);
 	p[123] = 77;
-	p[4096 + 123] = 88;
+	p[page_size + 123] = 88;
 	g_prot_page = p;
 
 	/* Same-mm invalidation: each child warms its own host PT before mprotect/munmap. */
@@ -220,26 +224,26 @@ static int test_mprotect_munmap(void)
 	CHECK(expect_segv(warm_and_munmap_read) == 0);
 
 	/* Also check parent mprotect transitions & restore RW preserves contents. */
-	CHECK(mprotect(p, 4096, PROT_READ) == 0);
+	CHECK(mprotect(p, page_size, PROT_READ) == 0);
 	CHECK(p[123] == 77);
-	p[4096 + 123] = 89;
-	CHECK(mprotect(p, 4096, PROT_NONE) == 0);
-	CHECK(mprotect(p, 4096, PROT_READ | PROT_WRITE) == 0);
+	p[page_size + 123] = 89;
+	CHECK(mprotect(p, page_size, PROT_NONE) == 0);
+	CHECK(mprotect(p, page_size, PROT_READ | PROT_WRITE) == 0);
 	CHECK(p[123] == 77);
 	p[123] = 78;
-	CHECK(p[123] == 78 && p[4096 + 123] == 89);
+	CHECK(p[123] == 78 && p[page_size + 123] == 89);
 
-	CHECK(munmap(p, 4096) == 0);
-	CHECK(p[4096 + 123] == 89);
-	CHECK(munmap(p + 4096, 4096) == 0);
+	CHECK(munmap(p, page_size) == 0);
+	CHECK(p[page_size + 123] == 89);
+	CHECK(munmap(p + page_size, page_size) == 0);
 	return 0;
 }
 
 /* 4. Real Copy-on-Write fork() over 16 MiB private mapping. */
 static int test_cow_fork(void)
 {
-	const size_t n_pages = 4096; /* 16 MiB */
-	const size_t total = n_pages * 4096;
+	const size_t n_pages = (16 << 20) / page_size;
+	const size_t total = n_pages * page_size;
 	unsigned char *buf = mmap(NULL, total, PROT_READ | PROT_WRITE,
 				  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	int to_parent[2], to_child[2];
@@ -247,24 +251,24 @@ static int test_cow_fork(void)
 
 	CHECK(buf != MAP_FAILED && !pipe(to_parent) && !pipe(to_child));
 	for (size_t i = 0; i < n_pages; i++)
-		buf[i * 4096] = (unsigned char)((i * 31 + 7) & 0xff);
+		buf[i * page_size] = (unsigned char)((i * 31 + 7) & 0xff);
 
 	pid_t pid = fork();
 	CHECK(pid >= 0);
 	if (!pid) {
 		/* Read all 16 MiB without breaking CoW. */
 		for (size_t i = 0; i < n_pages; i++)
-			CHILD_CHECK(buf[i * 4096] == (unsigned char)((i * 31 + 7) & 0xff));
+			CHILD_CHECK(buf[i * page_size] == (unsigned char)((i * 31 + 7) & 0xff));
 		/* Write only 2 pages (CoW copies only those 2 pages). */
 		buf[0] = 0xAA;
-		buf[(n_pages - 1) * 4096] = 0xBB;
+		buf[(n_pages - 1) * page_size] = 0xBB;
 		global_data = 0xCAFEBABE;
 		CHILD_CHECK(write(to_parent[1], "1", 1) == 1);
 		CHILD_CHECK(read(to_child[0], &c, 1) == 1);
 		/* Parent mutated page 100 and global_data; child must not see parent's writes. */
 		CHILD_CHECK(buf[0] == 0xAA);
-		CHILD_CHECK(buf[100 * 4096] == (unsigned char)((100 * 31 + 7) & 0xff));
-		CHILD_CHECK(buf[(n_pages - 1) * 4096] == 0xBB);
+		CHILD_CHECK(buf[100 * page_size] == (unsigned char)((100 * 31 + 7) & 0xff));
+		CHILD_CHECK(buf[(n_pages - 1) * page_size] == 0xBB);
 		CHILD_CHECK(global_data == (int)0xCAFEBABE);
 		_exit(0);
 	}
@@ -272,13 +276,13 @@ static int test_cow_fork(void)
 	CHECK(read(to_parent[0], &c, 1) == 1);
 	/* Parent must still see original bytes everywhere. */
 	for (size_t i = 0; i < n_pages; i++)
-		CHECK(buf[i * 4096] == (unsigned char)((i * 31 + 7) & 0xff));
+		CHECK(buf[i * page_size] == (unsigned char)((i * 31 + 7) & 0xff));
 	CHECK(global_data == 0x12345678);
 	/* Mutate page 100 in parent. */
-	buf[100 * 4096] = 0xCC;
+	buf[100 * page_size] = 0xCC;
 	CHECK(write(to_child[1], "2", 1) == 1);
 	CHECK(status_of(pid) == 0);
-	CHECK(buf[0] == (unsigned char)7 && buf[100 * 4096] == 0xCC);
+	CHECK(buf[0] == (unsigned char)7 && buf[100 * page_size] == 0xCC);
 	close(to_parent[0]), close(to_parent[1]), close(to_child[0]), close(to_child[1]);
 	CHECK(munmap(buf, total) == 0);
 	return 0;
@@ -287,7 +291,7 @@ static int test_cow_fork(void)
 /* 5. MAP_SHARED across fork(). */
 static int test_map_shared(void)
 {
-	volatile uint32_t *sh = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+	volatile uint32_t *sh = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
 				     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	int p1[2], p2[2];
 	char c;
@@ -311,7 +315,7 @@ static int test_map_shared(void)
 	CHECK(write(p2[1], "b", 1) == 1);
 	CHECK(status_of(pid) == 0);
 	close(p1[0]), close(p1[1]), close(p2[0]), close(p2[1]);
-	CHECK(munmap((void *)sh, 4096) == 0);
+	CHECK(munmap((void *)sh, page_size) == 0);
 	return 0;
 }
 
@@ -320,43 +324,45 @@ static int test_file_mmap(void)
 {
 	const char *path = "/tmp/mmu-file-test";
 	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
-	char init[8192];
+	const size_t size = 2 * page_size;
+	char *init = malloc(size);
 
-	CHECK(fd >= 0);
-	for (int i = 0; i < (int)sizeof(init); i++)
+	CHECK(fd >= 0 && init);
+	for (size_t i = 0; i < size; i++)
 		init[i] = (char)((i * 13 + 3) & 0xff);
-	CHECK(write(fd, init, sizeof(init)) == (ssize_t)sizeof(init));
+	CHECK(write(fd, init, size) == (ssize_t)size);
 
 	/* MAP_PRIVATE: reads file, writes do not modify file. */
-	char *priv = mmap(NULL, sizeof(init), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	char *priv = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
 	CHECK(priv != MAP_FAILED);
-	CHECK(memcmp(priv, init, sizeof(init)) == 0);
-	priv[4096] ^= 0xff;
-	CHECK(munmap(priv, sizeof(init)) == 0);
+	CHECK(memcmp(priv, init, size) == 0);
+	priv[page_size] ^= 0xff;
+	CHECK(munmap(priv, size) == 0);
 
 	/* MAP_SHARED: reads original file, writes persist to file. */
-	char *sh = mmap(NULL, sizeof(init), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	char *sh = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	CHECK(sh != MAP_FAILED);
-	CHECK(sh[4096] == init[4096]);
-	memcpy(sh + 4090, "MMU_SHARED_OK!", 14);
-	CHECK(msync(sh, sizeof(init), MS_SYNC) == 0);
-	CHECK(munmap(sh, sizeof(init)) == 0);
+	CHECK(sh[page_size] == init[page_size]);
+	memcpy(sh + page_size - 6, "MMU_SHARED_OK!", 14);
+	CHECK(msync(sh, size, MS_SYNC) == 0);
+	CHECK(munmap(sh, size) == 0);
 
 	char verify[14] = { 0 };
-	CHECK(pread(fd, verify, 14, 4090) == 14);
+	CHECK(pread(fd, verify, 14, page_size - 6) == 14);
 	CHECK(memcmp(verify, "MMU_SHARED_OK!", 14) == 0);
 	close(fd);
 	unlink(path);
+	free(init);
 	return 0;
 }
 
 /* 7. Unaligned loads/stores & overlapping memcpy/memmove across non-contiguous CoW pages. */
 static int test_cross_page(void)
 {
-	unsigned char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+	unsigned char *p = mmap(NULL, 2 * page_size, PROT_READ | PROT_WRITE,
 				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	CHECK(p != MAP_FAILED);
-	for (int i = 0; i < 8192; i++)
+	for (size_t i = 0; i < 2 * page_size; i++)
 		p[i] = (unsigned char)(i & 0xff);
 
 	/* Fork and break CoW on page 1 ONLY in child, so page 0 and page 1 have non-contiguous PAs! */
@@ -364,41 +370,41 @@ static int test_cross_page(void)
 	CHECK(pid >= 0);
 	if (!pid) {
 		/* Break CoW on page 1 only (page 0 stays shared read-only initially, then break CoW on page 0 too -> two different newly allocated physical pages). */
-		p[4096 + 100] = 0x77;
-		/* Unaligned u16/u32/u64 reads across 4096 boundary! */
+		p[page_size + 100] = 0x77;
+		/* Unaligned u16/u32/u64 reads across the boundary! */
 		uint16_t v16;
 		uint32_t v32;
 		uint64_t v64;
-		memcpy(&v16, p + 4095, 2);
+		memcpy(&v16, p + page_size - 1, 2);
 		CHILD_CHECK(v16 == (uint16_t)(0xff | (0x00 << 8)));
-		memcpy(&v32, p + 4094, 4);
+		memcpy(&v32, p + page_size - 2, 4);
 		CHILD_CHECK(v32 == 0x0100fffeU);
-		memcpy(&v64, p + 4092, 8);
+		memcpy(&v64, p + page_size - 4, 8);
 		CHILD_CHECK(v64 == 0x03020100fffefdfcULL);
 
-		/* Unaligned stores across 4096 boundary (also triggers CoW on page 0!). */
+		/* Unaligned stores across the boundary (also triggers CoW on page 0!). */
 		uint64_t w64 = 0x1122334455667788ULL;
-		memcpy(p + 4093, &w64, 8);
+		memcpy(p + page_size - 3, &w64, 8);
 		uint64_t r64 = 0;
-		memcpy(&r64, p + 4093, 8);
+		memcpy(&r64, p + page_size - 3, 8);
 		CHILD_CHECK(r64 == w64);
-		CHILD_CHECK(p[4093] == 0x88 && p[4096] == 0x55 && p[4100] == 0x11);
+		CHILD_CHECK(p[page_size - 3] == 0x88 && p[page_size] == 0x55 && p[page_size + 4] == 0x11);
 
 		/* Overlapping memmove forward & backward across page boundary. */
-		for (int i = 0; i < 8192; i++)
+		for (size_t i = 0; i < 2 * page_size; i++)
 			p[i] = (unsigned char)((i * 7 + 1) & 0xff);
-		memmove(p + 4000, p + 3900, 300); /* dst > src, crosses 4096 */
+		memmove(p + page_size - 96, p + page_size - 196, 300); /* dst > src, crosses it */
 		for (int i = 0; i < 300; i++)
-			CHILD_CHECK(p[4000 + i] == (unsigned char)(((3900 + i) * 7 + 1) & 0xff));
-		memmove(p + 3950, p + 4000, 300); /* dst < src, crosses 4096 */
+			CHILD_CHECK(p[page_size - 96 + i] == (unsigned char)(((page_size - 196 + i) * 7 + 1) & 0xff));
+		memmove(p + page_size - 146, p + page_size - 96, 300); /* dst < src, crosses it */
 		for (int i = 0; i < 300; i++)
-			CHILD_CHECK(p[3950 + i] == (unsigned char)(((3900 + i) * 7 + 1) & 0xff));
+			CHILD_CHECK(p[page_size - 146 + i] == (unsigned char)(((page_size - 196 + i) * 7 + 1) & 0xff));
 		_exit(0);
 	}
 	CHECK(status_of(pid) == 0);
 	/* Parent untouched! */
-	CHECK(p[4093] == (4093 & 0xff) && p[4096 + 100] == ((4096 + 100) & 0xff));
-	CHECK(munmap(p, 8192) == 0);
+	CHECK(p[page_size - 3] == ((page_size - 3) & 0xff) && p[page_size + 100] == ((page_size + 100) & 0xff));
+	CHECK(munmap(p, 2 * page_size) == 0);
 	return 0;
 }
 
@@ -550,36 +556,36 @@ static void store_u32_nat(void *p, uint32_t v)
 
 static int test_cow_cache_and_nat_unaligned(void)
 {
-	unsigned char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+	unsigned char *p = mmap(NULL, 2 * page_size, PROT_READ | PROT_WRITE,
 				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	CHECK(p != MAP_FAILED);
 	uint32_t *u = (uint32_t *)p;
 	u[0] = 0x1000;
 	u[1] = 0x0023;
-	p[4094] = 0x11;
-	p[4095] = 0x22;
-	p[4096] = 0x33;
-	p[4097] = 0x44;
+	p[page_size - 2] = 0x11;
+	p[page_size - 1] = 0x22;
+	p[page_size] = 0x33;
+	p[page_size + 1] = 0x44;
 
 	pid_t pid = fork();
 	CHECK(pid >= 0);
 	if (!pid) {
 		/* Break CoW on page 1 first so page 0 and page 1 have non-contiguous PAs. */
-		p[4096 + 100] = 0x99;
+		p[page_size + 100] = 0x99;
 		/* Read -> CoW store -> read on page 0 in one basic block. */
 		uint32_t x = cow_read_write_read(u, u, 0x5000);
 		CHILD_CHECK(x == ((0x1023U) ^ (0x5023U)));
 		CHILD_CHECK(u[0] == 0x5000);
-		/* Cross-page access through a naturally-aligned uint32_t* at offset 4094. */
-		CHILD_CHECK(load_u32_nat(p + 4094) == 0x44332211U);
-		store_u32_nat(p + 4094, 0xdeadbeefU);
-		CHILD_CHECK(load_u32_nat(p + 4094) == 0xdeadbeefU);
-		CHILD_CHECK(p[4094] == 0xef && p[4095] == 0xbe && p[4096] == 0xad && p[4097] == 0xde);
+		/* Cross-page access through a naturally-aligned uint32_t* 2 bytes before the end of one. */
+		CHILD_CHECK(load_u32_nat(p + page_size - 2) == 0x44332211U);
+		store_u32_nat(p + page_size - 2, 0xdeadbeefU);
+		CHILD_CHECK(load_u32_nat(p + page_size - 2) == 0xdeadbeefU);
+		CHILD_CHECK(p[page_size - 2] == 0xef && p[page_size - 1] == 0xbe && p[page_size] == 0xad && p[page_size + 1] == 0xde);
 		_exit(0);
 	}
 	CHECK(status_of(pid) == 0);
-	CHECK(u[0] == 0x1000 && p[4094] == 0x11 && p[4096] == 0x33);
-	CHECK(munmap(p, 8192) == 0);
+	CHECK(u[0] == 0x1000 && p[page_size - 2] == 0x11 && p[page_size] == 0x33);
+	CHECK(munmap(p, 2 * page_size) == 0);
 	return 0;
 }
 
