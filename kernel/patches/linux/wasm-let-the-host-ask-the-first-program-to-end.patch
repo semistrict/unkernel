@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 16:42:35 +0200
+Subject: [PATCH] wasm: let the host ask the first program to end
+
+A machine has a power button, and a container's runtime sends SIGTERM. The
+host of a unikernel had only its own end, with whatever the file systems
+had not written yet.
+---
+ arch/wasm/include/asm/irq.h | 1 +
+ arch/wasm/kernel/irq.c      | 5 +++++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -22,6 +22,7 @@
+ #define WASM_IRQ_BT			14	/* host: kwbt packets received, room to send, or a controller attached or detached */
+ #define WASM_IRQ_DAX			15	/* host: kwdax async completions or online resize */
+ #define WASM_IRQ_TCP			16	/* events of the host's connections, for this CPU or for any (net/ipv4/kwtcp.c) */
++#define WASM_IRQ_POWER			17	/* host: ask the first program to end, with SIGTERM */
+ 
+ /*
+  * SMP: inter-processor interrupts are bits of the target CPU's pending word
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -15,6 +15,7 @@
+ #include <linux/hardirq.h>
+ #include <linux/interrupt.h>
+ #include <linux/sched.h>
++#include <linux/sched/signal.h>
+ #include <linux/atomic.h>
+ #include <linux/export.h>
+ #include <asm/irq.h>
+@@ -196,6 +197,10 @@ bool wasm_poll_irqs(struct pt_regs *regs)
+ 		kwtcp_interrupt();
+ 		pending &= ~BIT(WASM_IRQ_TCP);
+ 	}
++	if (pending & BIT(WASM_IRQ_POWER)) {
++		kill_cad_pid(SIGTERM, 1);
++		pending &= ~BIT(WASM_IRQ_POWER);
++	}
+ 	for (irq = 0; pending; irq++, pending >>= 1)
+ 		if (pending & 1)
+ 			generic_handle_irq(irq);

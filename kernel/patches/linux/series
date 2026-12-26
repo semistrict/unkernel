@@ -116,3 +116,5 @@ wasm-unikernel-pages-of-16-KiB.patch
 wasm-unikernel-no-private-memory-where-only-the-init.patch
 kwtcp-TCP-connections-that-are-sockets-of-the-host.patch
 wasm-unikernel-a-program-in-a-window-can-change-CPUs.patch
+wasm-let-the-host-ask-the-first-program-to-end.patch
+wasm-unikernel-overlayfs.patch
