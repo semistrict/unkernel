@@ -829,23 +829,37 @@ static int test_shutdown_wakes(void)
 	return 0;
 }
 
-static int test_datagrams(void)
+/* Whether @size bytes come back that are all @byte; an error is -1. Datagrams may be lost. */
+static int comes_back(int s, int byte, int size)
 {
 	char message[1200], back[1300];
-	int s = socket(AF_INET, SOCK_DGRAM, 0), answers = 0;
 
-	CHECK(s >= 0);
-	CHECK(connect(s, (struct sockaddr *)&server, sizeof(server)) == 0);
-	for (int i = 0; i < 20; i++) {
-		memset(message, i, sizeof(message));
-		CHECK(send(s, message, 1 + i * 60, 0) == 1 + i * 60);
-		if (wait_for(s, POLLIN, 1000) == POLLIN) {
-			CHECK(recv(s, back, sizeof(back), 0) == 1 + i * 60 && !memcmp(message, back, 1 + i * 60));
-			answers++;
-		}
+	memset(message, byte, size);
+	if (send(s, message, size, 0) != size)
+		return -1;
+	if (wait_for(s, POLLIN, 500) != POLLIN)
+		return 0;
+	return recv(s, back, sizeof(back), 0) == size && !memcmp(message, back, size) ? 1 : -1;
+}
+
+static int test_datagrams(void)
+{
+	int sockets[100], answers = 0, others = 0, n;
+
+	for (int i = 0; i < 100; i++) {
+		sockets[i] = socket(AF_INET, SOCK_DGRAM, 0);
+		CHECK(sockets[i] >= 0);
+		CHECK(connect(sockets[i], (struct sockaddr *)&server, sizeof(server)) == 0);
 	}
-	CHECK(answers >= 19); /* which may be lost */
-	close(s);
+	for (int i = 0; i < 20; i++, answers += n)
+		CHECK((n = comes_back(sockets[0], i, 1 + i * 60)) >= 0);
+	CHECK(answers >= 19);
+	/* However many there are that the network between has to remember. */
+	for (int i = 1; i < 100; i++, others += n)
+		CHECK((n = comes_back(sockets[i], i, 100)) >= 0);
+	CHECK(others >= 95);
+	for (int i = 0; i < 100; i++)
+		close(sockets[i]);
 	return 0;
 }
 
