@@ -35,7 +35,10 @@ char **__uk_envp;
  * musl makes each thread's TLS block as a copy of the program's TLS segment,
  * which it finds in the program headers (__init_tls()). There are none here,
  * so make that one, with a copy of the segment that wasm-ld's function fills
- * in. The kernel left room for it in auxv.
+ * in. The kernel left room for it in auxv. It is aligned as the segment has
+ * to be, which may be to more than a page: musl puts the main thread's block
+ * where the copy is relative to that alignment, and the pass assumes it to be
+ * at its start.
  */
 static void describe_tls(size_t *auxv)
 {
@@ -46,9 +49,11 @@ static void describe_tls(size_t *auxv)
 
 	if (!size)
 		return;
-	image = kw_sys_mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	image = kw_sys_mmap(0, size + align - 1, PROT_READ | PROT_WRITE,
+			    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (image < 0 && image > -4096)
 		__builtin_trap();
+	image = (image + align - 1) & -align;
 	/* __tls_base is at this offset from the thread pointer (rekernel's wasm_pic pass). */
 	kw_uk_tls_set(image - ((GAP_ABOVE_TP + align - 1) & -align));
 	__wasm_init_tls((void *)image);

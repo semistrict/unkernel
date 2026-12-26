@@ -52,6 +52,13 @@ static int status_of(pid_t pid)
 static int global_data = 0x12345678;
 static int global_bss[1024];
 static _Thread_local int tls_var = 77;
+/* Aligned to more than a page, and of more than one. */
+#define TLS_WIDE_ALIGN 8192
+static _Thread_local _Alignas(TLS_WIDE_ALIGN) struct {
+	int first;
+	char middle[2 * TLS_WIDE_ALIGN];
+	int last;
+} tls_wide = { .first = 1, .last = 2 };
 static int ctor_ran;
 
 __attribute__((constructor)) static void init_ctor(void)
@@ -73,6 +80,18 @@ static int expect_segv(void (*fn)(void))
 	return 0;
 }
 
+/* That the thread finds its own as linked; it is not afterwards. */
+static int tls_wide_is_new(void)
+{
+	int is_new = !((uintptr_t)&tls_wide % TLS_WIDE_ALIGN) &&
+		     tls_wide.first == 1 && tls_wide.last == 2;
+
+	for (size_t i = 0; i < sizeof(tls_wide.middle); i++)
+		is_new &= !tls_wide.middle[i];
+	memset(&tls_wide, 0xaa, sizeof(tls_wide));
+	return is_new;
+}
+
 /* 1. Virtual address layout, constructors, TLS, brk/malloc, mmap < 4 GiB. */
 static int test_layout(void)
 {
@@ -83,6 +102,7 @@ static int test_layout(void)
 	char *h = malloc(128 * 1024);
 
 	CHECK(ctor_ran == 1 && global_data == 0x12345678 && global_bss[1023] == 0 && tls_var == 77);
+	CHECK(tls_wide_is_new());
 	CHECK(data_va >= 0x00100000UL && data_va < 0x10000000UL);
 	CHECK(stack_va > 0xE0000000UL && stack_va < 0xF0000000UL);
 	CHECK(p != MAP_FAILED && (uintptr_t)p < (1ULL << 32));
@@ -441,6 +461,8 @@ static void *worker_fn(void *arg)
 	int id = (int)(intptr_t)arg;
 	volatile int stack_buf[64];
 
+	if (!tls_wide_is_new())
+		return (void *)(intptr_t)-3;
 	tls_var = 1000 + id;
 	for (int i = 0; i < 64; i++)
 		stack_buf[i] = id * 100 + i;
