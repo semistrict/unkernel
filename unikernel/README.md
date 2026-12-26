@@ -118,7 +118,7 @@ rekernel's toolchain links them with `REKERNEL_LINK_MODE=pic`). `exec`
 and its stack, and the host (`js/core/programs.ts`) instantiates it there, on the
 kernel's memory, function table and `kw_sys_*` exports. A system call is a Wasm
 call. `musl/build-sysroot.sh` with `PIC=1` builds their sysroot, and
-`crt/crt0_pic.c` is where they start.
+`crt/crt0_program.c` is where they start.
 
 - They are processes, with threads, signals, `posix_spawn()` and `execve()`.
   `fork()` and `vfork()` fail with `ENOSYS`, as a Wasm stack cannot be copied,

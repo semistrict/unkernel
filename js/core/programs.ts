@@ -45,7 +45,7 @@ const WASM_DYLINK_MEM_INFO = 1;
 const WASM_DYLINK_IMPORT_INFO = 4;
 const WASM_SYMBOL_BINDING_WEAK = 1;
 
-/** What a program exports: its start code, which is called with a pointer to argc (musl's crt0_pic.c). */
+/** What a program exports: its start code, which is called with a pointer to argc (musl's crt0_program.c). */
 const ENTRY = "_rk_start";
 /** Relocates its data; only a module that has any has it. */
 const RELOCATE = "__wasm_apply_data_relocs";
