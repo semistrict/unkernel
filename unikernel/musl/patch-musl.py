@@ -119,6 +119,19 @@ takes_longs("include/sys/prctl.h", "prctl", "int", "int", 4, space=" ")
 patch("src/internal/syscall.h", "#undef syscall", (
     "#define syscall(...)", "#undef syscall\n#define syscall(...)"))
 
+# What free() gives back to the kernel, malloc() mostly asks for again soon: compilers go through blocks of some
+# 100 KiB all the time. For a program with an address space of its own, that is a fault for each piece of it, and an
+# interrupt of every CPU for each block that goes. So blocks of up to 1 MiB stay in the heap (glibc's do up to 32 MiB).
+patch("src/malloc/oldmalloc/malloc_impl.h", "0x100000", (
+    "#define MMAP_THRESHOLD (0x1c00*SIZE_ALIGN)", "#define MMAP_THRESHOLD 0x100000"), (
+    "#define RECLAIM 163840", "#define RECLAIM 0x100000"))
+# Those above 0x1c00*SIZE_ALIGN are all in the last bin, whatever their size, so malloc() has to look for one that is
+# large enough.
+patch("src/malloc/oldmalloc/malloc.c", "CHUNK_SIZE(c) < n", (
+    "\treturn bin_tab[x/128-4] + 17;", "\tif (x >= 0x1c00) return 63;\n\treturn bin_tab[x/128-4] + 17;"), (
+    "\t\tc = mal.bins[j].head;\n",
+    "\t\tc = mal.bins[j].head;\n\t\twhile (c != BIN_TO_CHUNK(j) && CHUNK_SIZE(c) < n) c = c->next;\n"))
+
 # fork() is a function of the program's, where it is one that unwinds the call stack for it (crt/crt0_fork.c).
 patch("src/process/_Fork.c", "__uk_fork", (
     "pid_t _Fork(void)", "long __uk_fork(void);\n\npid_t _Fork(void)"), (

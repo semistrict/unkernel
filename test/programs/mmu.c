@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -476,6 +477,75 @@ static int test_threads(void)
 	return 0;
 }
 
+/* Blocks of all sizes around those from which malloc() takes them from another place, in many threads. */
+static void *use_heap(void *arg)
+{
+	enum { BLOCKS = 24, ROUNDS = 1500 };
+	struct { unsigned char *at; size_t size; } block[BLOCKS] = { 0 };
+	unsigned seed = (unsigned)(intptr_t)arg;
+
+	for (int round = 0; round < ROUNDS; round++) {
+		int i = rand_r(&seed) % BLOCKS, how = rand_r(&seed) % 4;
+		size_t size = 1 + rand_r(&seed) % (64 << rand_r(&seed) % 16), kept = 0;
+		unsigned char *at = block[i].at, mark = (unsigned char)(i + 1);
+
+		if (block[i].size && (at[0] != mark || at[block[i].size / 2] != mark || at[block[i].size - 1] != mark))
+			return "a block changed";
+		if (how == 0) {
+			at = realloc(at, size);
+			kept = block[i].size < size ? block[i].size : size;
+		} else {
+			free(at);
+			at = how == 1 ? calloc(1, size) : malloc(size);
+		}
+		if (!at)
+			return "no memory";
+		for (size_t n = 0; how == 1 && n < size; n++)
+			if (at[n])
+				return "calloc() gave memory that was not zero";
+		if (kept && (at[0] != mark || at[kept - 1] != mark))
+			return "realloc() lost what was there";
+		memset(at, mark, size);
+		block[i].at = at;
+		block[i].size = size;
+	}
+	for (int i = 0; i < BLOCKS; i++)
+		free(block[i].at);
+	return NULL;
+}
+
+static int test_heap(void)
+{
+	enum { THREADS = 4, LARGE = 600 << 10 };
+	pthread_t threads[THREADS];
+	struct rusage first, last;
+	void *problem;
+
+	for (int i = 0; i < THREADS; i++)
+		CHECK(!pthread_create(&threads[i], NULL, use_heap, (void *)(intptr_t)(i + 1)));
+	for (int i = 0; i < THREADS; i++) {
+		CHECK(!pthread_join(threads[i], &problem));
+		if (problem)
+			return fail("%s", (const char *)problem);
+	}
+
+	/* What is freed is there for the next malloc(), without a fault for each piece of it. */
+	for (int round = 0; round < 50; round++) {
+		volatile char *large = malloc(LARGE);
+
+		CHECK(large);
+		for (size_t n = 0; n < LARGE; n += 1024)
+			large[n] = (char)round;
+		free((void *)large);
+		if (!round)
+			getrusage(RUSAGE_SELF, &first);
+	}
+	getrusage(RUSAGE_SELF, &last);
+	if (last.ru_minflt - first.ru_minflt > 10)
+		return fail("%ld faults for the same block again", last.ru_minflt - first.ru_minflt);
+	return 0;
+}
+
 /* 10. Multi-generation fork() + orphan outliving parent. */
 static int test_generations_and_orphan(void)
 {
@@ -902,6 +972,7 @@ static const struct test tests[] = {
 	{ "signals_and_longjmp", test_signals_and_longjmp },
 	{ "restart_then_trap", test_restart_then_trap },
 	{ "threads", test_threads },
+	{ "heap", test_heap },
 	{ "generations_and_orphan", test_generations_and_orphan },
 	{ "smp_fork", test_smp_fork },
 	{ "pthread_fork", test_pthread_fork },
