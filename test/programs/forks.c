@@ -22,7 +22,16 @@
 #include <unistd.h>
 #include <vfork_call.h>
 
-#define SELF "/bin/forks"
+/* Where the program is, for exec. */
+static const char *self;
+
+/* Built for a mode in which each process has addresses of its own. Otherwise all share the kernel's, and take turns
+ * at them (arch/wasm/kernel/uk_fork.c). */
+#ifdef OWN_ADDRESSES
+enum { own_addresses = 1 };
+#else
+enum { own_addresses = 0 };
+#endif
 
 static char why[256];
 
@@ -302,7 +311,7 @@ static int test_exec(void)
 	if (!pid) {
 		dup2(p[1], 1);
 		close(p[0]), close(p[1]);
-		execl(SELF, "forks", "hello", "from the child", NULL);
+		execl(self, "forks", "hello", "from the child", NULL);
 		_exit(95);
 	}
 	close(p[1]);
@@ -331,7 +340,7 @@ static int test_exec(void)
 		_exit(3);
 	CHECK(status_of(pid) == 3 << 8);
 	/* And what does not copy anything still works in such a program. */
-	CHECK(!posix_spawn(&pid, SELF, NULL, NULL, (char *[]){ "forks", "exit", "4", NULL }, environ));
+	CHECK(!posix_spawn(&pid, self, NULL, NULL, (char *[]){ "forks", "exit", "4", NULL }, environ));
 	CHECK(status_of(pid) == 4 << 8);
 	return 0;
 }
@@ -435,7 +444,7 @@ static __attribute__((noinline)) pid_t fork_below(void)
 static void exec_fork(int sig)
 {
 	(void)sig;
-	execl(SELF, "forks", "fork", NULL);
+	execl(self, "forks", "fork", NULL);
 	_exit(94);
 }
 
@@ -545,7 +554,11 @@ static void *add(void *arg)
 
 static void *fork_in_thread(void *arg)
 {
-	*(int *)arg = fork() == -1 ? errno : 0;
+	pid_t pid = fork();
+
+	if (!pid)
+		_exit(0);
+	*(int *)arg = pid < 0 ? errno : failed(pid);
 	return NULL;
 }
 
@@ -570,9 +583,9 @@ static int test_threads(void)
 	for (int i = 0; i < 4; i++)
 		CHECK(!pthread_join(t[i], NULL));
 	CHECK(n == 400 && !failed(pid));
-	/* Not from another thread: its call stack begins in the kernel. */
+	/* Where they take turns, not from another thread, whose return would be to the kernel. */
 	CHECK(!pthread_create(&t[0], NULL, fork_in_thread, &error) && !pthread_join(t[0], NULL));
-	CHECK(error == ENOSYS);
+	CHECK(error == (own_addresses ? 0 : ENOSYS));
 	return 0;
 }
 
@@ -583,10 +596,33 @@ static int wait_for_go(void *arg)
 	return read(*(int *)arg, &c, 1) == 1 ? 0 : 1;
 }
 
+/* Its function returns in two processes. */
+static int fork_in_child(void *arg)
+{
+	pid_t pid = fork();
+
+	(void)arg;
+	if (pid < 0)
+		return errno;
+	return pid ? WEXITSTATUS(status_of(pid)) + 1 : 3;
+}
+
+static void *vfork_in_thread(void *arg)
+{
+	for (int i = 0; i < 20; i++) {
+		pid_t pid = vfork_call(fork_in_child, NULL);
+
+		if (pid < 0 || WEXITSTATUS(status_of(pid)) != 4)
+			*(int *)arg = 1;
+	}
+	return NULL;
+}
+
 /* A vfork() child runs in its parent's memory, while a fork() of that has its turns. */
 static int test_vfork_call(void)
 {
-	int p[2];
+	pthread_t t[3];
+	int p[2], wrong = 0;
 
 	CHECK(!pipe(p));
 	pid_t pid = fork();
@@ -602,6 +638,19 @@ static int test_vfork_call(void)
 	pid_t child = vfork_call(wait_for_go, &p[0]);
 	CHECK(child > 0 && !failed(child) && !failed(pid) && data == 1);
 	close(p[0]), close(p[1]);
+
+	/* It can fork() itself where one can from a thread, while others do. */
+	if (own_addresses) {
+		for (int i = 0; i < 3; i++)
+			CHECK(!pthread_create(&t[i], NULL, vfork_in_thread, &wrong));
+		vfork_in_thread(&wrong);
+		for (int i = 0; i < 3; i++)
+			CHECK(!pthread_join(t[i], NULL));
+		CHECK(!wrong);
+	} else {
+		child = vfork_call(fork_in_child, NULL);
+		CHECK(child > 0 && WEXITSTATUS(status_of(child)) == ENOSYS);
+	}
 	return 0;
 }
 
@@ -632,7 +681,7 @@ static int test_unmap(void)
 		CHECK(a[i] == 'a');
 	munmap(b, SIZE);
 	char *d = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	CHECK(d != MAP_FAILED && d != b);
+	CHECK(d != MAP_FAILED && (own_addresses || d != b));
 	memset(d, 'd', SIZE);
 	CHECK(write(q[1], "2", 1) == 1 && !failed(pid));
 	munmap(a, SIZE), munmap(d, SIZE);
@@ -654,15 +703,22 @@ static int test_crash(void)
 	return 0;
 }
 
+/* Free pages, with those that each CPU keeps at hand, more and more of them the more it uses. */
 static long pages_free(void)
 {
-	return sysconf(_SC_AVPHYS_PAGES);
+	long pages = sysconf(_SC_AVPHYS_PAGES), count;
+	char line[128];
+	FILE *f = fopen("/proc/zoneinfo", "r");
+
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f))
+		if (sscanf(line, " count: %ld", &count) == 1)
+			pages += count;
+	fclose(f);
+	return pages;
 }
 
-/*
- * The most memory that was free while 200 children came and went: the kernel
- * frees what a dead one had a little later.
- */
 static long free_after_children(void)
 {
 	long most = 0;
@@ -674,37 +730,39 @@ static long free_after_children(void)
 			return -1;
 		if (!pid) {
 			if (i % 2)
-				execl(SELF, "forks", "exit", "0", NULL);
+				execl(self, "forks", "exit", "0", NULL);
 			_exit(0);
 		}
 		if (failed(pid))
 			return -1;
-		if (i >= 100 && pages_free() > most)
-			most = pages_free();
+	}
+	/* The pages of a child that has ended are free a little later (RCU). */
+	for (int i = 0; i < 20; i++) {
+		long now = pages_free();
+
+		if (now > most)
+			most = now;
+		usleep(5000);
 	}
 	return most;
 }
 
-/* Memory comes back. */
+/* Memory comes back: 600 children cost nothing, once every CPU has its fill of the kernel's caches. */
 static int test_leaks(void)
 {
-	long before = free_after_children(), after = 0;
+	enum { AT_ONCE = 3, ROUNDS = 16 };
+	long left[ROUNDS], lost = 0;
 
-	CHECK(before > 0);
-	for (int i = 0; i < 3; i++) {
-		after = free_after_children();
-		CHECK(after > 0);
+	for (int i = 0; i < ROUNDS; i++) {
+		left[i] = free_after_children();
+		CHECK(left[i] > 0);
+		if (i < AT_ONCE)
+			continue;
+		lost = left[i - AT_ONCE] - left[i];
+		if (lost <= 300)
+			return 0;
 	}
-	/* On SMP, dead children's mm/task_struct pages drain asynchronously via RCU. */
-	for (int k = 0; k < 20 && before - after > 300; k++) {
-		usleep(10000);
-		long cur = pages_free();
-		if (cur > after)
-			after = cur;
-	}
-	if (before - after > 300)
-		return fail("%ld pages are gone after 600 children", before - after);
-	return 0;
+	return fail("%ld pages are gone after each 600 children", lost);
 }
 
 static const struct {
@@ -754,7 +812,7 @@ static void measure(const char *what, int n, int exec)
 		pid_t pid = fork();
 		if (!pid) {
 			if (exec)
-				execl(SELF, "forks", "exit", "0", NULL);
+				execl(self, "forks", "exit", "0", NULL);
 			_exit(0);
 		}
 		status_of(pid);
@@ -769,7 +827,7 @@ static int bench(void)
 	double t = now();
 	for (int i = 0; i < 200; i++) {
 		pid_t pid;
-		posix_spawn(&pid, SELF, NULL, NULL, (char *[]){ "forks", "exit", "0", NULL }, environ);
+		posix_spawn(&pid, self, NULL, NULL, (char *[]){ "forks", "exit", "0", NULL }, environ);
 		status_of(pid);
 	}
 	printf("posix_spawn, exit, wait: %.0f us\n", (now() - t) / 200 * 1e6);
@@ -784,6 +842,7 @@ int main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "suite";
 
+	self = "/proc/self/exe";
 	if (!strcmp(mode, "hello"))
 		return printf("hello %s\n", argv[2]) < 0;
 	if (!strcmp(mode, "exit"))

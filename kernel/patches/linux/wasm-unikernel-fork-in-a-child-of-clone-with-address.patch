@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 12:20:05 +0200
+Subject: [PATCH] wasm: unikernel: fork() in a child of clone() with addresses
+ of its own
+
+A program with an address space of its own may fork() from any of its threads,
+but not from a child that clone(CLONE_VM) or vfork_call() made. Its start in
+the program can be unwound to as well as a thread's (crt0_fork.c), so allow it.
+What matters is only whether the free part of the program's stack is really
+free: not to a task on a stack that its creator gave it, which may be a part
+of that one (posix_spawn()). Name the flag after that.
+---
+ arch/wasm/include/asm/processor.h |  2 +-
+ arch/wasm/kernel/unikernel.c      | 24 +++++++++++-------------
+ 2 files changed, 12 insertions(+), 14 deletions(-)
+
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -77,7 +77,7 @@ struct thread_struct {
+ 	unsigned long uk_usp;	/* MMU program's user virtual __stack_pointer */
+ 	unsigned long uk_in_user; /* runs its program's code, not the kernel's (uk_leave_kernel()) */
+ 	int uk_mmu_fork_cpu;	/* target CPU for uk_mmu_fork(), or -1 */
+-	u8 uk_is_pthread;	/* CLONE_THREAD thread (or forked from one) */
++	u8 uk_on_given_stack;	/* from clone(CLONE_VM), or forked by a task on one */
+ 	u8 uk_shares_memory;	/* its process has the memory of the one that made it */
+ 	unsigned long uk_sp;	/* the program's stack at its last entry to the kernel */
+ 	struct uk_signal_frame *uk_frame; /* a handler to run on the way out of it */
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -2066,10 +2066,8 @@ static int uk_thread_entry(void *p)
+ 		(ctx->flags & CLONE_CHILD_CLEARTID) ? (int __user *)ctx->ctid : NULL;
+ 	is_thread = ctx->flags & CLONE_THREAD;
+ 	current->thread.uk_mmu_fork_cpu = -1;
+-	if (is_thread)
+-		current->thread.uk_is_pthread = 1;
+-	else if (ctx->flags & CLONE_VM)
+-		current->thread.uk_is_pthread = 0;
++	if (ctx->flags & CLONE_VM)
++		current->thread.uk_on_given_stack = 1;
+ 
+ 	if (prog && prog->mmu) {
+ 		unsigned long fn_idx = (unsigned long)ctx->fn;
+@@ -2553,7 +2551,7 @@ static void uk_reset_thread(void)
+ 	current->thread.uk_stack_size = 0;
+ 	current->thread.uk_clear_child_tid = NULL;
+ 	current->thread.uk_in_handler = 0;
+-	current->thread.uk_is_pthread = 0;
++	current->thread.uk_on_given_stack = 0;
+ 	current->thread.uk_shares_memory = 0;
+ 	current->thread.uk_mmu_fork_cpu = -1;
+ }
+@@ -2620,10 +2618,11 @@ long __uk_kstack_preempt(void)
+ 
+ /*
+  * May the caller fork()? Its call stack is unwound for that to the start of
+- * the program and wound up again, in the child too, so nothing of the kernel
+- * may be in it: not a signal handler's caller, nor that of a thread or of a
+- * vfork() child, which have other stacks. Returns the lowest address of the
+- * stack, below which all to the caller's stack pointer is free.
++ * the program, or of the task in it, and wound up again, in the child too, so
++ * nothing of the kernel may be in it: not a signal handler's caller. Nor may
++ * the task be another one than the program's first where the child gets no
++ * addresses of its own. Returns the lowest address of the program's stack, if
++ * all from there to the caller's stack pointer is free, or 0.
+  */
+ long __uk_kstack_fork_stack(void)
+ {
+@@ -2632,11 +2631,10 @@ long __uk_kstack_fork_stack(void)
+ 
+ 	if (!prog || current->thread.uk_in_handler)
+ 		return -ENOSYS;
+-	if (!current->thread.uk_is_pthread && sp - prog->stack < prog->stack_size)
++	/* The stack that a clone() gives may be in its caller's (posix_spawn()). */
++	if (!current->thread.uk_on_given_stack && sp - prog->stack < prog->stack_size)
+ 		return prog->stack;
+-	if (prog->mmu && current->thread.uk_is_pthread)
+-		return 0;
+-	return -ENOSYS;
++	return prog->mmu ? 0 : -ENOSYS;
+ }
+ 
+ long __section(".text.__uk_kstack_execve")

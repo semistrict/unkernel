@@ -36,7 +36,7 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 		va_end(ap);
 	}
 
-	if ((flags & CLONE_THREAD) && func && stack && __uk_clone_fork_wrap)
+	if (func && stack && __uk_clone_fork_wrap)
 		return __uk_clone_fork_wrap(func, stack, flags, arg, ptid, tls, ctid);
 	return (int)kw_uk_clone(func, stack, flags, arg, ptid, tls, ctid);
 }

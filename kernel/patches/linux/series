@@ -111,3 +111,4 @@ sched-the-load-balancer-leaves-the-kernel-s-threads-.patch
 wasm-unikernel-tell-the-host-of-ranges-of-pages-not-.patch
 wasm-unikernel-programs-in-windows-of-the-host-s-add.patch
 wasm-unikernel-larger-alignment-for-programs-in-addr.patch
+wasm-unikernel-fork-in-a-child-of-clone-with-address.patch

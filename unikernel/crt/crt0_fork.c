@@ -17,7 +17,9 @@
  * locals are at its far end, which is free.
  */
 
+#define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,6 +35,9 @@ ASYNCIFY("start_unwind") extern void asyncify_start_unwind(struct call_stack *to
 ASYNCIFY("stop_unwind") extern void asyncify_stop_unwind(void);
 ASYNCIFY("start_rewind") extern void asyncify_start_rewind(struct call_stack *from);
 ASYNCIFY("stop_rewind") extern void asyncify_stop_rewind(void);
+/* Of the running task, whatever others of the process do. */
+ASYNCIFY("get_state") extern int asyncify_get_state(void);
+enum { RUNNING, UNWINDING, REWINDING };
 
 extern long kw_uk_fork_stack(void);
 extern long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
@@ -65,8 +70,6 @@ static volatile int fork_lock;
 static volatile bool ever_threaded;
 static void *fork_owner_sp;
 static struct call_stack saved;
-static bool unwinding;
-static bool rewinding;
 static long pid;
 
 static int resume(void *);
@@ -106,8 +109,6 @@ static inline void prefault_unwind_buf(bool for_write)
 		saved.pos = saved.pos;
 		saved.end = saved.end;
 		fork_owner_sp = fork_owner_sp;
-		unwinding = unwinding;
-		rewinding = rewinding;
 		pid = pid;
 	} else {
 		size_t used = 0;
@@ -119,10 +120,9 @@ static inline void prefault_unwind_buf(bool for_write)
 			(void)p[off];
 		if (used > 0)
 			(void)p[used - 1];
-		/* Rewind decrements saved.pos in memory and reads fork_owner_sp/rewinding/pid. */
+		/* Rewind decrements saved.pos in memory and reads fork_owner_sp/pid. */
 		saved.pos = saved.pos;
 		(void)*(volatile void *const *)&fork_owner_sp;
-		(void)*(const volatile bool *)&rewinding;
 		(void)*(const volatile long *)&pid;
 		(void)*(volatile unsigned char *const *)&fork_unwind_buf;
 		(void)*(const volatile size_t *)&fork_unwind_len;
@@ -134,7 +134,6 @@ static inline void prefault_unwind_buf(bool for_write)
 static inline void clone_program(void)
 {
 	asyncify_stop_unwind();
-	unwinding = false;
 	pid = kw_uk_clone(resume, stack_pointer(), SIGCHLD, NULL, NULL, NULL, NULL);
 }
 
@@ -143,7 +142,6 @@ static inline __attribute__((always_inline)) void go_on(void)
 	for (;;) {
 		if (pid != 0)
 			prefault_unwind_buf(false);
-		rewinding = true;
 		asyncify_start_rewind(&saved);
 		__uk_run_program(NULL);
 		clone_program();
@@ -169,27 +167,32 @@ long _rk_start(long *sp)
 	return 0;
 }
 
+/* The function of @tctx returned: because it ended, or unwound to its caller here? */
+static inline __attribute__((always_inline)) bool clone_thread(struct thread_ctx *tctx)
+{
+	if (asyncify_get_state() != UNWINDING)
+		return false;
+	asyncify_stop_unwind();
+	pid = kw_uk_clone(thread_resume, stack_pointer(), SIGCHLD, tctx, NULL, NULL, NULL);
+	return true;
+}
+
 static inline __attribute__((always_inline)) int thread_go_on(struct thread_ctx *tctx)
 {
 	int (*fn)(void *) = tctx->fn;
 	void *arg = tctx->arg;
 	int r;
 
-	for (;;) {
+	do {
 		if (pid != 0)
 			prefault_unwind_buf(false);
-		rewinding = true;
 		asyncify_start_rewind(&saved);
 		r = fn(arg);
-		if (!unwinding)
-			return r;
-		asyncify_stop_unwind();
-		unwinding = false;
-		pid = kw_uk_clone(thread_resume, stack_pointer(), SIGCHLD, tctx, NULL, NULL, NULL);
-	}
+	} while (clone_thread(tctx));
+	return r;
 }
 
-/* The child begins here (pthread fork). */
+/* The child begins here (fork in a thread, or in a child of clone()). */
 static int thread_resume(void *p)
 {
 	ever_threaded = false;
@@ -197,31 +200,25 @@ static int thread_resume(void *p)
 	return thread_go_on((struct thread_ctx *)p);
 }
 
-/* Entry trampoline for CLONE_THREAD threads so pthreads can call fork(). */
+/* Where what clone() starts begins, so that it can call fork(). */
 static int thread_start(void *p)
 {
 	struct thread_ctx *tctx = (struct thread_ctx *)p;
-	int (*fn)(void *) = tctx->fn;
-	void *arg = tctx->arg;
-	int r;
+	int r = tctx->fn(tctx->arg);
 
-	r = fn(arg);
-	if (!unwinding)
-		return r;
-	asyncify_stop_unwind();
-	unwinding = false;
-	pid = kw_uk_clone(thread_resume, stack_pointer(), SIGCHLD, tctx, NULL, NULL, NULL);
-	return thread_go_on(tctx);
+	return clone_thread(tctx) ? thread_go_on(tctx) : r;
 }
 
-/* Called from musl's __clone() (weak hook) for CLONE_THREAD threads. */
+/* Called from musl's __clone() (weak hook) for all that has a function. */
 int __uk_clone_fork_wrap(int (*fn)(void *), void *stack, int flags, void *arg,
 			 int *ptid, void *tls, int *ctid)
 {
 	unsigned long top = ((unsigned long)stack - sizeof(struct thread_ctx)) & ~15UL;
 	struct thread_ctx *tctx = (struct thread_ctx *)top;
 
-	ever_threaded = true;
+	/* A vfork() child runs instead of its caller. */
+	if ((flags & CLONE_VM) && !(flags & CLONE_VFORK))
+		ever_threaded = true;
 	tctx->fn = fn;
 	tctx->arg = arg;
 	return (int)kw_uk_clone(thread_start, (void *)top, flags, tctx, ptid, tls, ctid);
@@ -233,7 +230,7 @@ long __uk_fork(void)
 	void *sp = stack_pointer();
 	long ok;
 
-	if (rewinding && sp == fork_owner_sp) {
+	if (asyncify_get_state() == REWINDING && sp == fork_owner_sp) {
 		long ret = pid;
 		void *buf = fork_unwind_mapped ? fork_unwind_buf : NULL;
 		size_t len = fork_unwind_len;
@@ -242,7 +239,6 @@ long __uk_fork(void)
 		fork_unwind_buf = NULL;
 		fork_unwind_len = 0;
 		fork_unwind_mapped = false;
-		rewinding = false;
 		fork_owner_sp = NULL;
 		__sync_lock_release(&fork_lock);
 		if (buf)
@@ -279,7 +275,6 @@ long __uk_fork(void)
 		saved.end = (char *)fork_unwind_buf + FORK_UNWIND_BYTES;
 	}
 	fork_owner_sp = sp;
-	unwinding = true;
 	asyncify_start_unwind(&saved);
 	return 0;
 }
