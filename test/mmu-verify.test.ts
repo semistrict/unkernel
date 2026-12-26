@@ -550,6 +550,10 @@ describe("MMU load-time verifier: Attack Class 6 — indirect call isolation", (
 		}), /forbidden table import/);
 	});
 
+	it("says how large table 0 is, which has the functions at its end", () => {
+		assert.equal(verifyMmuModule(buildMmuModule({ tableLimits: { min: 18, max: 18 } })).tableSize, 18);
+	});
+
 	it("rejects unbounded or resizable table 0", () => {
 		assertRejected(buildMmuModule({ tableLimits: { min: 4 } }), /table 0 must have a maximum bound/);
 		assertRejected(buildMmuModule({ tableLimits: { min: 4, max: 8 } }), /table 0 limits must be fixed/);

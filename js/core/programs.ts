@@ -104,6 +104,8 @@ export interface DylinkInfo {
 	memAlign: number;
 	tableSize: number;
 	tableAlign: number;
+	/** Where its functions are in its table, if that is private (the software MMU): the last ones, after what is no function. */
+	privateTableBase?: number;
 	/** Symbols that may be missing: their address is null then (`extern ... __attribute__((weak))`). */
 	weak: Set<string>;
 }
@@ -644,6 +646,7 @@ export class ProgramHost {
 		try {
 			const bytes = program.bytes!;
 			const mmu = hasMmuSection(bytes);
+			let privateTableSize = 0;
 			if (!mmu && this.#opts.requireMmu) {
 				throw new Error("MMU isolation is required (missing rekernel.mmu section)");
 			}
@@ -652,12 +655,13 @@ export class ProgramHost {
 					throw new Error("kernel does not support MMU ABI v2 (missing kw_uk_mmu_fault_pfn)");
 				}
 				// Verify untrusted MMU guest binary BEFORE passing bytes to WebAssembly.compile().
-				verifyMmuModule(bytes);
+				privateTableSize = verifyMmuModule(bytes).tableSize;
 			}
 			const module = await WebAssembly.compile(bytes);
 			const section = WebAssembly.Module.customSections(module, "dylink.0")[0];
 			const layout = section && parseDylink(new Uint8Array(section));
 			if (!layout) throw new Error("it is not position-independent");
+			if (mmu) layout.privateTableBase = privateTableSize - layout.tableSize;
 			const mmuSecs = WebAssembly.Module.customSections(module, MMU_SECTION);
 			if ((mmuSecs.length > 0) !== mmu) {
 				throw new Error("inconsistent rekernel.mmu custom section");
@@ -748,7 +752,7 @@ export class ProgramHost {
 		const start = this.#slots!.alloc(5, 1);
 		if (start === undefined) throw new RangeError("the function table is full");
 		running.slots = { start, count: 5 };
-		const tableBase = BigInt(Math.max(program.layout!.tableAlign, 1));
+		const tableBase = BigInt(program.layout!.privateTableBase!);
 		const instance = new WebAssembly.Instance(program.module!, {
 			...program.missing,
 			env: {

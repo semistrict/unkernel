@@ -107,6 +107,8 @@ export interface MmuVerifyResult {
 	dylink: DylinkInfo;
 	mmuVersion: number;
 	functionCount: number;
+	/** Of its private table; 0 without one. */
+	tableSize: number;
 }
 
 interface FuncType {
@@ -2728,6 +2730,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 	let nDefGlobals = 0;
 	let lastDefGlobalIsZeroMutI64 = false;
 	let nTables = 0;
+	let tableSize = 0;
 	let nTags = 0;
 	let nElemSegs = 0;
 	let nDataSegs = 0;
@@ -2908,6 +2911,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 						throw new MmuVerifyError(`table 0 limits must be fixed and <= ${MAX_TABLE_SIZE}, got ${min}..${max}`);
 					}
 					nTables++;
+					tableSize = Number(max);
 				}
 				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in table section");
 				break;
@@ -3156,5 +3160,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 		dylink,
 		mmuVersion,
 		functionCount: nDefFuncs,
+		tableSize,
 	};
 }
