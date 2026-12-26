@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 13:26:23 +0200
+Subject: [PATCH] wasm: unikernel: no private memory where only the init needs
+ some
+
+Half of the memory, up to 512 MiB, is set aside for the programs that are
+linked to the kernel: what is private to one has to be in one place, which
+the host makes copy-on-write at a fork(). Where all programs have address
+spaces of their own, the init is the only one that is linked to the kernel.
+It takes the little that it needs from the page allocator, as every program
+does on a machine with too little memory for the reservation.
+---
+ arch/wasm/kernel/setup.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -54,6 +54,16 @@ __visible unsigned long wasm_memory_grow(unsigned long delta_pages)
+ 	return __builtin_wasm_memory_grow(0, delta_pages);
+ }
+ 
++#ifdef CONFIG_KW_UNIKERNEL
++/*
++ * Defined in an image that has no program linked to the kernel but its init.
++ * That needs no memory set aside for it, unlike programs whose private memory
++ * must be in one place for the host to make it copy-on-write at a fork(). All
++ * others have address spaces of their own.
++ */
++extern const char kw_uk_only_init[] __weak;
++#endif
++
+ void __init setup_arch(char **cmdline_p)
+ {
+ 	unsigned long kernel_end = PAGE_ALIGN(__pa(_end));
+@@ -87,7 +97,7 @@ void __init setup_arch(char **cmdline_p)
+ 		memblock_reserve(wasm_init_flag(), sizeof(u32));
+ #endif
+ #ifdef CONFIG_KW_UNIKERNEL
+-	{
++	if (!kw_uk_only_init) {
+ 		extern unsigned long kw_uk_cow_heap_start, kw_uk_cow_heap_end;
+ 		unsigned long cow_floor = kernel_end;
+ #ifdef CONFIG_SMP
