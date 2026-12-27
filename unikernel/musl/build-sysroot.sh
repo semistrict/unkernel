@@ -57,7 +57,7 @@ clang_include="$("$clang" -print-resource-dir)/include"
 )
 
 # The first functions of programs, and what libc.a has besides musl: what those in files share, the
-# adapters between the forms of main() and the throw of longjmp().
+# adapters between the forms of main(), what fork() is for who does without, and the throw of longjmp().
 cp "$uk/include/kw_unikernel.h" "$uk/include/vfork_call.h" "$SYSROOT/include/"
 crt_cc() {
 	"$clang" "${target[@]}" -O2 "${features[@]}" -nostdinc -isystem "$SYSROOT/include" \
@@ -66,12 +66,12 @@ crt_cc() {
 for crt0 in crt0 crt0_program crt0_fork; do
 	crt_cc "$uk/crt/$crt0.c" "$SYSROOT/lib/$crt0.o"
 done
-for object in run_program main_void main_envp; do
+for object in run_program main_void main_envp no_fork; do
 	crt_cc "$uk/crt/$object.c" "$OBJ/$object.o"
 done
 "$clang" "${target[@]}" "${eh[@]}" -c "$here/src/setjmp/wasm64/wasm_throw_longjmp.S" \
 	-o "$OBJ/wasm_throw_longjmp.o"
-"$ar" rcs "$SYSROOT/lib/libc.a" "$OBJ"/{run_program,main_void,main_envp,wasm_throw_longjmp}.o
+"$ar" rcs "$SYSROOT/lib/libc.a" "$OBJ"/{run_program,main_void,main_envp,no_fork,wasm_throw_longjmp}.o
 
 # compiler-rt: the 128-bit helpers of printf() and libm.
 if [ -n "${ZIG:-}" ]; then

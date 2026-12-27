@@ -129,6 +129,8 @@ program otherwise. `crt/crt0_program.c` is where programs start, and
   `vfork_call()`. A Wasm stack cannot be copied, nor returned to twice, so the
   toolchain gives the functions that `fork()` may be behind a second version:
   the call stack is unwound into memory, and wound up again in both processes.
+  A large program that only names `fork()` is much smaller if it is linked with
+  `-Wl,--wrap=fork`: then it fails with `ENOSYS` (`crt/no_fork.c`).
   `vfork()` fails with `ENOSYS`. `vfork_call()` (`<vfork_call.h>`) runs a
   function as the child of a `vfork()` instead, for what `posix_spawn()` cannot
   express.
