@@ -369,6 +369,33 @@ describe("MMU load-time verifier: Attack Class 4 — cross-page OOB & chunk-clam
 		}), /PB offset 14\+4 exceeds span 16/);
 	});
 
+	it("knows of a kept address what all ways to a place say of it: the fewest bytes, and no writing if one may only read", () => {
+		// 1..3: i32, 4: pb, 5: flag
+		const targetLocals: [number, number][] = [[3, VAL_I32], [1, VAL_I64], [1, VAL_I32]];
+		const init = (write: boolean, span: number) => emitValidPbInit(0, 1, 2, 3, 4, write, span);
+		const flag = [0x20, 0, 0xa7, 0x21, 5];
+		const load = (at: number) => [0x20, 4, 0x50, 0x04, 0x40, 0x05, 0x20, 4, 0x28, ...memarg(2, 0, at), 0x1a, 0x0b];
+		const store = [0x20, 4, 0x50, 0x04, 0x40, 0x05, 0x20, 4, 0x41, 7, 0x36, ...memarg(2, 0, 0), 0x0b];
+		type Kept = [write: boolean, span: number];
+		const ways: ((a: Kept, b: Kept, use: number[]) => number[])[] = [
+			// Two branches, a loop, and a loop in a loop
+			(a, b, use) => [...flag, 0x20, 5, 0x04, 0x40, ...init(...a), 0x05, ...init(...b), 0x0b, ...use],
+			(a, b, use) => [...flag, ...init(...a), 0x03, 0x40, ...use, ...init(...b), 0x20, 5, 0x0d, 0, 0x0b],
+			(a, b, use) => [
+				...flag, ...init(...a), 0x03, 0x40, 0x03, 0x40, ...use, 0x20, 5, 0x0d, 0, 0x0b, ...init(...b), 0x20, 5, 0x0d, 0, 0x0b,
+			],
+		];
+		for (const way of ways) {
+			const module = (a: Kept, b: Kept, use: number[]) => buildMmuModule({ targetLocals, targetCode: [...way(a, b, use), 0x42, 0] });
+			for (const [a, b] of [[[true, 64], [false, 16]], [[false, 16], [true, 64]], [[true, 16], [false, 64]]] as [Kept, Kept][]) {
+				assertAccepted(module(a, b, load(12)));
+				assertRejected(module(a, b, load(16)), /PB offset 16\+4 exceeds span 16/);
+				assertRejected(module(a, b, store), /write through read-only PB/);
+			}
+			assertAccepted(module([true, 64], [true, 16], store));
+		}
+	});
+
 	it("rejects ifClamp hijack (`if (len < chunk) { chunk = 0x10000000; }`) before memory.fill", () => {
 		assertRejected(buildMmuModule({
 			targetLocals: [[1, VAL_I32], [2, VAL_I64]], // 1: p, 2: chunk, 3: len

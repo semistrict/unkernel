@@ -458,23 +458,32 @@ function cloneLocals(locals: LocalSlot[]): LocalSlot[] {
 	return locals.slice();
 }
 
+type Pb = Extract<SymVal, { k: "pb" }>;
+
+/** `a`, but saying no more than `b` does too of the bytes at the address, and of whether they may be written. */
+function weakerPb(a: Pb, b: Pb): Pb {
+	const span = Math.min(a.span, b.span), write = a.write && b.write;
+	return span === a.span && write === a.write ? a : { ...a, span, write };
+}
+
 function mergeLocalVal(a: SymVal, b: SymVal, aVaId: number, bVaId: number): SymVal {
 	if (a === b) return a;
 	// PB + const 0 => PB (0 is always guarded by if (PB == 0) before dereference!)
 	if (a.k === "pb" && b.k === "const" && b.v === 0n) return a;
 	if (b.k === "pb" && a.k === "const" && a.v === 0n) return b;
-	if (a.k === "pb" && b.k === "pb" && a.srcLoc === b.srcLoc && a.write === b.write && a.span === b.span) {
+	if (a.k === "pb" && b.k === "pb" && a.srcLoc === b.srcLoc) {
+		const weaker = weakerPb(a, b);
 		if (a.state === "valid" && b.state === "valid") {
 			const sameSe = a.savedEpochLoc >= 0 && a.savedEpochLoc === b.savedEpochLoc;
 			return {
-				...a,
+				...weaker,
 				savedEpochLoc: sameSe ? a.savedEpochLoc : -1,
 				pbEpochTag: sameSe ? Math.max(a.pbEpochTag, b.pbEpochTag) : 0,
 			};
 		}
 		if (a.savedEpochLoc >= 0 && a.savedEpochLoc === b.savedEpochLoc) {
 			return {
-				...a,
+				...weaker,
 				state: "epoch_pending",
 				pbEpochTag: Math.min(a.pbEpochTag, b.pbEpochTag),
 			};
@@ -1253,15 +1262,10 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					if (cv.k === "const" && cv.v === 0n) continue;
 					const seVal = ev.savedEpochLoc >= 0 ? locals[ev.savedEpochLoc]!.val : undefined;
 					const seOk = ev.savedEpochLoc < 0 || (seVal?.k === "saved_epoch" && seVal.tag <= (cv.k === "pb" ? cv.pbEpochTag : -1));
-					if (
-						cv.k !== "pb" ||
-						cv.state !== "valid" ||
-						cv.write !== ev.write ||
-						cv.span !== ev.span ||
-						cv.savedEpochLoc !== ev.savedEpochLoc ||
-						!seOk
-					) {
-						entry[i] = { val: UNK, vaId: nextVaId++, ver: entry[i]!.ver + 1 };
+					// What the loop leaves there may say less than what it began with: then it begins with that.
+					const kept = cv.k === "pb" && cv.state === "valid" && cv.savedEpochLoc === ev.savedEpochLoc && seOk ? weakerPb(ev, cv) : UNK;
+					if (kept !== ev) {
+						entry[i] = { val: kept, vaId: nextVaId++, ver: entry[i]!.ver + 1 };
 						target.loopBackedgeDegraded = true;
 					}
 				} else if (ev.k === "saved_epoch") {
