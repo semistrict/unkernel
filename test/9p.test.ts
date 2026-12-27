@@ -689,6 +689,7 @@ test("a directory the backend knows by several names: a fid that reached it unde
 	await assert.rejects(c.lopen(other, O_RDONLY), errno(116));
 	await c.lopen(used, O_RDONLY);
 	assert.equal(dec.decode(await c.read(used, 0, 100)), "guest\n");
+	await c.clunk(used);
 	// A rename to another spelling of the same name replaces nothing.
 	const inMoved = (await c.walk(0, ["moved", "secret"])).fid;
 	await c.renameat(0, "moved", 0, "MOVED");
@@ -738,6 +739,7 @@ test("fids moved out of a directory stay good when it is then removed or renamed
 		assert.equal((await c.getattr(f)).size, 5, how);
 		await c.lopen(f, O_RDONLY);
 		assert.equal(dec.decode(await c.read(f, 0, 10)), "data\n");
+		await c.clunk(f);
 		await c.mkdir(sub, "x");
 		assert.ok(statSync(joinPath(dir, "b", `sub-${how}`, "x")).isDirectory());
 	}
