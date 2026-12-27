@@ -47,9 +47,9 @@ describe("native wasm64 programs", { skip, concurrency: true }, () => {
 	]) {
 		for (const { what, command, tests } of [
 			{ what: "run, misbehave and end alone", command: "prog suite", tests: 23 },
-			{ what: "fork()", command: "forks suite", tests: 14 },
+			{ what: "fork()", command: "forks suite", tests: 15 },
 			{ what: "software MMU and CoW fork()", command: `mmu suite ${cpus}`, tests: 17 },
-			{ what: "fork() with addresses of their own", command: "mmu-forks suite", tests: 14 },
+			{ what: "fork() with addresses of their own", command: "mmu-forks suite", tests: 15 },
 			{ what: "interrupts of loops", command: "interrupts suite", tests: 7 },
 		]) {
 			it(`${what} (${name})`, async () => {

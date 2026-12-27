@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 27 Dec 2026 09:27:04 +0200
+Subject: [PATCH] wasm: unikernel: shared memory has folios of up to 2 MiB
+
+Each program that maps shared memory has faults of its own there, and
+each fault costs its host as much for one page as for many. A new
+PostgreSQL connection had 54 of them, which mapped 630 pieces of memory.
+
+A folio is only as large as fits into the memory that is shared, and
+smaller where the machine has little left, as for private memory.
+---
+ arch/wasm/include/asm/pgtable.h |  4 +++-
+ arch/wasm/kernel/uk_mmu.c       | 32 +++++++++++++++++++++++++-------
+ mm/shmem.c                      |  6 ++++--
+ 3 files changed, 32 insertions(+), 10 deletions(-)
+
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -545,7 +545,9 @@ static inline void wrprotect_ptes(struct mm_struct *mm, unsigned long addr, pte_
+ 	for (; nr; nr--, ptep++, addr += PAGE_SIZE)
+ 		ptep_set_wrprotect(mm, addr, ptep);
+ }
+-#define ARCH_SHMEM_ORDERS	GENMASK(get_order(SZ_64K), UK_MMU_SMALLEST_ORDER)
++#define ARCH_SHMEM_ORDERS	GENMASK(get_order(UK_MMU_LARGEST_FOLIO), UK_MMU_SMALLEST_ORDER)
++unsigned long uk_shmem_orders(unsigned long orders);
++#define arch_shmem_orders uk_shmem_orders
+ int uk_wp_copy_order(struct mm_struct *mm);
+ #define arch_wp_copy_order uk_wp_copy_order
+ void uk_clear_flush_ptes_for_copy(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep,
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -226,6 +226,21 @@ void uk_mmu_wrprotect(struct mm_struct *mm)
+ 	uk_mmu_change(mm->context.program, &c);
+ }
+ 
++/*
++ * How many pages may be taken at once that perhaps nobody uses: others may need
++ * them where the machine has little memory left.
++ */
++static unsigned long uk_spare_pages(void)
++{
++	return si_mem_available() / 64;
++}
++
++/* These and all smaller ones, for up to @pages, but always for 64 KiB. */
++static unsigned long uk_orders_up_to(unsigned long pages)
++{
++	return BIT(ilog2(max(pages, SZ_64K >> PAGE_SHIFT)) + 1) - 1;
++}
++
+ /*
+  * Each page that a window lacks or does not let the program write to costs a
+  * fault, and that as much as to copy many pages. So the child of a small program
+@@ -238,16 +253,22 @@ bool uk_copies_at_fork(struct mm_struct *mm)
+ 	unsigned long pages = get_mm_counter(mm, MM_ANONPAGES);
+ 
+ 	return uk_mm_in_window(mm) && atomic_read(&mm->mm_users) == 1 &&
+-	       pages <= UK_MMU_COPIED_AT_FORK >> PAGE_SHIFT && pages <= si_mem_available() / 64;
++	       pages <= UK_MMU_COPIED_AT_FORK >> PAGE_SHIFT && pages <= uk_spare_pages();
+ }
+ 
+ /* Those that share have copies of 64 KiB, where there is memory for such. */
+ int uk_wp_copy_order(struct mm_struct *mm)
+ {
+-	return uk_mm_in_window(mm) && si_mem_available() / 64 >= SZ_64K >> PAGE_SHIFT ?
++	return uk_mm_in_window(mm) && uk_spare_pages() >= SZ_64K >> PAGE_SHIFT ?
+ 	       get_order(SZ_64K) : 0;
+ }
+ 
++/* Each program that uses shared memory has faults of its own there. */
++unsigned long uk_shmem_orders(unsigned long orders)
++{
++	return orders & uk_orders_up_to(uk_spare_pages());
++}
++
+ bool uk_mm_in_window(struct mm_struct *mm)
+ {
+ 	return uk_in_window(mm->context.program);
+@@ -270,13 +291,11 @@ static unsigned int uk_data_order(struct mm_struct *mm, unsigned long addr)
+ /*
+  * A small program should stay small: 64 KiB at a time, and then up to half of
+  * what the program has. But its data is written as it starts, and is there in
+- * as few faults as can be. Where the machine has little memory left, others may
+- * need what this program might never use.
++ * as few faults as can be.
+  */
+ unsigned long uk_anon_orders(struct vm_fault *vmf, unsigned long orders)
+ {
+ 	struct mm_struct *mm = vmf->vma->vm_mm;
+-	const unsigned long least = SZ_64K >> PAGE_SHIFT;
+ 	unsigned long pages;
+ 
+ 	if (!uk_mm_in_window(mm))
+@@ -285,8 +304,7 @@ unsigned long uk_anon_orders(struct vm_fault *vmf, unsigned long orders)
+ 	if (get_order(UK_MMU_LARGEST_FOLIO) == PMD_ORDER && (orders & BIT(PMD_ORDER - 1)))
+ 		orders |= BIT(PMD_ORDER);
+ 	pages = max(get_mm_counter(mm, MM_ANONPAGES) / 2, 1UL << uk_data_order(mm, vmf->address));
+-	pages = clamp(pages, least, max_t(unsigned long, si_mem_available() / 64, least));
+-	return orders & (BIT(ilog2(pages) + 1) - 1);
++	return orders & uk_orders_up_to(min(pages, uk_spare_pages()));
+ }
+ 
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+diff --git a/mm/shmem.c b/mm/shmem.c
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -143,9 +143,11 @@ static unsigned long huge_shmem_orders_inherit __read_mostly;
+ static unsigned long huge_shmem_orders_within_size __read_mostly;
+ static bool shmem_orders_configured __initdata;
+ 
+-#ifndef ARCH_SHMEM_ORDERS
++#ifndef arch_shmem_orders
+ /* Of large folios for shared anonymous memory that is as long, if nobody configures others. */
+ #define ARCH_SHMEM_ORDERS	0
++/* Those of @orders that such memory may have now. */
++#define arch_shmem_orders(orders)	(orders)
+ #endif
+ #endif
+ 
+@@ -2114,7 +2116,7 @@ unsigned long shmem_allowable_huge_orders(struct inode *inode,
+ 				loff_t write_end, bool shmem_huge_force)
+ {
+ 	unsigned long mask = READ_ONCE(huge_shmem_orders_always);
+-	unsigned long within_size_orders = READ_ONCE(huge_shmem_orders_within_size);
++	unsigned long within_size_orders = arch_shmem_orders(READ_ONCE(huge_shmem_orders_within_size));
+ 	vm_flags_t vm_flags = vma ? vma->vm_flags : 0;
+ 	unsigned int global_orders;
+ 

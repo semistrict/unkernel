@@ -10,6 +10,7 @@
 #include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -548,6 +549,67 @@ static int test_threads(void)
 	return 0;
 }
 
+enum { NEIGHBOURS = 64, FORKS = 150 };
+struct neighbours {
+	char pages[NEIGHBOURS][65536];
+	_Atomic int *turn; /* counts through them, fork() after fork() */
+};
+
+static void *write_to_neighbours(void *arg)
+{
+	struct neighbours *n = arg;
+
+	for (int i = 0; i < FORKS * NEIGHBOURS; i++) {
+		while (atomic_load(n->turn) <= i)
+			sched_yield();
+		n->pages[i % NEIGHBOURS][5000] = 1;
+	}
+	return NULL;
+}
+
+/*
+ * After a fork(), two threads are the first to write to the same page, or to one near it: one itself, the other
+ * through the kernel, at times before the first is done. It finds what the kernel wrote.
+ */
+static int test_neighbours(void)
+{
+	struct neighbours *n = mmap(NULL, sizeof(*n), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	_Atomic int *turn = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	uid_t me = getuid();
+	pthread_t t;
+	int p[2], lost = 0;
+	char c;
+
+	CHECK(n != MAP_FAILED && turn != MAP_FAILED && !pipe(p));
+	n->turn = turn;
+	CHECK(!pthread_create(&t, NULL, write_to_neighbours, n));
+	for (int i = 0; i < FORKS * NEIGHBOURS; i += NEIGHBOURS) {
+		for (int k = 0; k < NEIGHBOURS; k++)
+			*(uid_t *)n->pages[k] = *(uid_t *)&n->pages[k][4096] = me + 1;
+		pid_t pid = fork();
+		CHECK(pid >= 0);
+		if (!pid)
+			_exit(read(p[0], &c, 1) != 1);
+		for (int k = 0; k < NEIGHBOURS; k++) {
+			volatile uid_t *id = (uid_t *)&n->pages[k][k % 2 * 4096];
+			uid_t others[2];
+			double until = now() + (i / NEIGHBOURS * 7 + k) % 240 / 4e6; /* up to 60 us */
+
+			CHECK(*id == me + 1); /* it sees the page that the child has, too */
+			atomic_store(turn, i + k + 1);
+			while (now() < until)
+				;
+			CHECK(!getresuid((uid_t *)id, &others[0], &others[1]));
+			lost += *id != me;
+		}
+		CHECK(write(p[1], "g", 1) == 1 && !failed(pid));
+	}
+	CHECK(!pthread_join(t, NULL));
+	close(p[0]), close(p[1]);
+	munmap(n, sizeof(*n)), munmap(turn, 4096);
+	return lost ? fail("lost %d of %d", lost, FORKS * NEIGHBOURS) : 0;
+}
+
 static int wait_for_go(void *arg)
 {
 	char c;
@@ -735,6 +797,7 @@ static const struct test tests[] = {
 	{ "signals", test_signals },
 	{ "shared", test_shared },
 	{ "threads", test_threads },
+	{ "neighbours", test_neighbours },
 	{ "vfork_call", test_vfork_call },
 	{ "unmap", test_unmap },
 	{ "crash", test_crash },
