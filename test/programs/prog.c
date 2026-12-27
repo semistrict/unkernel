@@ -674,7 +674,8 @@ static int dies(char *mode, int sig)
 static int test_faults(void)
 {
 	return dies("unreachable", SIGILL) || dies("wild-pointer", SIGSEGV) || dies("divide", SIGFPE) ||
-	       dies("abort", SIGABRT) || dies("bad-call", SIGSEGV) || dies("thread-fault", SIGSEGV);
+	       dies("abort", SIGABRT) || dies("bad-call", SIGSEGV) || dies("thread-fault", SIGSEGV) ||
+	       dies("stray-longjmp", SIGABRT);
 }
 
 static int test_recursion(void)
@@ -730,7 +731,9 @@ static int test_memory(void)
 	before = free_kib();
 	for (int i = 0; i < 40; i++) {
 		int status = run(buf, sizeof(buf), ARGS("leak"));
-		CHECK(status == 0);
+
+		if (status)
+			return fail("process %d: status %#x", i, status);
 	}
 	/* 40 processes left 8 MiB each. */
 	if (before - free_kib() > 8192)
@@ -807,6 +810,12 @@ static void *fault_thread(void *arg)
 	(void)arg;
 	*(volatile int *)0x7fffffffff0 = 1;
 	return NULL;
+}
+
+/* It returns, and nobody can jump there any more. */
+static __attribute__((noinline)) int set_jump(void)
+{
+	return setjmp(jump);
 }
 
 #pragma clang diagnostic ignored "-Winfinite-recursion"
@@ -951,6 +960,8 @@ int main(int argc, char **argv)
 		for (;;)
 			pause();
 	}
+	if (!strcmp(mode, "stray-longjmp") && !set_jump())
+		longjmp(jump, 1);
 	if (!strcmp(mode, "recurse"))
 		return recurse(0);
 	if (!strcmp(mode, "spin"))

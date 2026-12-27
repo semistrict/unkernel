@@ -30,6 +30,7 @@ const EINVAL = -22;
 const ENOSYS = -38;
 
 const SIGILL = 4;
+const SIGABRT = 6;
 const SIGFPE = 8;
 const SIGSEGV = 11;
 
@@ -184,6 +185,8 @@ export function trapSignal(e: unknown): number | undefined {
 	// The engine's own stack ran out: V8 and JavaScriptCore, and SpiderMonkey.
 	if (e instanceof RangeError && /call stack/i.test(message)) return SIGSEGV;
 	if ((e as Error)?.name === "InternalError" && /recursion/i.test(message)) return SIGSEGV;
+	// Nobody caught it: a longjmp() to a function that has returned.
+	if (e instanceof WebAssembly.Exception) return SIGABRT;
 	return undefined;
 }
 

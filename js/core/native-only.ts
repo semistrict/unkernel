@@ -9,15 +9,10 @@ const none = (): number => -ENOSYS;
 const none64 = (): bigint => BigInt(-ENOSYS);
 
 export const NATIVE_ONLY = {
-	wasm_uk_cow_init: (): number => 0,
-	wasm_uk_fork: none,
-	wasm_uk_cpu_dead: nothing,
-	wasm_uk_cpu_is_dead: (): number => 0,
 	wasm_cpu_kick: nothing,
 
 	wasm_program_yield: nothing,
 	wasm_program_resume: nothing,
-	wasm_program_rethrow: nothing,
 
 	wasm_tcp_init: none,
 	wasm_tcp_connect: none,
@@ -30,15 +25,4 @@ export const NATIVE_ONLY = {
 	wasm_tcp_keepalive: nothing,
 	wasm_tcp_error: (): number => 0,
 	wasm_tcp_wait: none,
-
-	wasm_hnet_claim_port: (): number => -1,
-	wasm_hnet_accept: none,
-	wasm_hnet_recv: none64,
-	wasm_hnet_send: none64,
-	wasm_hnet_poll: none,
-	wasm_hnet_wake: nothing,
-	wasm_hnet_connect: none,
-	wasm_hnet_so_error: none,
-	wasm_hnet_shutdown: none,
-	wasm_hnet_close: none,
 };

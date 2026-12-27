@@ -157,8 +157,15 @@ int kw_w2c_dax_set_disk_size(kw_w2c_vm_t *vm, uint32_t idx, uint64_t disk_size);
 /* Destroy a VM and release its linear memory and fiber stacks. */
 void kw_w2c_destroy(kw_w2c_vm_t *vm);
 
-/* Run the VM on the calling thread until guest poweroff/exit, Wasm trap, or
- * kw_w2c_request_stop(). Returns >= 0 guest exit code, or KW_W2C_ERR_*. */
+/* How many CPUs the VM has, before kw_w2c_run() (default: 1). Each is a thread
+ * of the process. */
+void kw_w2c_set_cpus(kw_w2c_vm_t *vm, uint32_t cpus);
+
+/* Run the VM until guest poweroff/exit, Wasm trap, or kw_w2c_request_stop().
+ * The caller waits; its thread runs nothing of the guest. Returns >= 0 guest
+ * exit code, or KW_W2C_ERR_*, once every CPU has come out of the guest, which
+ * they do at their next call to the host: a program that loops without any
+ * delays it. */
 int kw_w2c_run(kw_w2c_vm_t *vm);
 
 /* Thread-safe Host -> Guest vsock packet delivery (44-byte virtio_vsock_hdr +

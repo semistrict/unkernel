@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 rekernel contributors
-// PID 1 of the pure-wasm64 browser guest (no kwemu), linked into the kernel: mounts the disks, sets
-// up loopback and eth0, puts the tools disk's programs on PATH, and keeps two programs of that disk
+// PID 1 of the pure-wasm64 browser guest (no kwemu), linked into the kernel, which has set up the
+// network: mounts the disks, puts the tools disk's programs on PATH, and keeps two programs of that disk
 // running, as processes of their own (arch/wasm/kernel/uk_exec.c): kwexecd, which runs what the host
 // asks for, and kwjs with the T3 Code server.
 
@@ -19,8 +19,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-
-#include "kw_net_up.h"
 
 extern char **environ;
 
@@ -70,13 +68,12 @@ static void write_file_str(const char *path, const char *content) {
 	}
 }
 
-static void setup_net(void) {
-	(void)kw_net_up();
-
+static void write_config(void) {
 	mkdir("/etc", 0755);
 	mkdir("/etc/t3code", 0755);
 	write_file_str("/etc/t3code/policy.json", "{\"schemaVersion\":1,\"organization\":\"rekernel\",\"limits\":{\"connect\":false,\"telemetry\":false}}\n");
-	write_file_str("/etc/resolv.conf", "nameserver " KW_NET_DNS "\nnameserver 1.1.1.1\n");
+	/* The first is the host's (js/core/net.ts). */
+	write_file_str("/etc/resolv.conf", "nameserver 10.0.2.3\nnameserver 1.1.1.1\n");
 	write_file_str("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n");
 	write_file_str("/etc/passwd", "root:x:0:0:root:/data:/bin/sh\n");
 	write_file_str("/etc/group", "root:x:0:\n");
@@ -136,7 +133,7 @@ int main(void) {
 	(void)symlink("/proc/self/fd/0", "/dev/stdin");
 	(void)symlink("/proc/self/fd/1", "/dev/stdout");
 	(void)symlink("/proc/self/fd/2", "/dev/stderr");
-	setup_net();
+	write_config();
 
 	/* Mount OPFS writable data disk (/dev/wda -> /data), T3 server (/dev/wdb -> /t3),
 	 * pure-wasm64 tools (/dev/wdc -> /opt/w64) */
