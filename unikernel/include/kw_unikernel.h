@@ -28,6 +28,12 @@ long kw_uk_syscall(long nr, long a0, long a1, long a2,
 long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
 		 int *ptid, void *tls, int *ctid);
 
+/*
+ * The time of a clock (CLOCK_MONOTONIC, ...) in ns, or a negative errno: then
+ * SYS_clock_gettime knows more. It has no number for kw_uk_syscall().
+ */
+long kw_sys_clock_ns(long clock);
+
 /* Per-task TLS pointer (equivalent to TPIDR_EL0 on arm64). */
 unsigned long kw_uk_tls_get(void);
 void kw_uk_tls_set(unsigned long tp);

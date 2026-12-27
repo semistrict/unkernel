@@ -124,3 +124,4 @@ wasm-unikernel-programs-can-have-folios-of-2-MiB.patch
 wasm-unikernel-a-program-s-data-takes-fewer-faults.patch
 wasm-unikernel-programs-get-large-folios-sooner.patch
 wasm-unikernel-programs-in-windows-can-map-holes-of-.patch
+wasm-unikernel-programs-have-the-time-in-a-register.patch

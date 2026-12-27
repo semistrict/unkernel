@@ -34,7 +34,7 @@ copy_tree() {
 rm -rf "$MUSL_SRC/arch/wasm64"
 copy_tree "$MUSL_SRC/arch/aarch64" "$MUSL_SRC/arch/wasm64"
 copy_tree "$here/arch/wasm64" "$MUSL_SRC/arch/wasm64"
-for sub in process thread setjmp signal string; do
+for sub in process thread setjmp signal string time; do
 	rm -rf "$MUSL_SRC/src/$sub/wasm64"
 	copy_tree "$here/src/$sub/wasm64" "$MUSL_SRC/src/$sub/wasm64"
 done
