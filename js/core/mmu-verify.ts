@@ -11,7 +11,7 @@
 //      single-page bounds (no cross-page OOB, no >= 4 GiB, no 64-bit wrap,
 //      no CoW write-to-RO bypass, no stale cached PB across kernel/fault/call).
 //   2. Tamper with `env.pt` (memory 1), `env.kw_uk_tls`, or `$g_mmu_epoch`, or
-//      grow linear memory / define extra memories / run active data or `start`.
+//      measure or grow linear memory / define extra memories / run active data or `start`.
 //   3. Escape indirect call isolation (`call_indirect`): table 0 is private,
 //      bounded, never imported/exported, and can ONLY ever hold defined
 //      (verified) module functions — never imported kernel/host functions.
@@ -2061,12 +2061,8 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				pop();
 				break;
 			}
-			case 0x3f: { // memory.size
-				const m = r.uleb32();
-				if (m > 1) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid memory.size ${m}`);
-				push(UNK);
-				break;
-			}
+			case 0x3f: // memory.size: of the machine's, which are not the program's
+				throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden memory.size in MMU guest`);
 			case 0x40: // memory.grow
 				throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden memory.grow in MMU guest`);
 			case 0x41: // i32.const

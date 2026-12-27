@@ -648,7 +648,7 @@ describe("MMU load-time verifier: Attack Class 7 — unauthorized imports, PT/TL
 		}), /forbidden atomic on memory 1/);
 	});
 
-	it("rejects global.set on env.kw_uk_tls and memory.grow", () => {
+	it("rejects global.set on env.kw_uk_tls, memory.size and memory.grow", () => {
 		assertRejected(buildMmuModule({
 			targetCode: [0x42, 0, 0x24, G_TLS, 0x42, 0],
 		}), /forbidden global\.set on env\.kw_uk_tls/);
@@ -656,6 +656,12 @@ describe("MMU load-time verifier: Attack Class 7 — unauthorized imports, PT/TL
 		assertRejected(buildMmuModule({
 			targetCode: [0x42, 1, 0x40, 0, 0x1a, 0x42, 0], // memory.grow 0
 		}), /forbidden memory\.grow/);
+
+		for (const memory of [0, 1]) {
+			assertRejected(buildMmuModule({
+				targetCode: [0x3f, memory, 0x1a, 0x42, 0], // memory.size
+			}), /forbidden memory\.size/);
+		}
 	});
 
 	it("rejects structural violations (extra memory, active data, start, exported memory/epoch, bad exports/version)", () => {
