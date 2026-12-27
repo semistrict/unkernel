@@ -30,6 +30,10 @@ const PAGE_SIZE = 4096;
 const PAGE_MASK = 0xfff;
 const MAX_TABLE_SIZE = 1 << 20; // 1M slots max
 const MAX_LOCALS = 65536;
+/** How many parameters, or results, engines take. */
+const MAX_SIGNATURE = 1000;
+/** How many addresses a `chunk_bound` can be for: a few are enough for every program, and it is searched often. */
+const MAX_CHUNK_ADDRESSES = 32;
 
 const VAL_I32 = 0x7f;
 const VAL_I64 = 0x7e;
@@ -343,9 +347,15 @@ interface ProvenState {
 	vaLt4G: number[];
 	maxSizeK: number[];
 	maxSizeV: number[];
-	staticOffK: number[];
-	staticOffV: number[];
 	pbNz: number[];
+}
+
+/** What is known at a place of a function. */
+interface State {
+	locals: LocalSlot[];
+	proven: ProvenState;
+	/** Changes with every call that may change the page table: translations from before are of no use then. */
+	faultEpoch: number;
 }
 
 function addUniq(arr: number[], v: number): void {
@@ -388,10 +398,13 @@ function cloneProven(p: ProvenState): ProvenState {
 		vaLt4G: p.vaLt4G.length ? p.vaLt4G.slice() : [],
 		maxSizeK: p.maxSizeK.length ? p.maxSizeK.slice() : [],
 		maxSizeV: p.maxSizeV.length ? p.maxSizeV.slice() : [],
-		staticOffK: p.staticOffK.length ? p.staticOffK.slice() : [],
-		staticOffV: p.staticOffV.length ? p.staticOffV.slice() : [],
 		pbNz: p.pbNz.length ? p.pbNz.slice() : [],
 	};
+}
+
+/** How long it takes to copy, or to search it for something. */
+function provenSize(p: ProvenState): number {
+	return p.pfnNzR.length + p.pfnNzW.length + p.vaLt4G.length + p.maxSizeK.length + p.pbNz.length;
 }
 
 function emptyProven(): ProvenState {
@@ -401,13 +414,12 @@ function emptyProven(): ProvenState {
 		vaLt4G: [],
 		maxSizeK: [],
 		maxSizeV: [],
-		staticOffK: [],
-		staticOffV: [],
 		pbNz: [],
 	};
 }
 
-function applyFact(p: ProvenState, fact: Fact, locals: LocalSlot[]): void {
+/** `translated`: the locals that may hold a translated address. */
+function applyFact(p: ProvenState, fact: Fact, locals: LocalSlot[], translated: readonly number[]): void {
 	switch (fact.f) {
 		case "pfn_nz":
 			if (fact.write) addUniq(p.pfnNzW, fact.vaId);
@@ -437,7 +449,7 @@ function applyFact(p: ProvenState, fact: Fact, locals: LocalSlot[]): void {
 		case "epoch_eq": {
 			const sl = locals[fact.savedLoc];
 			if (sl && sl.ver === fact.savedVer && sl.val.k === "saved_epoch" && sl.val.tag === fact.savedTag) {
-				for (let i = 0; i < locals.length; i++) {
+				for (const i of translated) {
 					const ls = locals[i]!;
 					if (ls.val.k === "pb" && ls.val.state === "epoch_pending" && ls.val.savedEpochLoc === fact.savedLoc && sl.val.tag <= ls.val.pbEpochTag) {
 						locals[i] = {
@@ -518,38 +530,48 @@ function mergeLocalVal(a: SymVal, b: SymVal, aVaId: number, bVaId: number): SymV
 	return UNK;
 }
 
+/** How many elements both begin with: most, for what is merged was one state before a branch, and grew since. */
+function commonLength(a: readonly number[], b: readonly number[]): number {
+	const n = Math.min(a.length, b.length);
+	let i = 0;
+	while (i < n && a[i] === b[i]) i++;
+	return i;
+}
+
+/** Finds where in `array` something is, from the place `from` on; or -1. */
+function finder(array: readonly number[], from: number): (v: number) => number {
+	if (array.length - from <= 16) return (v) => array.indexOf(v, from);
+	const places = new Map<number, number>();
+	for (let i = from; i < array.length; i++) places.set(array[i]!, i);
+	return (v) => places.get(v) ?? -1;
+}
+
+/** What is in both. */
+function inBoth(a: readonly number[], b: readonly number[]): number[] {
+	const common = commonLength(a, b);
+	const out = a.slice(0, common), find = finder(b, common);
+	for (let i = common; i < a.length; i++) if (find(a[i]!) >= 0) out.push(a[i]!);
+	return out;
+}
+
 function mergeProven(a: ProvenState, b: ProvenState): ProvenState {
 	const out = emptyProven();
-	if (a.pfnNzR.length && b.pfnNzR.length) {
-		for (let i = 0; i < a.pfnNzR.length; i++) if (hasArr(b.pfnNzR, a.pfnNzR[i]!)) out.pfnNzR.push(a.pfnNzR[i]!);
-	}
-	if (a.pfnNzW.length && b.pfnNzW.length) {
-		for (let i = 0; i < a.pfnNzW.length; i++) if (hasArr(b.pfnNzW, a.pfnNzW[i]!)) out.pfnNzW.push(a.pfnNzW[i]!);
-	}
-	if (a.vaLt4G.length && b.vaLt4G.length) {
-		for (let i = 0; i < a.vaLt4G.length; i++) if (hasArr(b.vaLt4G, a.vaLt4G[i]!)) out.vaLt4G.push(a.vaLt4G[i]!);
-	}
-	if (a.pbNz.length && b.pbNz.length) {
-		for (let i = 0; i < a.pbNz.length; i++) if (hasArr(b.pbNz, a.pbNz[i]!)) out.pbNz.push(a.pbNz[i]!);
-	}
-	if (a.maxSizeK.length && b.maxSizeK.length) {
-		for (let i = 0; i < a.maxSizeK.length; i++) {
-			const k = a.maxSizeK[i]!;
-			const bv = getMap(b.maxSizeK, b.maxSizeV, k);
-			if (bv !== undefined) { out.maxSizeK.push(k); out.maxSizeV.push(Math.min(a.maxSizeV[i]!, bv)); }
-		}
-	}
-	if (a.staticOffK.length && b.staticOffK.length) {
-		for (let i = 0; i < a.staticOffK.length; i++) {
-			const k = a.staticOffK[i]!;
-			const bv = getMap(b.staticOffK, b.staticOffV, k);
-			if (bv === a.staticOffV[i]!) { out.staticOffK.push(k); out.staticOffV.push(bv); }
-		}
+	out.pfnNzR = inBoth(a.pfnNzR, b.pfnNzR);
+	out.pfnNzW = inBoth(a.pfnNzW, b.pfnNzW);
+	out.vaLt4G = inBoth(a.vaLt4G, b.vaLt4G);
+	out.pbNz = inBoth(a.pbNz, b.pbNz);
+	const common = commonLength(a.maxSizeK, b.maxSizeK), find = finder(b.maxSizeK, common);
+	for (let i = 0; i < a.maxSizeK.length; i++) {
+		const j = i < common ? i : find(a.maxSizeK[i]!);
+		if (j < 0) continue;
+		out.maxSizeK.push(a.maxSizeK[i]!);
+		out.maxSizeV.push(Math.min(a.maxSizeV[i]!, b.maxSizeV[j]!));
 	}
 	return out;
 }
 
-function mergeLocalsInPlace(target: LocalSlot[], incoming: LocalSlot[], allocVaId: () => number): void {
+/** `translated`: the locals that may hold a translated address. */
+function mergeLocalsInPlace(target: LocalSlot[], incoming: LocalSlot[], translated: readonly number[], allocVaId: () => number): void {
 	for (let i = 0; i < target.length; i++) {
 		const t = target[i]!;
 		const inc = incoming[i]!;
@@ -563,7 +585,7 @@ function mergeLocalsInPlace(target: LocalSlot[], incoming: LocalSlot[], allocVaI
 	// `epoch_pending`) is guaranteed 0-or-valid at this merge point, while every surviving `saved_epoch`
 	// local S satisfies `runtime_S <= current_epoch`. Sync `pbEpochTag` to `>= S.tag` so legitimate
 	// `if (epoch != S) { PB = 0; S = epoch }` patterns keep `S.tag <= PB.pbEpochTag`.
-	for (let i = 0; i < target.length; i++) {
+	for (const i of translated) {
 		const ls = target[i]!;
 		if (ls.val.k === "pb" && ls.val.state === "valid" && ls.val.savedEpochLoc >= 0) {
 			const sl = target[ls.val.savedEpochLoc]?.val;
@@ -579,16 +601,11 @@ interface CtrlFrame {
 	stackHeight: number;
 	paramCount: number;
 	resultCount: number;
-	/** For `if`: state saved before `then` branch (to enter `else`), plus condition facts. */
-	elseLocals?: LocalSlot[];
-	elseProven?: ProvenState;
-	elseFaultEpoch?: number;
-	elseUnreachable?: boolean;
+	/** For `if`: what is known where its condition is zero, unless that cannot be; and once at `else`. */
+	atElse?: State;
 	hasElse?: boolean;
-	thenUnreachable?: boolean;
-	thenEndLocals?: LocalSlot[];
-	thenEndProven?: ProvenState;
-	thenEndFaultEpoch?: number;
+	/** For `if` with an `else`: what is known at the end of its first branch, if that is reached. */
+	atThenEnd?: State;
 	/** For `if (other < chunk) chunk = other` (min clamp preserves chunk_bound!). */
 	ifClampLocal?: number;
 	ifClampRhsLocal?: number;
@@ -597,11 +614,8 @@ interface CtrlFrame {
 	ifClampLhsVer?: number;
 	ifClampValid?: boolean;
 	ifClampExtra?: { vaIds: number[]; backVaIds: number[] };
-	/** Accumulated branch-to-end states for `block`/`if`/`try`/`try_table`. */
-	endLocals?: LocalSlot[];
-	endProven?: ProvenState;
-	endFaultEpoch?: number;
-	endReachable: boolean;
+	/** What all branches to the end of a `block`/`if`/`try`/`try_table` have in common, if there are any. */
+	atEnd?: State;
 	/** For `loop`: entry bytecode pos and snapshot for 2-pass fixpoint if backedge degrades a PB local. */
 	loopStartPos?: number;
 	loopEntryLocals?: LocalSlot[];
@@ -806,6 +820,8 @@ interface FunctionScan {
 	accessesMemory: boolean;
 	/** Whether it calls an import, or a function from a table. */
 	callsOut: boolean;
+	/** Whether it has a `try` of any kind, so that an exception may land in it. */
+	catches: boolean;
 	/** The defined functions that it calls. */
 	callees: number[];
 }
@@ -828,7 +844,7 @@ function readEpochBump(r: Reader, gMmuEpoch: number): boolean {
 function scanFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): FunctionScan {
 	const funcIdx = ctx.nImpFuncs + fi;
 	const r = new Reader(body);
-	const scan: FunctionScan = { accessesMemory: false, callsOut: false, callees: [] };
+	const scan: FunctionScan = { accessesMemory: false, callsOut: false, catches: false, callees: [] };
 	let opPos = 0;
 	const refuse = (why: string): never => {
 		throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: ${why}`);
@@ -864,10 +880,15 @@ function scanFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): FunctionSca
 				break;
 			case 0x00: case 0x05: case 0x0a: case 0x0b: case 0x0f: case 0x19: case 0x1a: case 0x1b: case 0xd1:
 				break;
-			case 0x02: case 0x03: case 0x04: case 0x06: // block, loop, if, try
+			case 0x06: // try
+				scan.catches = true;
+				readBlockArity(r, ctx.types);
+				break;
+			case 0x02: case 0x03: case 0x04: // block, loop, if
 				readBlockArity(r, ctx.types);
 				break;
 			case 0x1f: { // try_table
+				scan.catches = true;
 				readBlockArity(r, ctx.types);
 				const nc = r.uleb32();
 				for (let i = 0; i < nc; i++) {
@@ -1049,7 +1070,7 @@ function scanFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): FunctionSca
  * Verifies that a function reads and writes memory 0 only at addresses that it has translated, by
  * following what its values are. `scanFunction` has checked its instructions one by one.
  */
-function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
+function verifyFunction(fi: number, body: Uint8Array, catches: boolean, ctx: ModuleCtx): void {
 	const funcIdx = ctx.nImpFuncs + fi;
 	const ft = ctx.types[ctx.defFuncTypes[fi]!]!;
 	const r = new Reader(body);
@@ -1078,12 +1099,28 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 
 	const stack: SymVal[] = [];
 	let proven: ProvenState = emptyProven();
-	/** `vaId` is the constant `address`: so it is below 4 GiB, and its place in its page is known. */
-	const proveStaticAddress = (vaId: number, address: bigint): void => {
-		const pageOff = Number(address & BigInt(PAGE_MASK));
-		addUniq(proven.vaLt4G, vaId);
-		setMap(proven.staticOffK, proven.staticOffV, vaId, pageOff);
-		setMap(proven.maxSizeK, proven.maxSizeV, vaId, PAGE_SIZE - pageOff);
+	/**
+	 * Where in its page each constant address is, by the `vaId` that was made for it, which no other value ever has:
+	 * so this is so wherever a value has that `vaId`, unlike what is in `proven`.
+	 */
+	const constantAddresses = new Map<number, number>();
+	const allocConstantAddress = (address: bigint): number => {
+		const vaId = nextVaId++;
+		constantAddresses.set(vaId, Number(address & BigInt(PAGE_MASK)));
+		return vaId;
+	};
+	const isBelow4G = (vaId: number): boolean => constantAddresses.has(vaId) || hasArr(proven.vaLt4G, vaId);
+	/** How many bytes of its page there are from an address on, as far as that is known. */
+	const bytesInPage = (vaId: number): number => {
+		const pageOff = constantAddresses.get(vaId);
+		return Math.max(pageOff === undefined ? 1 : PAGE_SIZE - pageOff, getMap(proven.maxSizeK, proven.maxSizeV, vaId) ?? 1);
+	};
+	/** The locals that have held a translated address, and so may hold one: few of them, in most functions. */
+	const translated: number[] = [];
+	const isInTranslated = new Uint8Array(nLocals);
+	const setTranslated = (loc: number): void => {
+		if (!isInTranslated[loc]) translated.push(loc);
+		isInTranslated[loc] = 1;
 	};
 	let unreachable = false;
 	let hasSavedEpoch = false;
@@ -1101,7 +1138,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 		stackHeight: 0,
 		paramCount: ft.params.length,
 		resultCount: ft.results.length,
-		endReachable: false,
 		snapshotCount: 0,
 	}];
 
@@ -1122,9 +1158,30 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 		return cloneLocals(src);
 	};
 
-	const mergeInto = (target: LocalSlot[], incoming: LocalSlot[]): void => {
-		chargeWork(nLocals * 2);
-		mergeLocalsInPlace(target, incoming, allocVaId);
+	/** The locals at the beginning of a frame that an exception may land at the end of. */
+	const savedEpochsToRestore = (): LocalSlot[] | undefined =>
+		catches && hasSavedEpoch ? allocSnapshot(locals) : undefined;
+
+	/** What is known here, for later. */
+	const snapshot = (): State => {
+		chargeWork(provenSize(proven));
+		return { locals: allocSnapshot(locals), proven: cloneProven(proven), faultEpoch };
+	};
+
+	/** Leaves in `state` what holds in both. */
+	const meet = (state: State, other: State): void => {
+		chargeWork(nLocals * 2 + provenSize(state.proven) + provenSize(other.proven));
+		mergeLocalsInPlace(state.locals, other.locals, translated, allocVaId);
+		state.proven = mergeProven(state.proven, other.proven);
+		if (state.faultEpoch !== other.faultEpoch) state.faultEpoch = Math.max(state.faultEpoch, other.faultEpoch) + 1;
+	};
+
+	/** Goes on with what holds at the end of another way to this place too, if there was one that got here. */
+	const join = (other: State): void => {
+		const state = unreachable ? other : { locals, proven, faultEpoch };
+		if (!unreachable) meet(state, other);
+		({ locals, proven, faultEpoch } = state);
+		unreachable = false;
 	};
 
 	const pop = (): SymVal => {
@@ -1166,19 +1223,17 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 	};
 
 	/** Invalidate all live PBs & in-flight PT lookups (on kernel entry / imported call / catch).
-	 *  Preserves pure integer facts (`vaLt4G`, `maxSize`, `staticOff`) which depend only on immutable vaIds. */
+	 *  Preserves pure integer facts (`vaLt4G`, `maxSize`) which depend only on immutable vaIds. */
 	const invalidateAllHard = (): void => {
-		chargeWork(nLocals);
+		chargeWork(translated.length);
 		faultEpoch++;
 		proven.pfnNzR.length = 0;
 		proven.pfnNzW.length = 0;
 		proven.pbNz.length = 0;
 		scrubStackOnCall();
-		for (let i = 0; i < nLocals; i++) {
+		for (const i of translated) {
 			const ls = locals[i]!;
-			if (ls.val.k === "pb" || ls.val.k === "pt_pfn" || ls.val.k === "pfn_shl" || ls.val.k === "pa" || ls.val.k === "pa_const_off") {
-				locals[i] = { val: UNK, vaId: ls.vaId, ver: ls.ver + 1 };
-			}
+			if (isTranslated(ls.val)) locals[i] = { val: UNK, vaId: ls.vaId, ver: ls.ver + 1 };
 		}
 	};
 
@@ -1203,14 +1258,13 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 
 	/** Transition valid PBs to epoch_pending across a non-leaf defined/indirect call. */
 	const markEpochPending = (): void => {
-		chargeWork(nLocals);
+		chargeWork(translated.length);
 		faultEpoch++;
 		proven.pfnNzR.length = 0;
 		proven.pfnNzW.length = 0;
 		proven.pbNz.length = 0;
 		scrubStackOnCall();
-		// Find the newest saved_epoch local currently holding a valid snapshot (if any).
-		for (let i = 0; i < nLocals; i++) {
+		for (const i of translated) {
 			const ls = locals[i]!;
 			if (ls.val.k === "pb") {
 				if (ls.val.state === "valid" && ls.val.savedEpochLoc >= 0) {
@@ -1222,7 +1276,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				} else if (ls.val.state === "valid") {
 					locals[i] = { val: UNK, vaId: ls.vaId, ver: ls.ver + 1 };
 				}
-			} else if (ls.val.k === "pt_pfn" || ls.val.k === "pfn_shl" || ls.val.k === "pa" || ls.val.k === "pa_const_off") {
+			} else if (isTranslated(ls.val)) {
 				locals[i] = { val: UNK, vaId: ls.vaId, ver: ls.ver + 1 };
 			}
 		}
@@ -1296,64 +1350,43 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			return;
 		}
 		// Forward branch to block/if/try/try_table/func end
-		if (!target.endReachable) {
-			target.endLocals = allocSnapshot(locals);
-			target.snapshotCount++;
-			target.endProven = cloneProven(proven);
-			target.endFaultEpoch = faultEpoch;
-			target.endReachable = true;
+		if (target.atEnd) {
+			meet(target.atEnd, { locals, proven, faultEpoch });
 		} else {
-			mergeInto(target.endLocals!, locals);
-			target.endProven = mergeProven(target.endProven!, proven);
-			if (target.endFaultEpoch !== faultEpoch) {
-				target.endFaultEpoch = -1;
-			}
+			target.atEnd = snapshot();
+			target.snapshotCount++;
 		}
+	};
+
+	/** Whether an address is what the page table says by now of a page that the program may read, or write. */
+	const checkTranslation = (addr: Extract<SymVal, { k: "pa" | "pa_const_off" }>, isWrite: boolean, label: string): void => {
+		const refuse = (why: string): never => {
+			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: ${why} on ${label}`);
+		};
+		chargeWork(provenSize(proven));
+		if (addr.faultEpoch !== faultEpoch) refuse("stale PA");
+		if (isWrite && !addr.write) refuse("write using read-only pt_read");
+		if (!addr.nonZero && !hasArr(isWrite ? proven.pfnNzW : proven.pfnNzR, addr.vaId)) refuse("unchecked pfn == 0");
+		if (!isBelow4G(addr.vaId)) refuse("unchecked va < 4 GiB");
 	};
 
 	const verifyMem0ScalarOrSimd = (addr: SymVal, isWrite: boolean, size: number, offset: bigint, label: string): void => {
 		if (unreachable) return;
 		// Case 1: Direct translated PA_CANDIDATE (`(pfn << 12) | (va & 0xfff)`)
 		if (addr.k === "pa") {
-			if (addr.faultEpoch !== faultEpoch) {
-				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: stale PA on ${label}`);
-			}
-			if (isWrite && !addr.write) {
-				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: write using read-only pt_read on ${label}`);
-			}
-			const pfnOk = addr.nonZero || (isWrite ? hasArr(proven.pfnNzW, addr.vaId) : hasArr(proven.pfnNzR, addr.vaId));
-			if (!pfnOk) {
-				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked pfn == 0 on ${label}`);
-			}
-			if (!hasArr(proven.vaLt4G, addr.vaId)) {
-				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked va < 4 GiB on ${label}`);
-			}
+			checkTranslation(addr, isWrite, label);
 			if (offset !== 0n) {
 				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: non-zero memarg offset ${offset} on single PA ${label}`);
 			}
-			if (size > 1) {
-				const maxSz = getMap(proven.maxSizeK, proven.maxSizeV, addr.vaId) ?? 1;
-				if (maxSz < size) {
-					throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unguarded cross-page access (size=${size}, proven=${maxSz}) on ${label}`);
-				}
+			const maxSize = bytesInPage(addr.vaId);
+			if (maxSize < size) {
+				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unguarded cross-page access (size=${size}, proven=${maxSize}) on ${label}`);
 			}
 			return;
 		}
 		// Case 1b: Static page-base PA with known baked constant in-page offset (`(pfn << 12) | off`)
 		if (addr.k === "pa_const_off") {
-			if (addr.faultEpoch !== faultEpoch) {
-				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: stale static PA on ${label}`);
-			}
-			if (isWrite && !addr.write) {
-				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: write using read-only pt_read on ${label}`);
-			}
-			const pfnOk = addr.nonZero || (isWrite ? hasArr(proven.pfnNzW, addr.vaId) : hasArr(proven.pfnNzR, addr.vaId));
-			if (!pfnOk) {
-				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked pfn == 0 on ${label}`);
-			}
-			if (!hasArr(proven.vaLt4G, addr.vaId)) {
-				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked va < 4 GiB on ${label}`);
-			}
+			checkTranslation(addr, isWrite, label);
 			if (offset < 0n || BigInt(addr.off) + offset + BigInt(size) > BigInt(PAGE_SIZE)) {
 				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: static PA offset ${addr.off}+${offset}+${size} exceeds page on ${label}`);
 			}
@@ -1387,37 +1420,70 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 
 	const verifyMem0Atomic = (addr: SymVal, isWrite: boolean, offset: bigint, sub: number): void => {
 		if (unreachable) return;
-		if (offset !== 0n) throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: atomic 0xfe ${sub} has non-zero offset ${offset}`);
-		if (addr.k !== "pa") {
-			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unverified memory 0 atomic 0xfe ${sub} (addr kind=${addr.k})`);
-		}
-		if (addr.faultEpoch !== faultEpoch) {
-			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: stale PA on atomic 0xfe ${sub}`);
-		}
-		if (isWrite && !addr.write) {
-			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: atomic write using pt_read`);
-		}
-		const pfnOk = addr.nonZero || (isWrite ? hasArr(proven.pfnNzW, addr.vaId) : hasArr(proven.pfnNzR, addr.vaId));
-		if (!pfnOk) throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked pfn == 0 on atomic 0xfe ${sub}`);
-		if (!hasArr(proven.vaLt4G, addr.vaId)) throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked va < 4 GiB on atomic 0xfe ${sub}`);
+		const label = `atomic 0xfe ${sub}`;
+		if (offset !== 0n) throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: ${label} has non-zero offset ${offset}`);
+		if (addr.k !== "pa") throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unverified memory 0 ${label} (addr kind=${addr.k})`);
+		checkTranslation(addr, isWrite, label);
 	};
 
 	const verifyChunkPa = (pa: SymVal, isWrite: boolean, chunk: SymVal, label: string): void => {
 		if (unreachable) return;
-		if (pa.k !== "pa") {
-			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unverified PA on ${label}`);
-		}
-		if (pa.faultEpoch !== faultEpoch) {
-			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: stale PA on ${label}`);
-		}
-		if (isWrite && !pa.write) {
-			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: write bulk op using pt_read on ${label}`);
-		}
-		const pfnOk = pa.nonZero || (isWrite ? hasArr(proven.pfnNzW, pa.vaId) : hasArr(proven.pfnNzR, pa.vaId));
-		if (!pfnOk) throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked pfn == 0 on ${label}`);
-		if (!hasArr(proven.vaLt4G, pa.vaId)) throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked va < 4 GiB on ${label}`);
+		if (pa.k !== "pa") throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unverified PA on ${label}`);
+		checkTranslation(pa, isWrite, label);
 		if (chunk.k !== "chunk_bound" || !chunk.vaIds.includes(pa.vaId)) {
 			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unverified single-page chunk bound on ${label}`);
+		}
+	};
+
+	/** Whether a chunk is more than something else is: it may be made that then, which is a chunk of its page too. */
+	const isChunkLarger = (chunk: SymVal, other: SymVal): SymVal => {
+		chargeWork(nLocals * 2);
+		const lhsLoc = findLocalWithVal(locals, chunk);
+		const rhsLoc = findLocalWithVal(locals, other);
+		if (lhsLoc < 0 || rhsLoc < 0) return UNK;
+		return {
+			k: "cond",
+			factsOnZero: [],
+			factsOnNonZero: [{ f: "chunk_min", lhsLoc, lhsVer: locals[lhsLoc]!.ver, rhsLoc, rhsVer: locals[rhsLoc]!.ver }],
+		};
+	};
+
+	/** The end of an `if` without an `else`. */
+	const joinImplicitElse = (top: CtrlFrame, atElse: State): void => {
+		// Special-case `if (other < chunk) chunk = other` / `if (chunk > other) chunk = other`:
+		// On BOTH branches, the resulting `chunk` is <= min(orig_chunk, other), so it preserves
+		// BOTH `orig_chunk`'s bounds AND `other`'s bounds!
+		if (
+			!unreachable &&
+			top.ifClampLocal !== undefined &&
+			top.ifClampValid === true &&
+			top.ifClampLhsVer !== undefined &&
+			locals[top.ifClampLocal]!.ver === top.ifClampLhsVer + 1
+		) {
+			const origL = atElse.locals[top.ifClampLocal]!;
+			const curL = locals[top.ifClampLocal]!;
+			if (origL.val.k === "chunk_bound") {
+				const either = (a: number[], b: number[] = []): number[] => [...new Set([...a, ...b])].slice(0, MAX_CHUNK_ADDRESSES);
+				const combined: SymVal = {
+					k: "chunk_bound",
+					vaIds: either(origL.val.vaIds, top.ifClampExtra?.vaIds),
+					backVaIds: either(origL.val.backVaIds, top.ifClampExtra?.backVaIds),
+				};
+				locals[top.ifClampLocal] = { ...curL, val: combined };
+				atElse.locals[top.ifClampLocal] = { ...origL, val: combined };
+			}
+		}
+		// `if (p == 0 || va >= 4G) { p = f_fault_wrap(va) }`: only the branch faulted, which makes translations from
+		// before useless. But `p` is one from after that there, and was proven to be one where there was no fault.
+		const fresh = unreachable || faultEpoch === atElse.faultEpoch ? [] : translated.filter((i) => {
+			const here = locals[i]!.val, there = atElse.locals[i]!.val;
+			return here.k === "pt_pfn" && there.k === "pt_pfn" && here.vaId === there.vaId && here.write === there.write &&
+				isFresh(here, { locals, proven, faultEpoch }) && isFresh(there, atElse);
+		});
+		join(atElse);
+		for (const i of fresh) {
+			const { val, vaId, ver } = locals[i]!;
+			if (val.k === "pt_pfn") locals[i] = { val: { ...val, nonZero: true, faultEpoch }, vaId, ver };
 		}
 	};
 
@@ -1439,13 +1505,12 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				popN(ar.params);
 				const sh = stack.length;
 				for (let i = 0; i < ar.params; i++) push(UNK);
-				const entrySavedEpochs = hasSavedEpoch ? allocSnapshot(locals) : undefined;
+				const entrySavedEpochs = savedEpochsToRestore();
 				frames.push({
 					kind: "block",
 					stackHeight: sh,
 					paramCount: ar.params,
 					resultCount: ar.results,
-					endReachable: false,
 					entrySavedEpochs,
 					snapshotCount: entrySavedEpochs ? 1 : 0,
 				});
@@ -1488,7 +1553,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					stackHeight: sh,
 					paramCount: ar.params,
 					resultCount: ar.results,
-					endReachable: false,
 					loopStartPos,
 					loopEntryLocals: allocSnapshot(locals),
 					loopBackedgeDegraded: false,
@@ -1502,31 +1566,26 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				popN(ar.params);
 				const sh = stack.length;
 				for (let i = 0; i < ar.params; i++) push(UNK);
-				const elseLocals = allocSnapshot(locals);
-				const elseProven = cloneProven(proven);
-				const entrySavedEpochs = hasSavedEpoch ? allocSnapshot(locals) : undefined;
+				const atElse = snapshot();
+				const entrySavedEpochs = savedEpochsToRestore();
 				const frame: CtrlFrame = {
 					kind: "if",
 					stackHeight: sh,
 					paramCount: ar.params,
 					resultCount: ar.results,
-					elseLocals,
-					elseProven,
-					elseFaultEpoch: faultEpoch,
-					elseUnreachable: unreachable,
+					atElse: unreachable ? undefined : atElse,
 					hasElse: false,
-					endReachable: false,
 					entrySavedEpochs,
 					snapshotCount: entrySavedEpochs ? 2 : 1,
 				};
 				if (!unreachable) {
 					if (cond.k === "const") {
 						if (cond.v === 0n) unreachable = true;
-						else frame.elseUnreachable = true;
+						else frame.atElse = undefined;
 					} else if (cond.k === "cond") {
 						for (const f of cond.factsOnNonZero) {
-							if (f.f === "epoch_eq") chargeWork(nLocals);
-							applyFact(proven, f, locals);
+							if (f.f === "epoch_eq") chargeWork(translated.length);
+							applyFact(proven, f, locals, translated);
 							if (
 								f.f === "chunk_min" &&
 								f.lhsLoc >= 0 &&
@@ -1550,8 +1609,8 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 							}
 						}
 						for (const f of cond.factsOnZero) {
-							if (f.f === "epoch_eq") chargeWork(nLocals);
-							applyFact(elseProven, f, elseLocals);
+							if (f.f === "epoch_eq") chargeWork(translated.length);
+							applyFact(atElse.proven, f, atElse.locals, translated);
 						}
 					}
 				}
@@ -1562,19 +1621,12 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				const top = frames[frames.length - 1]!;
 				if (top.kind !== "if" || top.hasElse) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: unexpected else`);
 				top.hasElse = true;
-				top.thenUnreachable = unreachable;
-				if (!unreachable) {
-					top.thenEndLocals = locals;
-					top.thenEndProven = proven;
-					top.thenEndFaultEpoch = faultEpoch;
-				}
-				// Restore else-branch state (zero-copy swap!)
+				if (!unreachable) top.atThenEnd = { locals, proven, faultEpoch };
 				stack.length = top.stackHeight;
 				for (let i = 0; i < top.paramCount; i++) push(UNK);
-				locals = top.elseLocals!;
-				proven = top.elseProven!;
-				faultEpoch = top.elseFaultEpoch!;
-				unreachable = !!top.elseUnreachable;
+				unreachable = !top.atElse;
+				// What cannot be reached changes the locals too, but not those of the first branch.
+				({ locals, proven, faultEpoch } = top.atElse ?? { locals: cloneLocals(locals), proven: cloneProven(proven), faultEpoch });
 				break;
 			}
 			case 0x06: { // try (legacy EH)
@@ -1582,13 +1634,12 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				popN(ar.params);
 				const sh = stack.length;
 				for (let i = 0; i < ar.params; i++) push(UNK);
-				const entrySavedEpochs = hasSavedEpoch ? allocSnapshot(locals) : undefined;
+				const entrySavedEpochs = savedEpochsToRestore();
 				frames.push({
 					kind: "try",
 					stackHeight: sh,
 					paramCount: ar.params,
 					resultCount: ar.results,
-					endReachable: false,
 					entrySavedEpochs,
 					snapshotCount: entrySavedEpochs ? 1 : 0,
 				});
@@ -1620,13 +1671,12 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				popN(ar.params);
 				const sh = stack.length;
 				for (let i = 0; i < ar.params; i++) push(UNK);
-				const entrySavedEpochs = hasSavedEpoch ? allocSnapshot(locals) : undefined;
+				const entrySavedEpochs = savedEpochsToRestore();
 				frames.push({
 					kind: "try_table",
 					stackHeight: sh,
 					paramCount: ar.params,
 					resultCount: ar.results,
-					endReachable: false,
 					entrySavedEpochs,
 					snapshotCount: entrySavedEpochs ? 1 : 0,
 				});
@@ -1692,120 +1742,18 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					proven = emptyProven();
 					faultEpoch++;
 					unreachable = false;
-					// Release any endLocals snapshot before restarting loop; loopEntryLocals replaces itself (net 1).
+					// Release the snapshot at its end before restarting the loop; loopEntryLocals replaces itself (net 1).
 					liveSnapshotSlots -= (top.snapshotCount - 1) * nLocals;
 					frames.push({
 						...top,
 						loopEntryLocals: cloneLocals(locals),
 						loopBackedgeDegraded: false,
-						endReachable: false,
-						endLocals: undefined,
-						endProven: undefined,
+						atEnd: undefined,
 						snapshotCount: 1,
 					});
 					break;
 				}
 				liveSnapshotSlots -= top.snapshotCount * nLocals;
-
-				// Merge control-flow paths reaching `end`
-				let outReachable = !unreachable;
-				if (outReachable) chargeWork(nLocals);
-				let outLocals: LocalSlot[] | undefined = outReachable ? cloneLocals(locals) : undefined;
-				let outProven: ProvenState | undefined = outReachable ? cloneProven(proven) : undefined;
-				let outFaultEpoch = faultEpoch;
-
-				if (top.kind === "if") {
-					if (!top.hasElse && !top.elseUnreachable) {
-						// Implicit else branch (elseLocals / elseProven)
-						// Special-case `if (other < chunk) chunk = other` / `if (chunk > other) chunk = other`:
-						// On BOTH branches, the resulting `chunk` is <= min(orig_chunk, other), so it preserves
-						// BOTH `orig_chunk`'s bounds AND `other`'s bounds!
-						if (
-							outLocals &&
-							top.ifClampLocal !== undefined &&
-							top.ifClampValid === true &&
-							top.ifClampLhsVer !== undefined &&
-							outLocals[top.ifClampLocal]!.ver === top.ifClampLhsVer + 1
-						) {
-							const origL = top.elseLocals![top.ifClampLocal]!;
-							const curL = outLocals[top.ifClampLocal]!;
-							if (origL.val.k === "chunk_bound") {
-								const vaIds = [...origL.val.vaIds];
-								const backVaIds = [...origL.val.backVaIds];
-								if (top.ifClampExtra) {
-									for (const v of top.ifClampExtra.vaIds) if (!vaIds.includes(v)) vaIds.push(v);
-									for (const v of top.ifClampExtra.backVaIds) if (!backVaIds.includes(v)) backVaIds.push(v);
-								}
-								const combined: SymVal = { k: "chunk_bound", vaIds, backVaIds };
-								outLocals[top.ifClampLocal] = { ...curL, val: combined };
-								top.elseLocals![top.ifClampLocal] = { ...origL, val: combined };
-							}
-						}
-						if (!outReachable) {
-							outLocals = top.elseLocals!;
-							outProven = top.elseProven!;
-							outFaultEpoch = top.elseFaultEpoch!;
-							outReachable = true;
-						} else {
-							mergeInto(outLocals!, top.elseLocals!);
-							outProven = mergeProven(outProven!, top.elseProven!);
-							if (outFaultEpoch !== top.elseFaultEpoch!) {
-								// Note: if only the `then` branch faulted (e.g. `if (p==0||va>=4G) { p = f_fault_wrap }`!),
-								// `p` was updated with `nonZero: true` in `then` and `p` was ALREADY proven non-zero in `else`!
-								// Bump faultEpoch only if `then` faulted and left other PAs potentially stale;
-								// for `p` itself, mergeLocalVal above preserves `pt_pfn` if vaId & write match, and
-								// we refresh `pt_pfn.faultEpoch` to the current `outFaultEpoch` if `then` produced a fresh `nonZero` PFN
-								// and `else` had `pfnNz` proven with `elseFaultEpoch`!
-								chargeWork(nLocals);
-								const newEpoch = Math.max(outFaultEpoch, top.elseFaultEpoch!) + 1;
-								for (let i = 0; i < nLocals; i++) {
-									const lv = outLocals![i]!;
-									const tl = locals[i]!.val;
-									const el = top.elseLocals![i]!.val;
-									if (tl.k === "pt_pfn" && el.k === "pt_pfn" && tl.vaId === el.vaId && tl.write === el.write) {
-										const tOk = tl.nonZero || (tl.write ? hasArr(proven.pfnNzW, tl.vaId) : hasArr(proven.pfnNzR, tl.vaId));
-										const eOk = el.nonZero || (el.write ? hasArr(top.elseProven!.pfnNzW, el.vaId) : hasArr(top.elseProven!.pfnNzR, el.vaId));
-										const tLt = hasArr(proven.vaLt4G, tl.vaId);
-										const eLt = hasArr(top.elseProven!.vaLt4G, el.vaId);
-										if (tOk && eOk && tl.faultEpoch === faultEpoch && el.faultEpoch === top.elseFaultEpoch!) {
-											outLocals![i] = {
-												...lv,
-												val: { k: "pt_pfn", vaId: tl.vaId, write: tl.write, nonZero: true, faultEpoch: newEpoch },
-											};
-											if (tLt && eLt) addUniq(outProven!.vaLt4G, tl.vaId);
-										}
-									}
-								}
-								outFaultEpoch = newEpoch;
-							}
-						}
-					} else if (!top.thenUnreachable) {
-						// Explicit `else`: merge `thenEnd` with current (`else` end)
-						if (!outReachable) {
-							outLocals = top.thenEndLocals!;
-							outProven = top.thenEndProven!;
-							outFaultEpoch = top.thenEndFaultEpoch!;
-							outReachable = true;
-						} else {
-							mergeInto(outLocals!, top.thenEndLocals!);
-							outProven = mergeProven(outProven!, top.thenEndProven!);
-							if (outFaultEpoch !== top.thenEndFaultEpoch!) outFaultEpoch = Math.max(outFaultEpoch, top.thenEndFaultEpoch!) + 1;
-						}
-					}
-				}
-
-				if (top.endReachable) {
-					if (!outReachable) {
-						outLocals = top.endLocals!;
-						outProven = top.endProven!;
-						outFaultEpoch = top.endFaultEpoch!;
-						outReachable = true;
-					} else {
-						mergeInto(outLocals!, top.endLocals!);
-						outProven = mergeProven(outProven!, top.endProven!);
-						if (outFaultEpoch !== top.endFaultEpoch) outFaultEpoch = Math.max(outFaultEpoch, top.endFaultEpoch ?? 0) + 1;
-					}
-				}
 
 				// Always push UNK for block/if/loop/try/try_table results so branch-carried values can never forge `const`/`pa`.
 				stack.length = top.stackHeight;
@@ -1815,15 +1763,11 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					// Exception can land directly at this block's `end` even if normal fallthrough is unreachable!
 					resetAllConservative(top.entrySavedEpochs, top.taintedEpochLocals);
 					unreachable = false;
-				} else if (outReachable && outLocals) {
-					chargeWork(nLocals);
-					for (let i = 0; i < nLocals; i++) locals[i] = outLocals[i]!;
-					proven = outProven!;
-					faultEpoch = outFaultEpoch;
-					unreachable = false;
-				} else {
-					unreachable = true;
+					break;
 				}
+				if (top.kind === "if" && !top.hasElse && top.atElse) joinImplicitElse(top, top.atElse);
+				if (top.atThenEnd) join(top.atThenEnd);
+				if (top.atEnd) join(top.atEnd);
 				break;
 			}
 			case 0x0c: { // br
@@ -1840,8 +1784,8 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					recordBranchToFrame(depth);
 					if (cond.k === "cond") {
 						for (const f of cond.factsOnZero) {
-							if (f.f === "epoch_eq") chargeWork(nLocals);
-							applyFact(proven, f, locals);
+							if (f.f === "epoch_eq") chargeWork(translated.length);
+							applyFact(proven, f, locals, translated);
 						}
 					}
 				}
@@ -1943,16 +1887,17 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 						? { vaId: v2.vaId, write: v2.write, nonZero: v2.nonZero, fixedOff: null }
 						: (v2.k === "pa_const_off" && v2.faultEpoch === faultEpoch)
 							? { vaId: v2.vaId, write: v2.write, nonZero: v2.nonZero, fixedOff: v2.off }
-							: (v2.k === "pfn_shl" && v2.faultEpoch === faultEpoch && getMap(proven.staticOffK, proven.staticOffV, v2.vaId) === 0)
+							: (v2.k === "pfn_shl" && v2.faultEpoch === faultEpoch && constantAddresses.get(v2.vaId) === 0)
 								? { vaId: v2.vaId, write: v2.write, nonZero: v2.nonZero, fixedOff: 0 }
 								: undefined;
 				if (v1.k === "const" && v1.v === 0n && candInfo && cond.k === "cond") {
+					chargeWork(provenSize(proven) + cond.factsOnZero.length);
 					// Check what `cond == 0` proves about `candInfo.vaId`!
 					let pfnOk = candInfo.nonZero;
-					let lt4g = hasArr(proven.vaLt4G, candInfo.vaId);
+					let lt4g = isBelow4G(candInfo.vaId);
 					let maxSz = candInfo.fixedOff !== null
 						? (PAGE_SIZE - candInfo.fixedOff)
-						: (getMap(proven.maxSizeK, proven.maxSizeV, candInfo.vaId) ?? 1);
+						: bytesInPage(candInfo.vaId);
 					for (const f of cond.factsOnZero) {
 						if (f.f === "pfn_nz" && f.vaId === candInfo.vaId && (!candInfo.write || f.write)) pfnOk = true;
 						if (f.f === "va_lt4g" && f.vaId === candInfo.vaId) lt4g = true;
@@ -2002,7 +1947,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				// If a non-epoch value is written to a local that held `saved_epoch` at any enclosing frame entry
 				// (block/if/try/try_table OR loop), mark that local tainted so catch-target recovery (including
 				// try_table catches targeting a loop header) can never restore `saved_epoch` for it!
-				if (hasSavedEpoch && v.k !== "epoch") {
+				if (catches && hasSavedEpoch && v.k !== "epoch") {
 					chargeWork(frames.length);
 					for (let fi = 0; fi < frames.length; fi++) {
 						const fr = frames[fi]!;
@@ -2034,19 +1979,22 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 						topFrame.ifClampValid = false;
 					}
 				}
-				const newVaId = extractVaId(v) ?? nextVaId++;
+				const newVaId = v.k === "const" && localTypes[idx] === VAL_I64 && isStaticAddress(v.v) && !constantAddresses.has(v.vaId ?? -1)
+					? allocConstantAddress(v.v)
+					: extractVaId(v) ?? nextVaId++;
 				const nextVer = locals[idx]!.ver + 1;
+				chargeWork(proven.pbNz.length);
 				delArr(proven.pbNz, idx);
 				let stored: SymVal = v;
 				if (v.k === "epoch") {
 					hasSavedEpoch = true;
 					lastSavedEpochLoc = idx;
-					chargeWork(nLocals);
+					chargeWork(translated.length);
 					const newTag = epochTag++;
 					stored = { k: "saved_epoch", loc: idx, locVer: nextVer, tag: newTag };
 					// Any PB already `valid` right now (never `epoch_pending`!) was validated with
 					// zero intervening faults, so its epoch equals `newTag`.
-					for (let j = 0; j < nLocals; j++) {
+					for (const j of translated) {
 						const ls = locals[j]!;
 						if (ls.val.k === "pb" && ls.val.state === "valid" && ls.val.savedEpochLoc === idx) {
 							locals[j] = { ...ls, val: { ...ls.val, pbEpochTag: newTag } };
@@ -2055,7 +2003,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				} else if (v.k === "pb") {
 					stored = { ...v, srcLoc: idx, srcVer: nextVer };
 				} else if (v.k === "const") {
-					if (localTypes[idx] === VAL_I64 && isStaticAddress(v.v)) proveStaticAddress(newVaId, v.v);
 					stored = { k: "const", v: v.v, vaId: newVaId };
 				} else if (v.k === "saved_epoch") {
 					stored = { k: "saved_epoch", loc: idx, locVer: nextVer, tag: v.tag };
@@ -2070,6 +2017,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					// so subsequent `local.get` yields a clean `va_sum` with `vaId = newVaId`.
 					stored = UNK;
 				}
+				if (isTranslated(stored)) setTranslated(idx);
 				locals[idx] = { val: stored, vaId: newVaId, ver: nextVer };
 				if (c === 0x22) {
 					if (stored.k === "pb") push({ ...stored, srcLoc: idx, srcVer: nextVer });
@@ -2162,18 +2110,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					const maxSize = PAGE_SIZE - Number(b.v);
 					push({ k: "cond", factsOnZero: [{ f: "max_size", vaId: a.vaId, maxSize }], factsOnNonZero: [] });
 				} else if (a.k === "chunk_bound") {
-					// chunk > len -> clamp chunk to len inside `if`!
-					const lhsLoc = findLocalWithVal(locals, a);
-					const rhsLoc = findLocalWithVal(locals, b);
-					if (lhsLoc >= 0 && rhsLoc >= 0) {
-						push({
-							k: "cond",
-							factsOnZero: [],
-							factsOnNonZero: [{ f: "chunk_min", lhsLoc, lhsVer: locals[lhsLoc]!.ver, rhsLoc, rhsVer: locals[rhsLoc]!.ver }],
-						});
-						break;
-					}
-					push(UNK);
+					push(isChunkLarger(a, b));
 				} else {
 					push(UNK);
 				}
@@ -2193,38 +2130,13 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			case 0x54: { // i64.lt_u: a < b
 				const b = pop();
 				const a = pop();
-				if (b.k === "chunk_bound") {
-					// other < chunk -> clamp chunk to other inside `if`!
-					const lhsLoc = findLocalWithVal(locals, b);
-					const rhsLoc = findLocalWithVal(locals, a);
-					if (lhsLoc >= 0 && rhsLoc >= 0) {
-						push({
-							k: "cond",
-							factsOnZero: [],
-							factsOnNonZero: [{ f: "chunk_min", lhsLoc, lhsVer: locals[lhsLoc]!.ver, rhsLoc, rhsVer: locals[rhsLoc]!.ver }],
-						});
-						break;
-					}
-				}
-				push(UNK);
+				push(b.k === "chunk_bound" ? isChunkLarger(b, a) : UNK);
 				break;
 			}
 			case 0x56: { // i64.gt_u: a > b
 				const b = pop();
 				const a = pop();
-				if (a.k === "chunk_bound") {
-					const lhsLoc = findLocalWithVal(locals, a);
-					const rhsLoc = findLocalWithVal(locals, b);
-					if (lhsLoc >= 0 && rhsLoc >= 0) {
-						push({
-							k: "cond",
-							factsOnZero: [],
-							factsOnNonZero: [{ f: "chunk_min", lhsLoc, lhsVer: locals[lhsLoc]!.ver, rhsLoc, rhsVer: locals[rhsLoc]!.ver }],
-						});
-						break;
-					}
-				}
-				push(UNK);
+				push(a.k === "chunk_bound" ? isChunkLarger(a, b) : UNK);
 				break;
 			}
 			// ---- Integer ALU tracked for MMU address arithmetic ----
@@ -2254,6 +2166,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				if (a.k === "va32" && b.k === "const" && (b.v & 0xffff_ffffn) === BigInt(PAGE_MASK)) {
 					push({ k: "va_off", vaId: a.vaId });
 				} else if (a.k === "cond" && b.k === "cond") {
+					chargeWork(a.factsOnNonZero.length + b.factsOnNonZero.length);
 					push({
 						k: "cond",
 						factsOnZero: [],
@@ -2270,6 +2183,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				const zA = factsWhenZero(a);
 				const zB = factsWhenZero(b);
 				if (zA.length || zB.length) {
+					chargeWork(zA.length + zB.length);
 					push({ k: "cond", factsOnZero: [...zA, ...zB], factsOnNonZero: [] });
 				} else {
 					push(UNK);
@@ -2327,7 +2241,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				} else if (aId !== undefined && b.k === "chunk_bound" && b.backVaIds.includes(aId)) {
 					// tmp_va = va_end - chunk where chunk <= ((va_end - 1) & 0xfff) + 1!
 					const newId = nextVaId++;
-					b.vaIds.push(newId);
+					if (b.vaIds.length < MAX_CHUNK_ADDRESSES) b.vaIds.push(newId);
 					push({ k: "va_sum", vaId: newId, baseId: newId });
 				} else {
 					push(UNK);
@@ -2398,10 +2312,8 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			case 0xa7: { // i32.wrap_i64
 				const a = pop();
 				if (a.k === "const" && a.vaId === undefined && isStaticAddress(a.v)) {
-					// (That a local is constant may be known in this branch only: `local.set` proved what is always so.)
-					const id = nextVaId++;
-					proveStaticAddress(id, a.v);
-					push({ k: "va32", vaId: id });
+					// (A local may be constant in this branch only: then it has a `vaId`, which may not be a constant's.)
+					push({ k: "va32", vaId: allocConstantAddress(a.v) });
 				} else if (a.k === "va_hi") {
 					push({ k: "cond", factsOnZero: [{ f: "va_lt4g", vaId: a.vaId }], factsOnNonZero: [] });
 				} else if (a.k === "va_hi_sum") {
@@ -2537,7 +2449,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					let addr = pop();
 					// Support static fast path: `pfn_shl` directly with `memarg.offset = staticOff` (baked off is 0)!
 					if (addr.k === "pfn_shl") {
-						const expectedOff = getMap(proven.staticOffK, proven.staticOffV, addr.vaId);
+						const expectedOff = constantAddresses.get(addr.vaId);
 						if (expectedOff !== undefined && ma.offset === BigInt(expectedOff)) {
 							addr = { k: "pa_const_off", vaId: addr.vaId, write: addr.write, nonZero: addr.nonZero, off: 0, faultEpoch: addr.faultEpoch };
 						}
@@ -2560,6 +2472,17 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			}
 		}
 	}
+}
+
+/** Whether it comes from the page table. Of these, locals hold only `pb` and `pt_pfn`. */
+function isTranslated(v: SymVal): boolean {
+	return v.k === "pb" || v.k === "pt_pfn";
+}
+
+/** Whether a page's number is not zero, and is what the page table says by now. */
+function isFresh(pfn: Extract<SymVal, { k: "pt_pfn" }>, state: State): boolean {
+	return pfn.faultEpoch === state.faultEpoch &&
+		(pfn.nonZero || hasArr(pfn.write ? state.proven.pfnNzW : state.proven.pfnNzR, pfn.vaId));
 }
 
 /** Whether a constant is an address below 4 GiB. */
@@ -2731,6 +2654,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 					const nr = sr.uleb32();
 					const results = sr.take(nr);
 					for (let j = 0; j < nr; j++) if (!isValidValType(results[j]!)) throw new MmuVerifyError("invalid result valtype");
+					if (np > MAX_SIGNATURE || nr > MAX_SIGNATURE) throw new MmuVerifyError(`type ${i} has too many values`);
 					types.push({ params, results });
 				}
 				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in type section");
@@ -3044,7 +2968,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 	const typeOf = (fi: number): FuncType => types[defFuncTypes[fi]!]!;
 
 	// Pass 2: every instruction by itself, and who calls whom
-	const accessesMemory: number[] = [];
+	const accessesMemory: { fi: number; catches: boolean }[] = [];
 	const callers: number[][] = Array.from({ length: nDefFuncs }, () => []);
 	const reachesKernel: number[] = [];
 	const setReachesKernel = (fi: number): void => {
@@ -3055,7 +2979,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 	for (let fi = 0; fi < nDefFuncs; fi++) {
 		const scan = scanFunction(fi, bodies[fi]!, ctx);
 		for (const callee of scan.callees) callers[callee]!.push(fi);
-		if (scan.accessesMemory) accessesMemory.push(fi);
+		if (scan.accessesMemory) accessesMemory.push({ fi, catches: scan.catches });
 		if (scan.accessesMemory || scan.callsOut) setReachesKernel(fi);
 		if (isFaultWrapperBody(bodies[fi]!, typeOf(fi), fFault, gMmuEpoch)) ctx.faultWrappers.add(nImpFuncs + fi);
 	}
@@ -3066,7 +2990,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 	}
 
 	// Pass 3: the addresses of the functions that use any. In a large program most leave that to helpers.
-	for (const fi of accessesMemory) verifyFunction(fi, bodies[fi]!, ctx);
+	for (const { fi, catches } of accessesMemory) verifyFunction(fi, bodies[fi]!, catches, ctx);
 
 	return { memSize, functionCount: nDefFuncs };
 }

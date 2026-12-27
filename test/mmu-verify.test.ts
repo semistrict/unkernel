@@ -45,6 +45,17 @@ function assertAccepted(bytes: Uint8Array<ArrayBuffer>): void {
 	assert.doesNotThrow(() => new WebAssembly.Module(bytes));
 }
 
+/** A load from a constant address, `pageOff` of which is its place in its page. Local 1 is for the page's number. */
+function loadConstant(address: number[], pageOff: number, tee: number[] = []): number[] {
+	return [
+		...address, ...tee,
+		0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+		0x04, 0x40, 0x05,
+		0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, pageOff), 0x1a,
+		0x0b,
+	];
+}
+
 describe("MMU load-time verifier: valid instrumented patterns", () => {
 	it("accepts minimal valid MMU v2 module, and says how large its data is", () => {
 		const mod = buildMmuModule({ memSize: 0x1234 });
@@ -98,23 +109,30 @@ describe("MMU load-time verifier: valid instrumented patterns", () => {
 	});
 
 	it("accepts constant addresses, of a program that is linked for the address that it has", () => {
-		const load = (address: number[], pageOff: number, tee: number[] = []) => [
-			...address, ...tee,
-			0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
-			0x04, 0x40, 0x05,
-			0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, pageOff), 0x1a,
-			0x0b,
-		];
 		assertAccepted(buildMmuModule({
 			targetLocals: [[1, VAL_I32], [1, VAL_I64]], // 1: p, 2: va
 			targetCode: [
-				...load([0x42, ...sleb(0x10_0010)], 0x10),
+				...loadConstant([0x42, ...sleb(0x10_0010)], 0x10),
 				// The offset of the instruction, and a local for the slow path
-				...load([0x42, ...sleb(0x10_0000), 0x42, ...sleb(0xffc), 0x7c], 0xffc, [0x22, 2]),
-				...load([0x42, ...sleb(0xffff_f000n)], 0),
+				...loadConstant([0x42, ...sleb(0x10_0000), 0x42, ...sleb(0xffc), 0x7c], 0xffc, [0x22, 2]),
+				...loadConstant([0x42, ...sleb(0xffff_f000n)], 0),
 				0x42, 0,
 			],
 		}));
+	});
+
+	it("goes on after an `if` whose condition is a constant, with what its branch leaves", () => {
+		const targetLocals: [number, number][] = [[3, VAL_I32], [1, VAL_I64]];
+		const init = emitValidPbInit(0, 1, 2, 3, 4, false, 16);
+		const use = [0x20, 4, 0x50, 0x04, 0x40, 0x05, 0x20, 4, 0x28, ...memarg(2, 0, 0), 0x1a, 0x0b];
+		const module = (condition: number, branch: number[], after: number[]) =>
+			buildMmuModule({ targetLocals, targetCode: [...init, 0x41, condition, 0x04, 0x40, ...branch, 0x0b, ...after, 0x42, 0] });
+		for (const condition of [0, 1]) {
+			assertAccepted(module(condition, [], use));
+			assertAccepted(module(condition, init, use));
+		}
+		assertAccepted(module(0, [0x20, 0, 0x21, 4], use));
+		assertRejected(module(1, [0x20, 0, 0x21, 4], use), /unverified memory 0/);
 	});
 
 	it("accepts valid SIMD128, atomic, and page-chunked memory.fill / memory.copy / memory.init", () => {
@@ -252,6 +270,19 @@ describe("MMU load-time verifier: Attack Class 2 — forged addresses, wraparoun
 		assertRejected(load([0x42, ...sleb(0x10_0010)], 0xffe), /unverified memory 0/);
 	});
 
+	it("rejects an address that was made of what is zero, a constant, on another way to it", () => {
+		assertRejected(buildMmuModule({
+			targetLocals: [[3, VAL_I32], [2, VAL_I64]], // 4: pb, 5: a copy of it, where it is 0
+			targetCode: [
+				...emitValidPbInit(0, 1, 2, 3, 4, false, 16),
+				0x20, 4, 0x50, 0x04, 0x40, 0x20, 4, 0x21, 5, 0x0b,
+				0x10, 8, // may change the page table: local 4 is any number from here on
+				...loadConstant([0x20, 4], 0),
+				0x42, 0,
+			],
+		}), /unverified memory 0/);
+	});
+
 	it("rejects double-counted static offset: ((pfn << 12) | 4092) + memarg.offset=4092", () => {
 		assertRejected(buildMmuModule({
 			targetLocals: [[1, VAL_I32]],
@@ -308,7 +339,7 @@ describe("MMU load-time verifier: Attack Class 3 — write-to-RO / CoW bypass", 
 				0x41, 1, 0xfe, 0x1e, ...memarg(2, 0, 0), 0x1a,
 				0x0b, 0x42, 0,
 			],
-		}), /atomic write using pt_read/);
+		}), /write using read-only pt_read on atomic/);
 	});
 
 	it("rejects memory.fill using pt_read", () => {
@@ -323,7 +354,7 @@ describe("MMU load-time verifier: Attack Class 3 — write-to-RO / CoW bypass", 
 				0x41, 0, 0x20, 2, 0xfc, 11, 0,
 				0x42, 0,
 			],
-		}), /write bulk op using pt_read/);
+		}), /write using read-only pt_read on memory\.fill/);
 	});
 });
 
@@ -924,6 +955,27 @@ describe("MMU load-time verifier: Attack Class 8 — abstract-domain, stack-desy
 		verifyMmuModule(mod);
 		const elapsed = performance.now() - t0;
 		assert.ok(elapsed < 200, `depth-${depth} nested loops took too long: ${elapsed.toFixed(1)} ms`);
+	});
+
+	it("takes time that grows with a function's length, whatever it proves", () => {
+		const load = [...emitValidLoad32(0, 1, 2, 3), 0x1a];
+		const isZero = [0x20, 1, 0x45]; // of a page's number: one more fact
+		const functions = [
+			Array.from({ length: 14_000 }, (_, i) => [0x42, ...sleb(i + 65), 0x21, 4]),
+			Array.from({ length: 9_000 }, (_, i) => [0x42, ...sleb(i + 65), 0x21, 4, 0x20, 1, 0x04, 0x40, 0x0b]),
+			[isZero, ...Array.from({ length: 20_000 }, () => [...isZero, 0x72]), [0x1a]],
+			Array.from({ length: 1_800 }, () => load),
+		];
+		for (const code of functions) {
+			const module = buildMmuModule({ targetLocals: [[3, VAL_I32], [1, VAL_I64]], targetCode: [...load, ...code.flat(), 0x42, 0] });
+			const start = performance.now();
+			try {
+				verifyMmuModule(module);
+			} catch (error) {
+				assert.match(String(error), /work budget/);
+			}
+			assert.ok(performance.now() - start < 1000, `took ${performance.now() - start} ms`);
+		}
 	});
 
 	it("rejects O(nLocals * body) CPU DoS and O(nLocals * depth) OOM DoS quickly", () => {
