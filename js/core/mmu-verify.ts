@@ -645,7 +645,7 @@ function readBlockArity(r: Reader, types: FuncType[]): { params: number; results
 function readMemArg(r: Reader): { memIdx: number; offset: bigint } {
 	const flags = r.uleb32();
 	// The alignment is of 16 bytes at most, and one bit says that a memory is named
-	if ((flags & ~0x40) > 4) throw new MmuVerifyError(`invalid memarg flags 0x${flags.toString(16)}`);
+	if ((flags & ~0x40) >>> 0 > 4) throw new MmuVerifyError(`invalid memarg flags 0x${flags.toString(16)}`);
 	const memIdx = (flags & 0x40) !== 0 ? r.uleb32() : 0;
 	const offset = r.uleb64();
 	if (memIdx > 1) throw new MmuVerifyError(`invalid memory index ${memIdx}`);

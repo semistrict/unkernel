@@ -961,6 +961,14 @@ describe("MMU load-time verifier: Attack Class 9 — bytes that the engine reads
 		}), /unverified memory 0/);
 	});
 
+	it("rejects flags of a memory operand that mean nothing", () => {
+		for (const flags of [5, 0x20, 0x80, 0x80000002, 0xffffffff]) {
+			assertRejected(buildMmuModule({
+				targetCode: [0x20, 0, 0x28, ...uleb(flags), 0, 0x1a, 0x42, 0],
+			}), /invalid memarg flags/, false);
+		}
+	});
+
 	it("counts the operands of each instruction as the engine does", () => {
 		const constants = new Map<number, number[]>([
 			[VAL_I32, [0x41, 0]],
