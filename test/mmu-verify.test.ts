@@ -12,15 +12,19 @@ import {
 	G_EPOCH,
 	G_TLS,
 	PT_WRITE_OFFSET,
+	VAL_F32,
+	VAL_F64,
 	VAL_FUNCREF,
 	VAL_I32,
 	VAL_I64,
+	VAL_V128,
 	buildMmuModule,
 	emitValidLoad32,
 	emitValidPbInit,
 	memarg,
 	sleb,
 	str,
+	uleb,
 } from "./mmu-wasm-builder.ts";
 
 /** Assert `bytes` is a valid WebAssembly module (when `wasmValid` is true) AND rejected by `verifyMmuModule`. */
@@ -897,7 +901,9 @@ describe("MMU load-time verifier: Attack Class 8 — abstract-domain, stack-desy
 
 	it("rejects O(nLocals * body) CPU DoS and O(nLocals * depth) OOM DoS quickly", () => {
 		// CPU DoS: 49,000 locals × 20,000 empty loops (~60 KB)
-		const loopCode: number[] = [];
+		// Each with an access to memory, for which values have to be followed
+		const load = emitValidLoad32(0, 1, 2, 3);
+		const loopCode: number[] = [...load, 0x1a];
 		for (let i = 0; i < 20_000; i++) loopCode.push(0x03, 0x40, 0x0b);
 		loopCode.push(0x42, 0);
 		const t0 = performance.now();
@@ -905,13 +911,111 @@ describe("MMU load-time verifier: Attack Class 8 — abstract-domain, stack-desy
 		assert.ok(performance.now() - t0 < 2000, "CPU DoS took too long to reject");
 
 		// Memory OOM DoS: 49,000 locals × 20,000 nested ifs (~100 KB)
-		const nestCode: number[] = [];
+		const nestCode: number[] = [...load, 0x1a];
 		for (let i = 0; i < 20_000; i++) nestCode.push(0x20, 1, 0x04, 0x40);
 		for (let i = 0; i < 20_000; i++) nestCode.push(0x0b);
 		nestCode.push(0x42, 0);
 		const t1 = performance.now();
 		assertRejected(buildMmuModule({ targetLocals: [[49_000, VAL_I32]], targetCode: nestCode }), /snapshot memory budget|work budget/);
 		assert.ok(performance.now() - t1 < 2000, "OOM DoS took too long to reject");
+	});
+});
+
+describe("MMU load-time verifier: Attack Class 9 — bytes that the engine reads as other instructions", () => {
+	const rawStore = [0x20, 0, 0x41, 1, 0x36, ...memarg(2, 0, 0)];
+	/** Types or tags, so that the number of one, 65, takes two bytes, or is that of `i32.const`. */
+	const MANY = 66;
+
+	it("rejects references to a type of the module, whose number would hide what follows it", () => {
+		assertRejected(buildMmuModule({
+			extraTypes: Array.from({ length: MANY }, () => ({ params: [], results: [] })),
+			// ref.null 65, which looks like ref.null with a type of one byte, and `unreachable`
+			targetCode: [0xd0, 0xc1, 0x00, 0x1a, ...rawStore, 0x42, 0],
+		}), /reference to a type of the module/);
+		assertRejected(buildMmuModule({
+			// select (ref null 0), whose type looks like one of one byte, and `unreachable`
+			targetCode: [0xd0, 0x00, 0xd0, 0x00, 0x41, 0, 0x1c, 1, 0x63, 0x00, 0x1a, ...rawStore, 0x42, 0],
+		}), /reference to a type of the module/);
+		assertRejected(buildMmuModule({
+			extraTypes: Array.from({ length: MANY }, () => ({ params: [], results: [] })),
+			extraDefinedGlobals: [[VAL_FUNCREF, 0, 0xd0, 0xc1, 0x00, 0x0b]],
+		}), /reference to a type of the module/);
+	});
+
+	it("does not take the number of a block's type for a type", () => {
+		// Type 64, whose number in one byte would be that of no type, leaves an i64
+		assertRejected(buildMmuModule({
+			extraTypes: Array.from({ length: 64 - 9 + 1 }, () => ({ params: [], results: [VAL_I64] })),
+			targetLocals: [[3, VAL_I32]], // 1: p, 2: va32, 3: off
+			targetCode: [
+				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
+				0x20, 2, 0x41, ...sleb(0xfff), 0x71, 0x22, 3, 0x41, 3, 0x6a, 0x41, 12, 0x76, 0x72,
+				0x04, VAL_I64, 0x42, 0, 0x05,
+				0x42, 0, // so that there are enough values for a verifier that misses one
+				0x20, 1, 0xad, 0x42, 12, 0x86, 0x20, 3, 0xad, 0x84, // a good address
+				0x02, 0xc0, 0x00, 0x20, 0, 0x0b, // block (type 64): any address
+				0x28, ...memarg(2, 0, 0), 0x1a, 0x1a,
+				0x0b,
+			],
+		}), /unverified memory 0/);
+	});
+
+	it("counts the operands of each instruction as the engine does", () => {
+		const constants = new Map<number, number[]>([
+			[VAL_I32, [0x41, 0]],
+			[VAL_I64, [0x42, 0]],
+			[VAL_F32, [0x43, 0, 0, 0, 0]],
+			[VAL_F64, [0x44, 0, 0, 0, 0, 0, 0, 0, 0]],
+			[VAL_V128, [0xfd, 12, ...new Array<number>(16).fill(0)]],
+		]);
+		const scalars = [VAL_I32, VAL_I64, VAL_F32, VAL_F64];
+		const operands = [
+			...scalars.flatMap((t) => [[t], [t, t], [VAL_V128, t]]),
+			[VAL_V128], [VAL_V128, VAL_V128], [VAL_V128, VAL_V128, VAL_V128],
+		];
+		// The address of the load is no good, which the verifier only says if it is what it takes for the address
+		const probe = (op: number[], types: number[]) => buildMmuModule({
+			targetCode: [0x20, 0, ...types.flatMap((t) => constants.get(t)!), ...op, 0x1a, 0x28, ...memarg(2, 0, 0), 0x1a, 0x42, 0],
+		});
+		const check = (op: number[]): boolean => {
+			const types = operands.find((types) => WebAssembly.validate(probe(op, types)));
+			if (types) assertRejected(probe(op, types), /unverified memory 0 .*addr kind=va_sum/);
+			return types !== undefined;
+		};
+		let known = 0;
+		for (let c = 0x45; c <= 0xc4; c++) if (check([c])) known++;
+		assert.equal(known, 0xc4 - 0x45 + 1);
+		for (let sub = 0; sub <= 7; sub++) assert.ok(check([0xfc, sub]));
+		known = 0;
+		const isAccess = (sub: number) => sub <= 11 || (sub >= 84 && sub <= 93);
+		const immediates = (sub: number) => sub === 13 ? new Array<number>(16).fill(0) : sub >= 21 && sub <= 34 ? [0] : [];
+		for (let sub = 13; sub < 0x114; sub++) if (!isAccess(sub) && check([0xfd, ...uleb(sub), ...immediates(sub)])) known++;
+		assert.equal(known, 213 + 20); // but for v128.const and accesses to memory; and those of relaxed SIMD
+	});
+
+	it("sees that a function calls the kernel after a catch whose tag looks like an instruction", () => {
+		assertRejected(buildMmuModule({
+			tags: Array.from({ length: MANY }, () => 3),
+			targetLocals: [[3, VAL_I32], [1, VAL_I64]], // 4: pb
+			targetCode: [
+				...emitValidPbInit(0, 1, 2, 3, 4, false, 16),
+				0x10, 10,
+				0x20, 4, 0x50, 0x04, 0x40, 0x05,
+				0x20, 4, 0x28, ...memarg(2, 0, 0), 0x1a,
+				0x0b, 0x42, 0,
+			],
+			extraDefFuncs: [{
+				typeIdx: 3,
+				locals: [],
+				code: [
+					0x06, 0x40, 0x08, 0, // try, throw 0
+					0x07, 65, // catch 65, which looks like i32.const
+					0x10, 1, 0x23, G_EPOCH, 0x42, 1, 0x7c, 0x24, G_EPOCH, 0x1a, // kw_uk_preempt
+					0x0b,
+				],
+			}],
+		}), /stale\/epoch-pending PB|unverified memory 0/);
 	});
 });
 

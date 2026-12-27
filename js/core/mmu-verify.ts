@@ -29,6 +29,7 @@ const PT_WRITE_OFFSET = 4 * 1024 * 1024;
 const PAGE_SIZE = 4096;
 const PAGE_MASK = 0xfff;
 const MAX_TABLE_SIZE = 1 << 20; // 1M slots max
+const MAX_LOCALS = 65536;
 
 const VAL_I32 = 0x7f;
 const VAL_I64 = 0x7e;
@@ -173,6 +174,12 @@ class Reader {
 		}
 	}
 
+	/** A number of at most `max` bytes, whatever it is. */
+	skipLeb(max: number): void {
+		for (let i = 0; i < max; i++) if ((this.byte() & 0x80) === 0) return;
+		throw new MmuVerifyError("leb overflow");
+	}
+
 	name(): string {
 		const len = this.uleb32();
 		const bytes = this.take(len);
@@ -188,6 +195,19 @@ function isNumericValType(t: number): boolean {
 
 function isValidValType(t: number): boolean {
 	return isNumericValType(t) || t === VAL_FUNCREF || t === VAL_EXTERNREF || t === VAL_EXNREF;
+}
+
+function readValType(r: Reader): number {
+	const t = r.byte();
+	if (t === 0x63 || t === 0x64) throw new MmuVerifyError("reference to a type of the module");
+	if (!isValidValType(t)) throw new MmuVerifyError(`invalid valtype 0x${t.toString(16)}`);
+	return t;
+}
+
+/** What `ref.null` is of. The type could be one of the module's too, by a number of any length. */
+function readRefType(r: Reader): void {
+	const t = r.byte();
+	if (t !== VAL_FUNCREF && t !== VAL_EXTERNREF && t !== VAL_EXNREF) throw new MmuVerifyError("reference to a type of the module");
 }
 
 function sigMatches(ft: FuncType, params: readonly number[], results: readonly number[]): boolean {
@@ -279,7 +299,6 @@ type SymVal =
 	| { k: "chunk_bound"; vaIds: number[]; backVaIds: number[] }
 	| { k: "pb"; write: boolean; span: number; srcLoc: number; srcVer: number; state: "valid" | "epoch_pending"; savedEpochLoc: number; pbEpochTag: number }
 	| { k: "epoch" }
-	| { k: "epoch_plus1" }
 	| { k: "saved_epoch"; loc: number; locVer: number; tag: number }
 	| { k: "cond"; factsOnZero: Fact[]; factsOnNonZero: Fact[] };
 
@@ -595,7 +614,6 @@ interface ModuleCtx {
 	nImpFuncs: number;
 	nTotalFuncs: number;
 	fFault: number;
-	fPreempt: number;
 	gTlsSet: Set<number>;
 	gMmuEpoch: number;
 	nTotalGlobals: number;
@@ -603,8 +621,6 @@ interface ModuleCtx {
 	nDataSegs: number;
 	nElemSegs: number;
 	nTags: number;
-	globalTypes: Uint8Array;
-	globalMut: Uint8Array;
 	leafNoKernel: Uint8Array;
 	faultWrappers: Set<number>;
 	xlateHelpers: Map<number, boolean>; // funcIdx -> isWrite (returns verified single-page PA for param 0!)
@@ -613,37 +629,27 @@ interface ModuleCtx {
 	moduleWorkUsed: number;
 }
 
-function blockArity(bt: number, types: FuncType[]): { params: number; results: number } {
-	if (bt === 0x40) return { params: 0, results: 0 };
-	if (bt === VAL_I32 || bt === VAL_I64 || bt === VAL_F32 || bt === VAL_F64 || bt === VAL_V128 || bt === VAL_FUNCREF || bt === VAL_EXTERNREF || bt === VAL_EXNREF) {
-		return { params: 0, results: 1 };
-	}
-	if (bt < 0 || bt >= types.length) throw new MmuVerifyError(`invalid blocktype ${bt}`);
-	const ft = types[bt]!;
-	return { params: ft.params.length, results: ft.results.length };
+/** How many values a block takes and leaves, by the type that comes next: none, that of a value, or the number of one. */
+function readBlockArity(r: Reader, types: FuncType[]): { params: number; results: number } {
+	const b = r.byte();
+	if (b === 0x40) return { params: 0, results: 0 };
+	if (isValidValType(b)) return { params: 0, results: 1 };
+	r.pos--;
+	// In more than one byte, it can be what one of the above is
+	const index = r.sleb32();
+	const type = types[index];
+	if (!type) throw new MmuVerifyError(`invalid blocktype ${index}`);
+	return { params: type.params.length, results: type.results.length };
 }
 
-function readBlockType(r: Reader): number {
-	const b = r.buf[r.pos];
-	if (b === undefined) throw new MmuVerifyError("truncated blocktype");
-	if (b === 0x40 || b === VAL_I32 || b === VAL_I64 || b === VAL_F32 || b === VAL_F64 || b === VAL_V128 || b === VAL_FUNCREF || b === VAL_EXTERNREF || b === VAL_EXNREF) {
-		r.pos++;
-		return b;
-	}
-	return r.sleb32();
-}
-
-function readMemArg(r: Reader): { align: number; memIdx: number; offset: bigint } {
-	const rawAlign = r.uleb32();
-	let align = rawAlign;
-	let memIdx = 0;
-	if ((rawAlign & 0x40) !== 0) {
-		align = rawAlign & 0x3f;
-		memIdx = r.uleb32();
-	}
+function readMemArg(r: Reader): { memIdx: number; offset: bigint } {
+	const flags = r.uleb32();
+	// The alignment is of 16 bytes at most, and one bit says that a memory is named
+	if ((flags & ~0x40) > 4) throw new MmuVerifyError(`invalid memarg flags 0x${flags.toString(16)}`);
+	const memIdx = (flags & 0x40) !== 0 ? r.uleb32() : 0;
 	const offset = r.uleb64();
 	if (memIdx > 1) throw new MmuVerifyError(`invalid memory index ${memIdx}`);
-	return { align, memIdx, offset };
+	return { memIdx, offset };
 }
 
 /** Skip a constant expression while checking `ref.func` only targets defined functions. */
@@ -664,7 +670,7 @@ function verifyConstExpr(r: Reader, nImpFuncs: number, nTotalFuncs: number): { i
 			case 0x43: r.take(4); break;
 			case 0x44: r.take(8); break;
 			case 0x23: r.uleb32(); break; // global.get
-			case 0xd0: r.byte(); break; // ref.null
+			case 0xd0: readRefType(r); break;
 			case 0xd2: { // ref.func
 				const fidx = r.uleb32();
 				if (fidx < nImpFuncs || fidx >= nTotalFuncs) {
@@ -702,10 +708,7 @@ function isFaultWrapperBody(body: Uint8Array, ft: FuncType, fFault: number, gMmu
 		if (r.byte() !== 0x20 || r.uleb32() !== 0) return false;
 		if (r.byte() !== 0x20 || r.uleb32() !== 1) return false;
 		if (r.byte() !== 0x10 || r.uleb32() !== fFault) return false;
-		if (r.byte() !== 0x23 || r.uleb32() !== gMmuEpoch) return false;
-		if (r.byte() !== 0x42 || r.sleb64() !== 1n) return false;
-		if (r.byte() !== 0x7c) return false;
-		if (r.byte() !== 0x24 || r.uleb32() !== gMmuEpoch) return false;
+		if (!readEpochBump(r, gMmuEpoch)) return false;
 		// Optional dead no-inline pad: i32.const 0; if void; nop*; end
 		if (!r.atEnd() && r.buf[r.pos] === 0x41) {
 			r.pos++;
@@ -788,46 +791,90 @@ function detectXlateHelperBody(body: Uint8Array, ft: FuncType, faultWrappers: Se
 	}
 }
 
-/** Fast scan of a defined function body to build the call-graph for `leafNoKernel`. */
-function scanCallGraph(body: Uint8Array, nImpFuncs: number, callees: number[]): boolean {
+/** What a function does, as far as its instructions say it without what their operands are. */
+interface FunctionScan {
+	/** Whether it reads or writes memory 0 itself, so that `verifyFunction` has to follow its addresses. */
+	accessesMemory: boolean;
+	/** Whether it calls an import, or a function from a table. */
+	callsOut: boolean;
+	/** The defined functions that it calls. */
+	callees: number[];
+}
+
+/** `g_mmu_epoch += 1`, as `wasm_mmu.zig` writes it. */
+function readEpochBump(r: Reader, gMmuEpoch: number): boolean {
+	return r.byte() === 0x23 && r.uleb32() === gMmuEpoch
+		&& r.byte() === 0x42 && r.sleb64() === 1n
+		&& r.byte() === 0x7c
+		&& r.byte() === 0x24 && r.uleb32() === gMmuEpoch;
+}
+
+/**
+ * Checks each instruction of a function by itself: that it is one that a program may have, and that
+ * what it names is there and is the program's. What `verifyFunction` checks comes on top of this.
+ *
+ * A mistake about where an instruction ends would hide what follows it from both, so that whatever
+ * is not decoded here exactly as an engine does is refused.
+ */
+function scanFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): FunctionScan {
+	const funcIdx = ctx.nImpFuncs + fi;
 	const r = new Reader(body);
-	const ng = r.uleb32();
-	for (let i = 0; i < ng; i++) {
-		r.uleb32();
-		r.byte();
+	const scan: FunctionScan = { accessesMemory: false, callsOut: false, callees: [] };
+	let opPos = 0;
+	const refuse = (why: string): never => {
+		throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: ${why}`);
+	};
+	const check = (index: number, count: number, what: string): void => {
+		if (index >= count) refuse(`invalid ${what} ${index}`);
+	};
+	/** Memory 0, which only `verifyFunction` can allow it to use. */
+	const useMemory = (memIdx: number, what: string): void => {
+		if (memIdx !== 0) refuse(`forbidden ${what} memory ${memIdx}`);
+		scan.accessesMemory = true;
+	};
+
+	const nGroups = r.uleb32();
+	let nDeclared = 0;
+	for (let g = 0; g < nGroups; g++) {
+		nDeclared += r.uleb32();
+		if (nDeclared > MAX_LOCALS) refuse("too many locals");
+		const vt = r.byte();
+		if (!isValidValType(vt)) refuse(`invalid local type 0x${vt.toString(16)}`);
 	}
-	let mayTouchKernel = false;
+
+	/** Whether `g_mmu_epoch += 1` is what comes right before the instruction. */
+	let bumped = false;
 	while (!r.atEnd()) {
+		opPos = r.pos;
 		const c = r.byte();
-		if ((c >= 0x28 && c <= 0x3e) || c === 0x3f || c === 0x40) {
-			if (c <= 0x3e) {
-				const ma = readMemArg(r);
-				if (ma.memIdx === 0) mayTouchKernel = true;
-			} else {
-				r.uleb32();
-			}
-			continue;
-		}
+		const wasBumped: boolean = bumped;
+		bumped = false;
 		switch (c) {
-			case 0x00: case 0x01: case 0x05: case 0x0a: case 0x0b: case 0x0f: case 0x1a: case 0x1b:
-			case 0x07: case 0x19: case 0xd1:
+			case 0x01: // nop
+				bumped = wasBumped;
 				break;
-			case 0x02: case 0x03: case 0x04: case 0x06:
-				readBlockType(r);
+			case 0x00: case 0x05: case 0x0a: case 0x0b: case 0x0f: case 0x19: case 0x1a: case 0x1b: case 0xd1:
+				break;
+			case 0x02: case 0x03: case 0x04: case 0x06: // block, loop, if, try
+				readBlockArity(r, ctx.types);
 				break;
 			case 0x1f: { // try_table
-				readBlockType(r);
+				readBlockArity(r, ctx.types);
 				const nc = r.uleb32();
 				for (let i = 0; i < nc; i++) {
-					const k = r.byte();
-					if (k < 2) r.uleb32();
-					r.uleb32();
+					const kind = r.byte();
+					if (kind > 3) refuse(`invalid catch kind ${kind}`);
+					if (kind < 2) check(r.uleb32(), ctx.nTags, "tag");
+					r.uleb32(); // label
 				}
 				break;
 			}
-			case 0x08: case 0x09: case 0x0c: case 0x0d: case 0x18:
-			case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26:
-			case 0xd0: case 0xd2:
+			case 0x07: // catch
+			case 0x08: // throw
+				check(r.uleb32(), ctx.nTags, "tag");
+				break;
+			case 0x09: case 0x0c: case 0x0d: case 0x18: // rethrow, br, br_if, delegate
+			case 0x20: case 0x21: case 0x22: // local.get, local.set, local.tee
 				r.uleb32();
 				break;
 			case 0x0e: { // br_table
@@ -835,109 +882,177 @@ function scanCallGraph(body: Uint8Array, nImpFuncs: number, callees: number[]): 
 				for (let i = 0; i <= n; i++) r.uleb32();
 				break;
 			}
-			case 0x10: case 0x12: { // call / return_call
+			case 0x10: { // call
 				const f = r.uleb32();
-				if (f < nImpFuncs) mayTouchKernel = true;
-				else callees.push(f - nImpFuncs);
+				check(f, ctx.nTotalFuncs, "call target");
+				if (f >= ctx.nImpFuncs) {
+					scan.callees.push(f - ctx.nImpFuncs);
+					break;
+				}
+				scan.callsOut = true;
+				if (!readEpochBump(r, ctx.gMmuEpoch)) refuse("imported call not immediately followed by g_mmu_epoch += 1");
+				bumped = true;
 				break;
 			}
-			case 0x11: case 0x13: // call_indirect / return_call_indirect
-				r.uleb32();
-				r.uleb32();
-				mayTouchKernel = true;
+			case 0x12: { // return_call
+				const f = r.uleb32();
+				check(f, ctx.nTotalFuncs, "return_call target");
+				if (f >= ctx.nImpFuncs) {
+					scan.callees.push(f - ctx.nImpFuncs);
+					break;
+				}
+				scan.callsOut = true;
+				if (!wasBumped) refuse(`return_call to import ${f} not preceded by g_mmu_epoch += 1`);
+				break;
+			}
+			case 0x11: case 0x13: // call_indirect, return_call_indirect
+				check(r.uleb32(), ctx.types.length, "type of an indirect call");
+				check(r.uleb32(), ctx.nTables, "table index");
+				scan.callsOut = true;
 				break;
 			case 0x1c: { // select t*
 				const n = r.uleb32();
-				r.take(n);
+				for (let i = 0; i < n; i++) readValType(r);
 				break;
 			}
-			case 0x41: r.sleb32(); break;
-			case 0x42: r.sleb64(); break;
-			case 0x43: r.take(4); break;
-			case 0x44: r.take(8); break;
+			case 0x23: { // global.get
+				const g = r.uleb32();
+				check(g, ctx.nTotalGlobals, "global.get");
+				if (g !== ctx.gMmuEpoch) break;
+				// Either to add one to it, or to compare it with later
+				const next = r.pos;
+				r.pos = opPos;
+				bumped = readEpochBump(r, ctx.gMmuEpoch);
+				if (!bumped) r.pos = next;
+				break;
+			}
+			case 0x24: { // global.set
+				const g = r.uleb32();
+				check(g, ctx.nTotalGlobals, "global.set");
+				if (ctx.gTlsSet.has(g)) refuse("forbidden global.set on env.kw_uk_tls");
+				if (g === ctx.gMmuEpoch) refuse("forbidden non-increment global.set on g_mmu_epoch");
+				break;
+			}
+			case 0x25: case 0x26: // table.get, table.set
+				check(r.uleb32(), ctx.nTables, "table index");
+				break;
+			case 0x3f: // memory.size: of the machine's, which are not the program's
+				refuse("forbidden memory.size in MMU guest");
+				break;
+			case 0x40:
+				refuse("forbidden memory.grow in MMU guest");
+				break;
+			case 0x41: r.skipLeb(5); break; // i32.const
+			case 0x42: r.skipLeb(10); break; // i64.const
+			case 0x43: r.take(4); break; // f32.const
+			case 0x44: r.take(8); break; // f64.const
+			case 0xd0: readRefType(r); break; // ref.null
+			case 0xd2: { // ref.func
+				const f = r.uleb32();
+				if (f < ctx.nImpFuncs || f >= ctx.nTotalFuncs) refuse(`ref.func ${f} targets imported/invalid function`);
+				break;
+			}
 			case 0xfc: {
 				const sub = r.uleb32();
-				if (sub <= 7) {
-					// trunc_sat
-				} else if (sub === 8) { // memory.init
-					r.uleb32();
-					r.byte();
-					mayTouchKernel = true;
-				} else if (sub === 9 || sub === 13 || sub === 15 || sub === 16 || sub === 17) {
-					r.uleb32();
-				} else if (sub === 10) { // memory.copy
-					r.byte();
-					r.byte();
-					mayTouchKernel = true;
-				} else if (sub === 11) { // memory.fill
-					r.byte();
-					mayTouchKernel = true;
-				} else if (sub === 12 || sub === 14) { // table.init / table.copy
-					r.uleb32();
-					r.uleb32();
-				} else {
-					throw new MmuVerifyError(`unknown 0xfc subop ${sub}`);
+				if (sub <= 7) break; // saturating truncations
+				switch (sub) {
+					case 8: // memory.init
+						check(r.uleb32(), ctx.nDataSegs, "data seg");
+						useMemory(r.byte(), "memory.init into");
+						break;
+					case 9: // data.drop
+						check(r.uleb32(), ctx.nDataSegs, "data.drop");
+						break;
+					case 10: { // memory.copy
+						const dst = r.byte();
+						const src = r.byte();
+						if (dst !== 0 || src !== 0) refuse(`forbidden memory.copy dst=${dst} src=${src}`);
+						scan.accessesMemory = true;
+						break;
+					}
+					case 11: // memory.fill
+						useMemory(r.byte(), "memory.fill into");
+						break;
+					case 12: // table.init
+						check(r.uleb32(), ctx.nElemSegs, "table.init");
+						check(r.uleb32(), ctx.nTables, "table index");
+						break;
+					case 13: // elem.drop
+						check(r.uleb32(), ctx.nElemSegs, "elem.drop");
+						break;
+					case 14: // table.copy
+						check(r.uleb32(), ctx.nTables, "table index");
+						check(r.uleb32(), ctx.nTables, "table index");
+						break;
+					case 15:
+						refuse("forbidden table.grow in MMU guest");
+						break;
+					case 16: case 17: // table.size, table.fill
+						check(r.uleb32(), ctx.nTables, "table index");
+						break;
+					default:
+						refuse(`unknown 0xfc subop ${sub}`);
 				}
 				break;
 			}
 			case 0xfd: {
 				const sub = r.uleb32();
-				if (simdMemInfo(sub)) {
-					const ma = readMemArg(r);
-					if (ma.memIdx === 0) mayTouchKernel = true;
-					if (sub >= 84 && sub <= 91) r.byte();
-				} else if (sub === 12 || sub === 13) {
+				const smi = simdMemInfo(sub);
+				if (smi) {
+					useMemory(readMemArg(r).memIdx, "SIMD access to");
+					if (smi.isLane) r.byte();
+				} else if (sub === 12 || sub === 13) { // v128.const, i8x16.shuffle
 					r.take(16);
-				} else if (sub >= 21 && sub <= 34) {
+				} else if (sub >= 21 && sub <= 34) { // extract_lane, replace_lane
 					r.byte();
+				} else if (simdArity(sub) === 0) {
+					refuse(`unknown SIMD subop 0xfd ${sub}`);
 				}
 				break;
 			}
 			case 0xfe: {
 				const sub = r.uleb32();
-				if (sub === 0x03) {
-					r.byte();
-				} else if (atomicOpInfo(sub)) {
-					const ma = readMemArg(r);
-					if (ma.memIdx === 0) mayTouchKernel = true;
-				} else {
-					throw new MmuVerifyError(`unknown 0xfe subop ${sub}`);
-				}
+				if (!atomicOpInfo(sub)) refuse(`unknown atomic subop 0xfe ${sub}`);
+				if (sub === 0x03) r.byte(); // atomic.fence
+				else useMemory(readMemArg(r).memIdx, "atomic on");
 				break;
 			}
 			default:
-				// All single-byte numeric/conversion/sign-ext ops 0x45..0xc4 have no immediates.
-				if (c < 0x45 || c > 0xc4) {
-					throw new MmuVerifyError(`unsupported opcode 0x${c.toString(16)}`);
+				if (scalarMemInfo(c)) {
+					const ma = readMemArg(r);
+					if (ma.memIdx === 0) {
+						scan.accessesMemory = true;
+					} else {
+						// Of memory 1, the page table, only the entries that are for programs to read.
+						if (c !== 0x28) refuse(`forbidden opcode 0x${c.toString(16)} on memory 1 (pt)`);
+						if (ma.offset !== 0n && ma.offset !== BigInt(PT_WRITE_OFFSET)) refuse(`invalid pt load offset ${ma.offset}`);
+					}
+				} else if (!isBinaryNumeric(c) && !isUnaryNumeric(c)) {
+					refuse(`unsupported opcode 0x${c.toString(16)}`);
 				}
 				break;
 		}
 	}
-	return !mayTouchKernel;
+	return scan;
 }
 
 /**
- * Verify a single defined function body with full symbolic MMU SFI enforcement.
+ * Verifies that a function reads and writes memory 0 only at addresses that it has translated, by
+ * following what its values are. `scanFunction` has checked its instructions one by one.
  */
 function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 	const funcIdx = ctx.nImpFuncs + fi;
 	const ft = ctx.types[ctx.defFuncTypes[fi]!]!;
 	const r = new Reader(body);
 
-	// Parse local declarations
 	const nGroups = r.uleb32();
-	let nDeclared = 0;
 	const localTypes: number[] = Array.from(ft.params);
 	for (let g = 0; g < nGroups; g++) {
 		const cnt = r.uleb32();
 		const vt = r.byte();
-		if (!isValidValType(vt)) throw new MmuVerifyError(`fn ${funcIdx}: invalid local type 0x${vt.toString(16)}`);
-		nDeclared += cnt;
-		if (nDeclared > 65536) throw new MmuVerifyError(`fn ${funcIdx}: too many locals`);
 		for (let i = 0; i < cnt; i++) localTypes.push(vt);
 	}
 	const nLocals = localTypes.length;
-	const codeStart = r.pos;
 
 	let nextVaId = 1;
 	let faultEpoch = 0;
@@ -971,10 +1086,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 	const MAX_LIVE_SNAPSHOT_SLOTS = 2_000_000;
 	let work = 0;
 	let liveSnapshotSlots = 0;
-	/** Non-zero right after an imported `call`: MUST see epoch bump before any other effect! */
-	let mustBumpEpochStep = 0; // 0=idle, 1=expect global.get gMmuEpoch, 2=expect i64.const 1, 3=expect i64.add, 4=expect global.set gMmuEpoch
-	/** True right after a verified `global.set gMmuEpoch (gMmuEpoch + 1)` (satisfies `return_call` to import). */
-	let justBumpedEpoch = false;
 
 	const frames: CtrlFrame[] = [{
 		kind: "func",
@@ -1033,7 +1144,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			const k = stack[i]!.k;
 			if (
 				k === "epoch" ||
-				k === "epoch_plus1" ||
 				k === "pb" ||
 				k === "pt_pfn" ||
 				k === "pfn_shl" ||
@@ -1314,50 +1424,14 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 		const opPos = r.pos;
 		const c = r.byte();
 
-		// Enforce immediate `$g_mmu_epoch += 1` right after any imported `call`!
-		if (mustBumpEpochStep > 0) {
-			if (mustBumpEpochStep === 1 && c === 0x23) {
-				const g = r.uleb32();
-				if (g !== ctx.gMmuEpoch) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: missing g_mmu_epoch bump after imported call`);
-				push({ k: "epoch" });
-				mustBumpEpochStep = 2;
-				continue;
-			} else if (mustBumpEpochStep === 2 && c === 0x42) {
-				const v = r.sleb64();
-				if (v !== 1n) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: missing g_mmu_epoch +1 after imported call`);
-				push({ k: "const", v: 1n });
-				mustBumpEpochStep = 3;
-				continue;
-			} else if (mustBumpEpochStep === 3 && c === 0x7c) {
-				pop();
-				pop();
-				push({ k: "epoch_plus1" });
-				mustBumpEpochStep = 4;
-				continue;
-			} else if (mustBumpEpochStep === 4 && c === 0x24) {
-				const g = r.uleb32();
-				if (g !== ctx.gMmuEpoch) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: missing global.set g_mmu_epoch after imported call`);
-				pop();
-				mustBumpEpochStep = 0;
-				justBumpedEpoch = true;
-				continue;
-			} else {
-				throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: imported call not immediately followed by g_mmu_epoch += 1`);
-			}
-		}
-
-		const prevJustBumped: boolean = justBumpedEpoch;
-		justBumpedEpoch = false;
-
 		switch (c) {
 			case 0x00: // unreachable
 				unreachable = true;
 				break;
 			case 0x01: // nop
-				justBumpedEpoch = prevJustBumped;
 				break;
 			case 0x02: { // block
-				const ar = blockArity(readBlockType(r), ctx.types);
+				const ar = readBlockArity(r, ctx.types);
 				popN(ar.params);
 				const sh = stack.length;
 				for (let i = 0; i < ar.params; i++) push(UNK);
@@ -1374,7 +1448,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				break;
 			}
 			case 0x03: { // loop
-				const ar = blockArity(readBlockType(r), ctx.types);
+				const ar = readBlockArity(r, ctx.types);
 				popN(ar.params);
 				// Scrub any pre-loop version-stamped cond/PB/PA/epoch carried on the operand stack across the loop.
 				scrubStackOnCall();
@@ -1420,7 +1494,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			}
 			case 0x04: { // if
 				const cond = pop();
-				const ar = blockArity(readBlockType(r), ctx.types);
+				const ar = readBlockArity(r, ctx.types);
 				popN(ar.params);
 				const sh = stack.length;
 				for (let i = 0; i < ar.params; i++) push(UNK);
@@ -1500,7 +1574,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				break;
 			}
 			case 0x06: { // try (legacy EH)
-				const ar = blockArity(readBlockType(r), ctx.types);
+				const ar = readBlockArity(r, ctx.types);
 				popN(ar.params);
 				const sh = stack.length;
 				for (let i = 0; i < ar.params; i++) push(UNK);
@@ -1517,16 +1591,10 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				break;
 			}
 			case 0x1f: { // try_table (standard EH)
-				const ar = blockArity(readBlockType(r), ctx.types);
+				const ar = readBlockArity(r, ctx.types);
 				const nc = r.uleb32();
 				for (let i = 0; i < nc; i++) {
-					const ck = r.byte();
-					if (ck < 2) {
-						const tag = r.uleb32();
-						if (tag >= ctx.nTags) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid tag ${tag}`);
-					} else if (ck > 3) {
-						throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid catch kind ${ck}`);
-					}
+					if (r.byte() < 2) r.uleb32(); // tag
 					const depth = r.uleb32();
 					const tidx = frames.length - 1 - depth;
 					if (tidx < 0) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid try_table catch depth ${depth}`);
@@ -1561,8 +1629,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				break;
 			}
 			case 0x07: { // catch
-				const tag = r.uleb32();
-				if (tag >= ctx.nTags) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid catch tag ${tag}`);
+				r.uleb32(); // tag
 				const top = frames[frames.length - 1]!;
 				if (top.kind !== "try") throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: catch outside try`);
 				if (!unreachable) recordBranchToFrame(0);
@@ -1791,7 +1858,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				break;
 			case 0x10: { // call
 				const fidx = r.uleb32();
-				if (fidx >= ctx.nTotalFuncs) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid call target ${fidx}`);
 				const tidx = fidx < ctx.nImpFuncs ? ctx.impFuncTypes[fidx]! : ctx.defFuncTypes[fidx - ctx.nImpFuncs]!;
 				const cft = ctx.types[tidx]!;
 				const args: SymVal[] = new Array(cft.params.length);
@@ -1800,7 +1866,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				if (fidx < ctx.nImpFuncs) {
 					// Imported kernel/host function!
 					invalidateAllHard();
-					mustBumpEpochStep = 1;
 					if (fidx === ctx.fFault && args.length === 2) {
 						const vaArg = args[0]!;
 						const wArg = args[1]!;
@@ -1839,35 +1904,23 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				break;
 			}
 			case 0x11: { // call_indirect
-				const tidx = r.uleb32();
-				const tableIdx = r.uleb32();
-				if (tidx >= ctx.types.length) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid call_indirect type ${tidx}`);
-				if (tableIdx >= ctx.nTables) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid table index ${tableIdx}`);
-				const cft = ctx.types[tidx]!;
+				const cft = ctx.types[r.uleb32()]!;
+				r.uleb32(); // table
 				pop(); // index
 				popN(cft.params.length);
 				markEpochPending();
 				for (let i = 0; i < cft.results.length; i++) push(UNK);
 				break;
 			}
-			case 0x12: { // return_call
-				const fidx = r.uleb32();
-				if (fidx >= ctx.nTotalFuncs) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid return_call target ${fidx}`);
-				if (fidx < ctx.nImpFuncs && !prevJustBumped) {
-					throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: return_call to import ${fidx} not preceded by g_mmu_epoch += 1`);
-				}
+			case 0x12: // return_call
+				r.uleb32();
 				unreachable = true;
 				break;
-			}
-			case 0x13: { // return_call_indirect
-				const tidx = r.uleb32();
-				const tableIdx = r.uleb32();
-				if (tidx >= ctx.types.length || tableIdx >= ctx.nTables) {
-					throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid return_call_indirect`);
-				}
+			case 0x13: // return_call_indirect
+				r.uleb32(); // type
+				r.uleb32(); // table
 				unreachable = true;
 				break;
-			}
 			case 0x1a: // drop
 				pop();
 				break;
@@ -2023,48 +2076,26 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				break;
 			}
 			case 0x23: { // global.get
-				const gidx = r.uleb32();
-				if (gidx >= ctx.nTotalGlobals) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid global.get ${gidx}`);
-				if (gidx === ctx.gMmuEpoch) {
+				if (r.uleb32() === ctx.gMmuEpoch) {
 					push({ k: "epoch" });
 				} else {
 					push(UNK);
 				}
 				break;
 			}
-			case 0x24: { // global.set
-				const gidx = r.uleb32();
-				if (gidx >= ctx.nTotalGlobals) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid global.set ${gidx}`);
-				const v = pop();
-				if (ctx.gTlsSet.has(gidx)) {
-					throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden global.set on env.kw_uk_tls`);
-				}
-				if (gidx === ctx.gMmuEpoch) {
-					if (!unreachable && v.k !== "epoch_plus1") {
-						throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden non-increment global.set on g_mmu_epoch`);
-					}
-					justBumpedEpoch = true;
-				}
+			case 0x24: // global.set
+				r.uleb32();
+				pop();
 				break;
-			}
-			case 0x25: { // table.get
-				const t = r.uleb32();
-				if (t >= ctx.nTables) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid table.get ${t}`);
+			case 0x25: // table.get
+				r.uleb32();
 				pop();
 				push(UNK);
 				break;
-			}
-			case 0x26: { // table.set
-				const t = r.uleb32();
-				if (t >= ctx.nTables) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid table.set ${t}`);
-				pop();
-				pop();
+			case 0x26: // table.set
+				r.uleb32();
+				popN(2);
 				break;
-			}
-			case 0x3f: // memory.size: of the machine's, which are not the program's
-				throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden memory.size in MMU guest`);
-			case 0x40: // memory.grow
-				throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden memory.grow in MMU guest`);
 			case 0x41: // i32.const
 				push(makeConst(r.sleb32()));
 				break;
@@ -2075,14 +2106,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			case 0x44: r.take(8); push(UNK); break;
 			case 0xd0: r.byte(); push(UNK); break; // ref.null
 			case 0xd1: pop(); push(UNK); break; // ref.is_null
-			case 0xd2: { // ref.func
-				const f = r.uleb32();
-				if (f < ctx.nImpFuncs || f >= ctx.nTotalFuncs) {
-					throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: ref.func ${f} targets imported/invalid function`);
-				}
-				push(UNK);
-				break;
-			}
+			case 0xd2: r.uleb32(); push(UNK); break; // ref.func
 			// ---- Comparisons & condition combinators ----
 			case 0x45: { // i32.eqz
 				const a = pop();
@@ -2274,9 +2298,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			case 0x7c: { // i64.add
 				const b = pop();
 				const a = pop();
-				if (a.k === "epoch" && b.k === "const" && b.v === 1n) {
-					push({ k: "epoch_plus1" });
-				} else if (a.k === "const" && a.vaId === undefined && b.k === "const") {
+				if (a.k === "const" && a.vaId === undefined && b.k === "const") {
 					push({ k: "const", v: BigInt.asIntN(64, a.v + b.v) });
 				} else if (a.k === "va_minus1_off" && b.k === "const" && b.v === 1n) {
 					// ((va - 1) & 0xfff) + 1 => back-chunk bound for va!
@@ -2402,59 +2424,36 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					pop();
 					push(UNK);
 				} else if (sub === 8) { // memory.init
-					const segIdx = r.uleb32();
-					const memIdx = r.byte();
-					if (segIdx >= ctx.nDataSegs) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid data seg ${segIdx}`);
-					if (memIdx !== 0) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden memory.init into memory ${memIdx}`);
+					r.uleb32(); // segment
+					r.byte(); // memory
 					const len = pop();
 					pop(); // src_off
 					const dstPa = pop();
 					verifyChunkPa(dstPa, true, len, "memory.init");
-				} else if (sub === 9) { // data.drop
-					const segIdx = r.uleb32();
-					if (segIdx >= ctx.nDataSegs) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid data.drop ${segIdx}`);
+				} else if (sub === 9 || sub === 13) { // data.drop, elem.drop
+					r.uleb32();
 				} else if (sub === 10) { // memory.copy
-					const dstMem = r.byte();
-					const srcMem = r.byte();
-					if (dstMem !== 0 || srcMem !== 0) {
-						throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden memory.copy dst=${dstMem} src=${srcMem}`);
-					}
+					r.take(2); // memories
 					const len = pop();
 					const srcPa = pop();
 					const dstPa = pop();
 					verifyChunkPa(dstPa, true, len, "memory.copy dst");
 					verifyChunkPa(srcPa, false, len, "memory.copy src");
 				} else if (sub === 11) { // memory.fill
-					const memIdx = r.byte();
-					if (memIdx !== 0) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden memory.fill into memory ${memIdx}`);
+					r.byte(); // memory
 					const len = pop();
 					pop(); // val
 					const dstPa = pop();
 					verifyChunkPa(dstPa, true, len, "memory.fill");
-				} else if (sub === 12) { // table.init
-					const elemIdx = r.uleb32();
-					const tabIdx = r.uleb32();
-					if (elemIdx >= ctx.nElemSegs || tabIdx >= ctx.nTables) {
-						throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid table.init`);
-					}
+				} else if (sub === 12 || sub === 14) { // table.init, table.copy
+					r.uleb32();
+					r.uleb32();
 					popN(3);
-				} else if (sub === 13) { // elem.drop
-					const elemIdx = r.uleb32();
-					if (elemIdx >= ctx.nElemSegs) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid elem.drop`);
-				} else if (sub === 14) { // table.copy
-					const d = r.uleb32();
-					const s = r.uleb32();
-					if (d >= ctx.nTables || s >= ctx.nTables) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid table.copy`);
-					popN(3);
-				} else if (sub === 15) { // table.grow
-					throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden table.grow in MMU guest`);
 				} else if (sub === 16) { // table.size
-					const t = r.uleb32();
-					if (t >= ctx.nTables) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid table.size`);
+					r.uleb32();
 					push(UNK);
 				} else if (sub === 17) { // table.fill
-					const t = r.uleb32();
-					if (t >= ctx.nTables) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid table.fill`);
+					r.uleb32();
 					popN(3);
 				} else {
 					throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: unknown 0xfc subop ${sub}`);
@@ -2467,9 +2466,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				if (smi) {
 					const ma = readMemArg(r);
 					if (smi.isLane) r.byte();
-					if (ma.memIdx !== 0) {
-						throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden SIMD access to memory ${ma.memIdx}`);
-					}
 					if (smi.isWrite || smi.isLane) pop(); // v128 val/vec
 					const addr = pop();
 					verifyMem0ScalarOrSimd(addr, smi.isWrite, smi.size, ma.offset, `simd(0xfd ${sub})`);
@@ -2491,21 +2487,18 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					}
 					push(UNK);
 				} else {
-					applySimdNonMemStack(sub, pop, push, funcIdx, opPos);
+					popN(simdArity(sub));
+					push(UNK);
 				}
 				break;
 			}
 			case 0xfe: {
 				const sub = r.uleb32();
-				const aoi = atomicOpInfo(sub);
-				if (!aoi) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: unknown atomic subop 0xfe ${sub}`);
+				const aoi = atomicOpInfo(sub)!;
 				if (sub === 0x03) {
 					r.byte(); // atomic.fence
 				} else {
 					const ma = readMemArg(r);
-					if (ma.memIdx !== 0) {
-						throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden atomic on memory ${ma.memIdx}`);
-					}
 					// Pop value args before address (addr is deepest!)
 					for (let i = 0; i < aoi.pops - 1; i++) pop();
 					const addr = pop();
@@ -2519,13 +2512,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				if (smi) {
 					const ma = readMemArg(r);
 					if (ma.memIdx === 1) {
-						// Only i32.load at offset 0 (pt_read) or 0x400000 (pt_write) allowed on memory 1!
-						if (c !== 0x28) {
-							throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: forbidden opcode 0x${c.toString(16)} on memory 1 (pt)`);
-						}
-						if (ma.offset !== 0n && ma.offset !== BigInt(PT_WRITE_OFFSET)) {
-							throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid pt load offset ${ma.offset}`);
-						}
+						// i32.load of an entry of pt_read or pt_write
 						const idxVal = pop();
 						if (idxVal.k === "vpn_off") {
 							push({
@@ -2569,7 +2556,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			}
 		}
 	}
-	void codeStart;
 }
 
 /** Whether a constant is an address below 4 GiB. */
@@ -2628,20 +2614,9 @@ const SIMD_NON_MEM_ARITY = new Uint8Array([
 	2, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 3,
 ]);
 
-/** Stack effect for non-memory SIMD 0xfd instructions (standard Wasm SIMD128 + relaxed SIMD). */
-function applySimdNonMemStack(
-	sub: number,
-	pop: () => SymVal,
-	push: (v: SymVal) => void,
-	funcIdx: number,
-	opPos: number,
-): void {
-	const arity = sub < SIMD_NON_MEM_ARITY.length ? SIMD_NON_MEM_ARITY[sub]! : 0;
-	if (arity === 0) {
-		throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: unknown SIMD subop 0xfd ${sub}`);
-	}
-	for (let i = 0; i < arity; i++) pop();
-	push(UNK);
+/** How many operands a SIMD instruction takes that has no immediates; 0 if there is none by this number. */
+function simdArity(sub: number): number {
+	return SIMD_NON_MEM_ARITY[sub] ?? 0;
 }
 
 /** Bytes of data and bss that a "dylink.0" section names (tool-conventions, DynamicLinking.md). */
@@ -2695,11 +2670,8 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 	const types: FuncType[] = [];
 	const impFuncTypes: number[] = [];
 	const defFuncTypes: number[] = [];
-	const globalTypes: number[] = [];
-	const globalMut: number[] = [];
 
 	let fFault = -1;
-	let fPreempt = -1;
 	const gTlsSet = new Set<number>();
 	const seenImports = new Set<string>();
 	let nImpMemories = 0;
@@ -2790,7 +2762,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 							if (!sigMatches(ft, [], []) && !sigMatches(ft, [], [VAL_I64]) && !sigMatches(ft, [], [VAL_I32])) {
 								throw new MmuVerifyError("env.kw_uk_preempt has wrong signature");
 							}
-							fPreempt = fidx;
 						} else if (
 							field === "_start" ||
 							field === "kw_resume" ||
@@ -2835,8 +2806,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 						}
 						if (vt !== VAL_I64) throw new MmuVerifyError(`env.${field} must be i64`);
 						if (field === "kw_uk_tls") gTlsSet.add(gidx);
-						globalTypes.push(vt);
-						globalMut.push(mut);
 					} else if (kind === 4) { // tag
 						throw new MmuVerifyError(`forbidden tag import ${mod}.${field}`);
 					} else {
@@ -2899,8 +2868,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 						throw new MmuVerifyError("invalid defined global");
 					}
 					const { isZeroI64 } = verifyConstExpr(sr, impFuncTypes.length, nTotalFuncs);
-					globalTypes.push(vt);
-					globalMut.push(mut);
 					nDefGlobals++;
 					lastDefGlobalIsZeroMutI64 = (vt === VAL_I64 && mut === 1 && isZeroI64);
 				}
@@ -3050,41 +3017,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 	}
 	if (!cr.atEnd()) throw new MmuVerifyError("trailing bytes in code section");
 
-	// Pass 2: call-graph fixed point for `leafNoKernel` and `faultWrappers` detection
-	const leafNoKernel = new Uint8Array(nDefFuncs);
-	const callees: number[][] = new Array(nDefFuncs);
-	const faultWrappers = new Set<number>();
-	const xlateHelpers = new Map<number, boolean>();
-	for (let fi = 0; fi < nDefFuncs; fi++) {
-		const ft = types[defFuncTypes[fi]!]!;
-		if (isFaultWrapperBody(bodies[fi]!, ft, fFault, gMmuEpoch)) {
-			faultWrappers.add(nImpFuncs + fi);
-		}
-		const list: number[] = [];
-		callees[fi] = list;
-		leafNoKernel[fi] = scanCallGraph(bodies[fi]!, nImpFuncs, list) ? 1 : 0;
-	}
-	for (let fi = 0; fi < nDefFuncs; fi++) {
-		const ft = types[defFuncTypes[fi]!]!;
-		const xw = detectXlateHelperBody(bodies[fi]!, ft, faultWrappers);
-		if (xw !== undefined) xlateHelpers.set(nImpFuncs + fi, xw);
-	}
-	let changed = true;
-	while (changed) {
-		changed = false;
-		for (let fi = 0; fi < nDefFuncs; fi++) {
-			if (!leafNoKernel[fi]) continue;
-			for (const cdef of callees[fi]!) {
-				if (cdef >= nDefFuncs || !leafNoKernel[cdef]) {
-					leafNoKernel[fi] = 0;
-					changed = true;
-					break;
-				}
-			}
-		}
-	}
-
-	// Pass 3: full symbolic MMU SFI verification of every defined function!
 	const ctx: ModuleCtx = {
 		types,
 		impFuncTypes,
@@ -3092,26 +3024,45 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 		nImpFuncs,
 		nTotalFuncs,
 		fFault,
-		fPreempt,
 		gTlsSet,
 		gMmuEpoch,
-		nTotalGlobals: globalTypes.length,
+		nTotalGlobals: nImpGlobals + nDefGlobals,
 		nTables,
 		nDataSegs,
 		nElemSegs,
 		nTags,
-		globalTypes: new Uint8Array(globalTypes),
-		globalMut: new Uint8Array(globalMut),
-		leafNoKernel,
-		faultWrappers,
-		xlateHelpers,
+		leafNoKernel: new Uint8Array(nDefFuncs).fill(1),
+		faultWrappers: new Set(),
+		xlateHelpers: new Map(),
 		moduleWorkBudget: Math.max(20_000_000, bytes.length * 1024),
 		moduleWorkUsed: 0,
 	};
+	const typeOf = (fi: number): FuncType => types[defFuncTypes[fi]!]!;
 
+	// Pass 2: every instruction by itself, and who calls whom
+	const accessesMemory: number[] = [];
+	const callers: number[][] = Array.from({ length: nDefFuncs }, () => []);
+	const reachesKernel: number[] = [];
+	const setReachesKernel = (fi: number): void => {
+		if (!ctx.leafNoKernel[fi]) return;
+		ctx.leafNoKernel[fi] = 0;
+		reachesKernel.push(fi);
+	};
 	for (let fi = 0; fi < nDefFuncs; fi++) {
-		verifyFunction(fi, bodies[fi]!, ctx);
+		const scan = scanFunction(fi, bodies[fi]!, ctx);
+		for (const callee of scan.callees) callers[callee]!.push(fi);
+		if (scan.accessesMemory) accessesMemory.push(fi);
+		if (scan.accessesMemory || scan.callsOut) setReachesKernel(fi);
+		if (isFaultWrapperBody(bodies[fi]!, typeOf(fi), fFault, gMmuEpoch)) ctx.faultWrappers.add(nImpFuncs + fi);
 	}
+	while (reachesKernel.length > 0) callers[reachesKernel.pop()!]!.forEach(setReachesKernel);
+	for (let fi = 0; fi < nDefFuncs; fi++) {
+		const isWrite = detectXlateHelperBody(bodies[fi]!, typeOf(fi), ctx.faultWrappers);
+		if (isWrite !== undefined) ctx.xlateHelpers.set(nImpFuncs + fi, isWrite);
+	}
+
+	// Pass 3: the addresses of the functions that use any. In a large program most leave that to helpers.
+	for (const fi of accessesMemory) verifyFunction(fi, bodies[fi]!, ctx);
 
 	return { memSize, functionCount: nDefFuncs };
 }

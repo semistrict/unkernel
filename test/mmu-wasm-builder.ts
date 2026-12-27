@@ -4,6 +4,8 @@
 
 export const VAL_I32 = 0x7f;
 export const VAL_I64 = 0x7e;
+export const VAL_F32 = 0x7d;
+export const VAL_F64 = 0x7c;
 export const VAL_V128 = 0x7b;
 export const VAL_FUNCREF = 0x70;
 export const PT_WRITE_OFFSET = 4 * 1024 * 1024;
