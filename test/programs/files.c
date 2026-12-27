@@ -85,6 +85,43 @@ static int test_shared_and_private(void)
 	return 0;
 }
 
+/* Where a file has nothing on the disk, a program reads zeros, until someone writes there. */
+static int test_holes(void)
+{
+	size_t len = 16 * page_size;
+	unsigned char *shared, *private, *want = calloc(1, len), *got = malloc(len);
+	int fd = new_file();
+
+	CHECK(fd >= 0 && want && got && !ftruncate(fd, len));
+	shared = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	private = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	CHECK(shared != MAP_FAILED && private != MAP_FAILED);
+	CHECK(!memcmp(shared, want, len) && !memcmp(private, want, len));
+
+	private[3 * page_size] = 1;
+	CHECK(shared[3 * page_size] == 0);
+	shared[5 * page_size] = want[5 * page_size] = 2;
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		CHILD_CHECK(private[3 * page_size] == 1 && shared[5 * page_size] == 2);
+		shared[7 * page_size] = 3;
+		private[9 * page_size] = 4;
+		_exit(0);
+	}
+	CHECK(!failed(pid));
+	want[7 * page_size] = 3;
+	CHECK(!memcmp(shared, want, len));
+	CHECK(pread(fd, got, len, 0) == (ssize_t)len && !memcmp(got, want, len));
+	want[3 * page_size] = 1;
+	CHECK(!memcmp(private, want, len));
+	CHECK(!munmap(shared, len) && !munmap(private, len));
+	close(fd);
+	free(want);
+	free(got);
+	return 0;
+}
+
 /* Where the file begins on the disk, or -1 if that is not known or its first @len bytes are not together. */
 static long long place(int fd, size_t len)
 {
@@ -199,6 +236,7 @@ static int test_large(void)
 
 static const struct test tests[] = {
 	{ "shared_and_private", test_shared_and_private },
+	{ "holes", test_holes },
 	{ "large", test_large },
 };
 

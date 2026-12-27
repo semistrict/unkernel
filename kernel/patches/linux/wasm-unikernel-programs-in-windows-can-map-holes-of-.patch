@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 27 Dec 2026 07:09:18 +0200
+Subject: [PATCH] wasm: unikernel: programs in windows can map holes of files
+ on a DAX disk
+
+A read of anonymous memory gets a page of its own in a window, not the zero
+page, which the first write would replace in one more fault. But they had
+that by mm_forbids_zeropage(), and what forbids the zero page is also in the
+way of DAX, which has nothing else to map for a hole of a file: such a read
+ended in SIGBUS. Have do_anonymous_page() ask on its own.
+---
+ arch/wasm/include/asm/pgtable.h |  2 +-
+ mm/memory.c                     | 11 ++++++++++-
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -530,7 +530,7 @@ static inline void update_mmu_cache_pmd(struct vm_area_struct *vma, unsigned lon
+  * that these fit into: malloc() grows it by a page at a time.
+  */
+ bool uk_mm_in_window(struct mm_struct *mm);
+-#define mm_forbids_zeropage uk_mm_in_window
++#define arch_wants_page_for_read uk_mm_in_window
+ unsigned long uk_anon_orders(struct vm_fault *vmf, unsigned long orders);
+ #define arch_anon_orders uk_anon_orders
+ #define arch_reuses_folios uk_mm_in_window
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5475,6 +5475,14 @@ static bool pte_range_none(pte_t *pte, int nr_pages)
+ 	return true;
+ }
+ 
++#ifndef arch_wants_page_for_read
++/*
++ * Whether the first read of anonymous memory maps a page for it already, and not
++ * the zero page, which the first write would replace in one more fault.
++ */
++#define arch_wants_page_for_read(mm)	false
++#endif
++
+ #ifndef arch_anon_orders
+ /* Those of @orders that the fault @vmf on new memory may use. */
+ #define arch_anon_orders(vmf, orders)	(orders)
+@@ -5629,7 +5637,8 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 
+ 	/* Use the zero-page for reads */
+ 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
+-			!mm_forbids_zeropage(vma->vm_mm)) {
++			!mm_forbids_zeropage(vma->vm_mm) &&
++			!arch_wants_page_for_read(vma->vm_mm)) {
+ 		entry = pte_mkspecial(pfn_pte(zero_pfn(vmf->address),
+ 						vma->vm_page_prot));
+ 		vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
