@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 unkernel contributors
-// A position-independent wasm64 program that the kernel runs from a file (arch/wasm/kernel/
+// A wasm64 program that the kernel runs from a file (arch/wasm/kernel/
 // uk_exec.c). `prog suite` runs every test below, most of which spawn `prog <mode>` as a process of
 // its own, and prints "ok NAME" or "not ok NAME: why" for each; `prog bench [SPAWNS]` measures.
 
@@ -265,7 +265,9 @@ static int test_proc(void)
 	snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
 	fd = open(path, O_RDONLY);
 	CHECK(fd >= 0);
-	n = read(fd, buf, sizeof(buf));
+	/* posix_spawn() returns once there is no way back for exec, which is before it puts the arguments there. */
+	while (!(n = pread(fd, buf, sizeof(buf), 0)))
+		usleep(100);
 	close(fd);
 	CHECK(n == 11 && !memcmp(buf, "prog\0sleep\0", 11));
 	CHECK(!kill(pid, SIGKILL) && waitpid(pid, &fd, 0) == pid && WTERMSIG(fd) == SIGKILL);

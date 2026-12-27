@@ -7,8 +7,6 @@
 #
 #   CLANG, AR, RANLIB   LLVM 22's (default: from PATH)
 #   ZIG                 also build libcompiler_rt.a, from its library
-#   PIC=1               position-independent code, for programs that the kernel
-#                       loads at any address of its memory (wasm-ld -pie)
 #
 # Output: $SYSROOT/{include,lib/libc.a,lib/libcompiler_rt.a}, and where a program starts: lib/crt0.o
 # in the kernel's image, lib/crt0_program.o in a file, lib/crt0_fork.o in a file if it uses fork().
@@ -46,13 +44,6 @@ target=(--target=wasm64-unknown-unknown)
 eh=(-mexception-handling -mllvm -wasm-use-legacy-eh=false)
 features=(-matomics -mbulk-memory -msimd128 -mrelaxed-simd -mtail-call -mextended-const
 	"${eh[@]}" -mllvm -wasm-enable-sjlj)
-zig_pic=()
-if [ "${PIC:-0}" = 1 ]; then
-	# Every symbol is the program's own, so nothing needs a GOT entry, and its TLS block is
-	# at a fixed offset from the thread pointer.
-	features+=(-fPIE -ftls-model=local-exec)
-	zig_pic=(-fPIC)
-fi
 clang_include="$("$clang" -print-resource-dir)/include"
 
 (
@@ -103,6 +94,6 @@ PYEOF
 	ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$OBJ/zig-local}" \
 	"$ZIG" build-lib -target wasm64-freestanding \
 		-mcpu mvp+atomics+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals \
-		-OReleaseSmall ${zig_pic[@]+"${zig_pic[@]}"} \
+		-OReleaseSmall \
 		-femit-bin="$SYSROOT/lib/libcompiler_rt.a" "$OBJ/zig-rt/compiler_rt.zig"
 fi

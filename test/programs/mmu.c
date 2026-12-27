@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 unkernel contributors
-// Software-MMU isolated wasm64 program (pic-fork-mmu) testing memory
+// A wasm64 program with an address space of its own testing memory
 // protection, demand paging, mprotect/munmap, MAP_SHARED, unaligned cross-page
 // accesses across non-contiguous CoW physical pages, signals/siglongjmp,
 // pthreads, and Copy-on-Write fork().

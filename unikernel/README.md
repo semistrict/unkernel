@@ -111,23 +111,28 @@ cross-built binary.
 
 ### Programs from files
 
-The kernel also runs `wasm64` programs from its file systems, if they are
-position-independent (`wasm-ld -pie`, so they start with a `dylink.0` section;
-rekernel's toolchain links them with `REKERNEL_LINK_MODE=pic`). `exec`
-(`arch/wasm/kernel/uk_exec.c`) gives such a program zeroed memory for its data
-and its stack, and the host (`js/core/programs.ts`) instantiates it there, on the
-kernel's memory, function table and `kw_sys_*` exports. A system call is a Wasm
-call. `musl/build-sysroot.sh` with `PIC=1` builds their sysroot, and
-`crt/crt0_program.c` is where they start.
+The kernel also runs `wasm64` programs from its file systems, if they are linked
+for it (they start with a `dylink.0` section; rekernel's toolchain links them
+with `REKERNEL_LINK_MODE=program`). Each process has an address space of its own,
+of 4 GiB: the toolchain changes every memory access of a program into one through
+a table of pages, which the kernel keeps (`arch/wasm/kernel/uk_mmu.c`). `exec`
+(`arch/wasm/kernel/uk_exec.c`) makes that address space, and the host
+(`js/core/programs.ts`) instantiates the program, with the kernel's `kw_sys_*`
+exports as imports: a system call is a Wasm call. The host checks first that
+every access goes through the table (`js/core/mmu-verify.ts`), and refuses the
+program otherwise. `crt/crt0_program.c` is where programs start, and
+`crt/crt0_fork.c` where those that use `fork()` do.
 
-- They are processes, with threads, signals, `posix_spawn()` and `execve()`.
-  `fork()` and `vfork()` fail with `ENOSYS`, as a Wasm stack cannot be copied,
-  nor returned to twice, but for programs that are linked for it (see below).
-  `vfork_call()` (`<vfork_call.h>`) runs a function as the child of a `vfork()`
-  instead, for what `posix_spawn()` cannot express.
+- They are processes, with threads, signals, `posix_spawn()`, `execve()`,
+  `mprotect()`, and mappings of files, shared and private.
+- `fork()` is copy-on-write, and works in any thread and in the child of a
+  `vfork_call()`. A Wasm stack cannot be copied, nor returned to twice, so the
+  toolchain gives the functions that `fork()` may be behind a second version:
+  the call stack is unwound into memory, and wound up again in both processes.
+  `vfork()` fails with `ENOSYS`. `vfork_call()` (`<vfork_call.h>`) runs a
+  function as the child of a `vfork()` instead, for what `posix_spawn()` cannot
+  express.
 - All of a program's threads run on the CPU that loaded it.
-- They share the kernel's memory, so there is **no protection** between them,
-  or of the kernel from them. `memoryMiB` has to hold all of them.
 - One that traps gets the signal of the trap (`SIGSEGV`, `SIGILL`, ...) and ends
   alone, and one that loops without a system call is preempted: the
   toolchain puts calls of `kw_uk_preempt()` in its loops.
@@ -135,21 +140,6 @@ call. `musl/build-sysroot.sh` with `PIC=1` builds their sysroot, and
   `int` argument takes 4 bytes there, where musl reads a `long`. The sysroot's
   headers and functions handle that. Code that declares them itself (Rust's
   `libc`) has to pass longs.
-
-A program that uses `fork()` starts in `crt/crt0_fork.c` and goes through
-Binaryen's Asyncify (`REKERNEL_LINK_MODE=pic-fork`). `fork()` unwinds its call
-stack into memory, has the kernel clone the process, and winds the stack up
-again in both. Parent and child have the same addresses, so they take turns:
-the kernel (`arch/wasm/kernel/uk_fork.c`) copies all private memory at `fork()`
-and exchanges it when it switches between the two, which run on one CPU, until
-the child calls `execve()` or exits.
-
-- `fork()` takes 0.15 ms for a small program, and longer the more memory it has.
-- It fails with `ENOSYS` in a signal handler, in a thread other than the first,
-  and in the child of a `vfork_call()`: the call stack has kernel frames there.
-- A child has the thread that called `fork()` only, as always, and shares
-  `MAP_SHARED` memory with its parent. A mapping is shared or private as a
-  whole: a `MAP_FIXED` mapping in a part of one is treated as that one is.
 
 `test/programs.test.ts` tests all of this.
 

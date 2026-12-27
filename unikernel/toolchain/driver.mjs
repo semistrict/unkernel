@@ -58,8 +58,6 @@ const ALLOWED_KERNEL_UNDEFS = new Set([
 	"kw_uk_unmap_exit",
 	"__stack_pointer",
 	"__indirect_function_table",
-	"__memory_base",
-	"__table_base",
 	"__tls_base",
 	"__tls_size",
 	"__tls_align",

@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 unkernel contributors */
 /*
- * What a position-independent program does that the kernel runs from a file
- * (arch/wasm/kernel/uk_exec.c). Its crt0.o calls this on its own stack, with
- * argc, argv, envp and auxv at @sp as an ELF program finds them. The host has
- * set up its memory (__wasm_apply_data_relocs, which wasm-ld exports).
+ * What a program does that the kernel runs from a file (arch/wasm/kernel/
+ * uk_exec.c). Its crt0.o calls this on its own stack, with argc, argv, envp and
+ * auxv at @sp as an ELF program finds them.
  */
 
 #include <elf.h>
@@ -54,7 +53,7 @@ static void describe_tls(size_t *auxv)
 	if (image < 0 && image > -4096)
 		__builtin_trap();
 	image = (image + align - 1) & -align;
-	/* __tls_base is at this offset from the thread pointer (rekernel's wasm_pic pass). */
+	/* __tls_base is at this offset from the thread pointer (rekernel's wasm_task pass). */
 	kw_uk_tls_set(image - ((GAP_ABOVE_TP + align - 1) & -align));
 	__wasm_init_tls((void *)image);
 
@@ -77,7 +76,7 @@ void __uk_run_program(long *sp)
 	char **envp = argv + argc + 1;
 	char **auxv = envp;
 
-	/* Its loops call it (wasm_pic), which wasm-ld does not know: keep the import. */
+	/* Its loops call it (wasm_task), which wasm-ld does not know: keep the import. */
 	kw_uk_preempt();
 
 	while (*auxv++)

@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 unkernel contributors */
 /*
  * Where a program starts that the kernel runs from a file (run_program.c) and
- * that uses fork(). Such a program went through Binaryen's Asyncify pass.
+ * that uses fork(). Such a program went through rekernel's wasm_fork pass.
  *
  * The kernel copies the memory of a process, but nothing can copy its call
  * stack, which only the Wasm engine sees. So fork() unwinds it: each function
@@ -25,7 +25,7 @@
 #include <stddef.h>
 #include <sys/mman.h>
 
-/* The program's own: Asyncify puts them in the place of these imports. */
+/* The program's own: the pass puts them in the place of these imports, which have the names of Binaryen's Asyncify. */
 #define ASYNCIFY(name) __attribute__((import_module("asyncify"), import_name(name)))
 struct call_stack {
 	char *pos;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 unkernel contributors
-// A wasm64 program that uses fork() (crt/crt0_fork.c, arch/wasm/kernel/uk_fork.c). `forks suite` runs
+// A wasm64 program that uses fork() (crt/crt0_fork.c). `forks suite` runs
 // every test below and prints "ok NAME" or "not ok NAME: why" for each; `forks bench` measures.
 
 #define _GNU_SOURCE
@@ -26,14 +26,6 @@
 
 /* Where the program is, for exec. */
 static const char *self;
-
-/* Built for a mode in which each process has addresses of its own. Otherwise all share the kernel's, and take turns
- * at them (arch/wasm/kernel/uk_fork.c). */
-#ifdef OWN_ADDRESSES
-enum { own_addresses = 1 };
-#else
-enum { own_addresses = 0 };
-#endif
 
 static int data = 1;
 static int zeroed[1000];
@@ -585,9 +577,8 @@ static int test_threads(void)
 	for (int i = 0; i < 4; i++)
 		CHECK(!pthread_join(t[i], NULL));
 	CHECK(n == 400 && !failed(pid));
-	/* Where they take turns, not from another thread, whose return would be to the kernel. */
 	CHECK(!pthread_create(&t[0], NULL, fork_in_thread, &error) && !pthread_join(t[0], NULL));
-	CHECK(error == (own_addresses ? 0 : ENOSYS));
+	CHECK(!error);
 	return 0;
 }
 
@@ -702,18 +693,13 @@ static int test_vfork_call(void)
 	CHECK(child > 0 && !failed(child) && !failed(pid) && data == 1);
 	close(p[0]), close(p[1]);
 
-	/* It can fork() itself where one can from a thread, while others do. */
-	if (own_addresses) {
-		for (int i = 0; i < 3; i++)
-			CHECK(!pthread_create(&t[i], NULL, vfork_in_thread, &wrong));
-		vfork_in_thread(&wrong);
-		for (int i = 0; i < 3; i++)
-			CHECK(!pthread_join(t[i], NULL));
-		CHECK(!wrong);
-	} else {
-		child = vfork_call(fork_in_child, NULL);
-		CHECK(child > 0 && WEXITSTATUS(status_of(child)) == ENOSYS);
-	}
+	/* It can fork() itself, while others do. */
+	for (int i = 0; i < 3; i++)
+		CHECK(!pthread_create(&t[i], NULL, vfork_in_thread, &wrong));
+	vfork_in_thread(&wrong);
+	for (int i = 0; i < 3; i++)
+		CHECK(!pthread_join(t[i], NULL));
+	CHECK(!wrong);
 	return 0;
 }
 
@@ -744,7 +730,7 @@ static int test_unmap(void)
 		CHECK(a[i] == 'a');
 	munmap(b, SIZE);
 	char *d = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	CHECK(d != MAP_FAILED && (own_addresses || d != b));
+	CHECK(d != MAP_FAILED);
 	memset(d, 'd', SIZE);
 	CHECK(write(q[1], "2", 1) == 1 && !failed(pid));
 	munmap(a, SIZE), munmap(d, SIZE);
