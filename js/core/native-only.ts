@@ -41,9 +41,4 @@ export const NATIVE_ONLY = {
 	wasm_hnet_so_error: none,
 	wasm_hnet_shutdown: none,
 	wasm_hnet_close: none,
-
-	wasm_exec_caps: (): number => 0,
-	wasm_exec_spawn: none,
-	wasm_exec_wait_state: (): number => 0,
-	wasm_exec_wake_state: nothing,
 };
