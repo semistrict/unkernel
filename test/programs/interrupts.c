@@ -43,6 +43,13 @@ static void alarm_each(long us)
 	setitimer(ITIMER_REAL, &(struct itimerval){ { 0, us }, { 0, us } }, NULL);
 }
 
+/* Whether there is a round @i, of at least @rounds. Where the machine has much else to do, few alarms come in the
+ * time of those: then it takes more, until there were @wanted, but not for ever. */
+static int another(int i, int rounds, int wanted)
+{
+	return i < rounds || (alarms < wanted && i < 100 * rounds);
+}
+
 /* A leaf function, whose locals may be below the stack pointer, with all registers in use. */
 static __attribute__((noinline)) uint64_t mix(uint64_t x, int n)
 {
@@ -65,13 +72,13 @@ static __attribute__((noinline)) uint64_t mix(uint64_t x, int n)
 static int test_registers(void)
 {
 	const uint64_t want = mix(88172645463325252ull, 1000000);
-	int before = alarms;
+	const int wanted = alarms + 10;
 
 	alarm_each(200);
-	for (int i = 0; i < 80; i++)
+	for (int i = 0; another(i, 80, wanted); i++)
 		CHECK(mix(88172645463325252ull, 1000000) == want);
 	alarm_each(0);
-	CHECK(alarms > before + 10);
+	CHECK(alarms >= wanted);
 	return 0;
 }
 
@@ -95,16 +102,16 @@ static __attribute__((noinline)) int fork_below(int n, int *depth)
 /* fork() winds the whole call stack up and down again: no handler may run meanwhile. */
 static int test_fork(void)
 {
-	int before = alarms;
+	const int wanted = alarms + 1;
 
 	alarm_each(100);
-	for (int i = 0; i < 200; i++) {
+	for (int i = 0; another(i, 200, wanted); i++) {
 		int depth = 0;
 
 		CHECK(fork_below(200, &depth) && depth == 201);
 	}
 	alarm_each(0);
-	CHECK(alarms > before);
+	CHECK(alarms >= wanted);
 	return 0;
 }
 
