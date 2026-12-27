@@ -45,15 +45,10 @@ export function customSection(name: string, payload: number[]): number[] {
 	return section(0, [...str(name), ...payload]);
 }
 
-export function dylinkSection(weak: string[] = []): number[] {
-	const memInfo = [1, 4, 0, 0, 0, 0];
-	const impBody: number[] = [];
-	if (weak.length > 0) {
-		const entries: number[] = [...uleb(weak.length)];
-		for (const w of weak) entries.push(...str("env"), ...str(w), 1); // WASM_SYMBOL_BINDING_WEAK = 1
-		impBody.push(4, ...uleb(entries.length), ...entries);
-	}
-	return customSection("dylink.0", [...memInfo, ...impBody]);
+/** `memSize` bytes of data and bss, aligned to 1; no table. */
+export function dylinkSection(memSize: number): number[] {
+	const memInfo = [...uleb(memSize), 0, 0, 0];
+	return customSection("dylink.0", [1, ...uleb(memInfo.length), ...memInfo]);
 }
 
 export function mmuSection(version = 2): number[] {
@@ -72,6 +67,10 @@ export function funcBody(locals: Array<[number, number]>, code: number[]): numbe
 	return [...uleb(body.length), ...body];
 }
 
+/** Globals of a test module (see below). */
+export const G_TLS = 1;
+export const G_EPOCH = 2;
+
 /**
  * Standard MMU test module layout:
  *
@@ -86,15 +85,14 @@ export function funcBody(locals: Array<[number, number]>, code: number[]): numbe
  *   7: (i64, i32, i64) -> ()         [helper: memset/memcpy-like]
  *   8: (i64, i64, i64) -> ()         [helper: memcpy]
  *
- * Imports (funcs 0..1, memories 0..1, globals 0..2):
+ * Imports (funcs 0..1, memories 0..1, globals 0..1):
  *   func 0: env.kw_uk_mmu_fault : type 0
  *   func 1: env.kw_uk_preempt   : type 1
  *   mem  0: env.memory (shared mem64 min=16 max=65536)
  *   mem  1: env.pt     (shared mem32 min=128 max=128)
- *   glob 0: env.__memory_base   (i64 const)
- *   glob 1: env.__stack_pointer (i64 mut)
- *   glob 2: env.kw_uk_tls       (i64 mut)
- *   glob 3 (defined): $g_mmu_epoch (i64 mut = 0)
+ *   glob 0: env.__stack_pointer (i64 mut)
+ *   glob 1: env.kw_uk_tls       (i64 mut)
+ *   glob 2 (defined): $g_mmu_epoch (i64 mut = 0)
  *
  * Defined functions (shifted by nImpFuncs = 2 + extraFuncImports.length):
  *   +0: _rk_start (type 2)        -> calls testTarget or executes custom startCode
@@ -110,7 +108,7 @@ export interface MmuModuleOpts {
 	mmuVersion?: number;
 	omitMmuSection?: boolean;
 	omitDylink?: boolean;
-	weakSymbols?: string[];
+	memSize?: number;
 	extraTypes?: Array<{ params: number[]; results: number[] }>;
 	extraImports?: number[][];
 	extraImpFuncCount?: number;
@@ -163,8 +161,7 @@ export function buildMmuModule(opts: MmuModuleOpts = {}): Uint8Array<ArrayBuffer
 	// Memories: env.memory (shared mem64: flags=0x07), env.pt (shared mem32: flags=0x03 min=128 max=128)
 	imports.push([...str("env"), ...str("memory"), 0x02, 0x07, ...uleb(16), ...uleb(65536)]);
 	imports.push([...str("env"), ...str("pt"), 0x02, 0x03, ...uleb(128), ...uleb(128)]);
-	// Globals: __memory_base (0), __stack_pointer (1), kw_uk_tls (2)
-	imports.push([...str("env"), ...str("__memory_base"), 0x03, VAL_I64, 0]);
+	// Globals: __stack_pointer (0), kw_uk_tls (1)
 	imports.push([...str("env"), ...str("__stack_pointer"), 0x03, VAL_I64, 1]);
 	imports.push([...str("env"), ...str("kw_uk_tls"), 0x03, VAL_I64, 1]);
 
@@ -173,7 +170,7 @@ export function buildMmuModule(opts: MmuModuleOpts = {}): Uint8Array<ArrayBuffer
 	const nImpFuncs = (opts.omitFaultImport ? 0 : 1) + 1 + (opts.extraImpFuncCount ?? 0);
 	const fFault = 0;
 	const fPreempt = opts.omitFaultImport ? 0 : 1;
-	const nImpGlobals = 3 + (opts.extraImpGlobalCount ?? 0);
+	const nImpGlobals = 2 + (opts.extraImpGlobalCount ?? 0);
 	const extraDefGlobals = opts.extraDefinedGlobals ?? [];
 	const gMmuEpoch = nImpGlobals + extraDefGlobals.length;
 
@@ -280,7 +277,7 @@ export function buildMmuModule(opts: MmuModuleOpts = {}): Uint8Array<ArrayBuffer
 	}
 
 	const out: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-	if (!opts.omitDylink) out.push(...dylinkSection(opts.weakSymbols));
+	if (!opts.omitDylink) out.push(...dylinkSection(opts.memSize ?? 0));
 	if (!opts.omitMmuSection) out.push(...mmuSection(opts.mmuVersion ?? 2));
 	out.push(...section(1, typeSecBody));
 	out.push(...section(2, impSecBody));

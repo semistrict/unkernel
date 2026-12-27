@@ -130,3 +130,4 @@ wasm-unikernel-programs-copy-more-than-a-page-at-a-w.patch
 wasm-unikernel-shared-memory-has-folios-of-up-to-2-M.patch
 wasm-unikernel-no-fork-by-a-process-of-the-host-nor-.patch
 workqueue-a-worker-can-be-moved-before-it-has-first-.patch
+wasm-unikernel-every-program-from-a-file-has-an-addr.patch

@@ -3,7 +3,7 @@
 // Native wasm64 programs run from files (js/core/programs.ts, kernel arch/wasm/kernel/uk_exec.c):
 // boots a kernel whose init (test/programs/init.c) runs programs that test the kernel from the inside
 // and print a line for each test: test/programs/prog.c (processes, threads, signals, faults and
-// memory) and test/programs/forks.c (fork(), arch/wasm/kernel/uk_fork.c).
+// memory) and test/programs/forks.c (fork()).
 //
 //   UNKERNEL_TEST_PROGRAMS_KERNEL=programs.wasm node --test test/programs.test.ts
 //
@@ -22,12 +22,12 @@ const kernel = path.resolve(process.env.UNKERNEL_TEST_PROGRAMS_KERNEL ?? "vendor
 const skip = !existsSync(kernel) && `no ${kernel}`;
 
 /** Boot, run `command`, a program of /bin with its arguments, and return the console's output. `disk` is a file that is /dev/wda. */
-async function boot(command: string, cpus: number, worker: boolean, disk?: string, requireMmu?: boolean): Promise<string> {
+async function boot(command: string, cpus: number, worker: boolean, disk?: string): Promise<string> {
 	const decoder = new TextDecoder();
 	const logs: string[] = [];
 	let output = "";
 	const vm = await createKernel({
-		kernel, cpus, worker, memoryMiB: 256, requireMmu,
+		kernel, cpus, worker, memoryMiB: 256,
 		disks: disk ? [worker ? { kind: "file", path: disk } : new FileDisk(disk)] : [],
 		cmdline: `console=hvc0 quiet${cpus > 1 ? " kw.smp=boot" : ""} run=${command}`,
 		log: (m) => logs.push(m),
@@ -67,7 +67,7 @@ describe("native wasm64 programs", { skip, concurrency: true }, () => {
 			assert.match(await boot("prog leave-mapped /dev/wda", cpus, worker, disk), /^init: status 0 signal 0$/m);
 			assert.equal(readFileSync(disk).subarray(4096, 4121).toString(), "written through a mapping");
 		});
-		it(`reject untrusted malicious and non-MMU binaries at execve() time under requireMmu (${name})`, async (t) => {
+		it(`reject malicious and not isolated binaries at execve() time (${name})`, async (t) => {
 			const dir = mkdtempSync(path.join(tmpdir(), "programs-mmu-reject-"));
 			t.after(() => rmSync(dir, { recursive: true }));
 			const disk = path.join(dir, "untrusted.img");
@@ -88,7 +88,7 @@ describe("native wasm64 programs", { skip, concurrency: true }, () => {
 				off += b.bytes.length;
 			}
 			writeFileSync(disk, buf);
-			const output = await boot("mmu exec-reject /dev/wda", cpus, worker, disk, true);
+			const output = await boot("mmu exec-reject /dev/wda", cpus, worker, disk);
 			const lines = output.split("\n");
 			assert.deepEqual(lines.filter((l) => l.startsWith("not ok")), [], output);
 			assert.equal(lines.filter((l) => l.startsWith("ok exec_reject_")).length, bins.length, output);

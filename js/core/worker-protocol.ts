@@ -52,7 +52,6 @@ export interface WorkerBootSpec {
 	zram?: boolean | number;
 	zswap?: boolean | number;
 	jit?: boolean;
-	requireMmu?: boolean;
 	/** CreateKernelOptions.aslr: `kw.aslr=1` on the command line. */
 	aslr?: boolean;
 	/** CreateKernelOptions.codeCacheMiB: `kw.cache=` on the command line. */

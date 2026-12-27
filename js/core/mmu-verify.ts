@@ -2,7 +2,8 @@
 // Copyright (C) 2026 unkernel contributors
 //
 // Load-time SFI verifier for untrusted software-MMU Wasm64 guest binaries
-// (`rekernel.mmu` ABI v2, emitted by `rekernel/src/wasm_mmu.zig`).
+// (`rekernel.mmu` ABI v2, emitted by `rekernel/src/wasm_mmu.zig`), which are
+// linked for the one address that they have in an address space of their own.
 //
 // Enforces before `WebAssembly.compile()` that NO execution path can:
 //   1. Read or write linear memory 0 outside a valid translated 4 KiB page
@@ -18,15 +19,15 @@
 //
 // Universal: no node: imports, no DOM.
 
-import { parseDylink, type DylinkInfo } from "./programs.ts";
-
 export const MMU_VERIFY_ABI_VERSION = 2;
 const MMU_SECTION_NAME = "rekernel.mmu";
-const PT_MEM_PAGES = 128; // 8 MiB: 4 MiB pt_read + 4 MiB pt_write
+const DYLINK_SECTION_NAME = "dylink.0";
+const DYLINK_MEM_INFO = 1;
+/** Of `env.pt`, the page table of an address space: 4 MiB pt_read + 4 MiB pt_write. */
+export const PT_PAGES = 128;
 const PT_WRITE_OFFSET = 4 * 1024 * 1024;
 const PAGE_SIZE = 4096;
 const PAGE_MASK = 0xfff;
-const MAX_STATIC_FAST_OFFSET = 0xe000_0000n; // 3.5 GiB (leaves 512 MiB headroom for __memory_base <= 256 MiB)
 const MAX_TABLE_SIZE = 1 << 20; // 1M slots max
 
 const VAL_I32 = 0x7f;
@@ -54,46 +55,21 @@ export const MMU_ALLOWED_ENV_FUNCS = new Set<string>([
 
 /** Exact allowlist of globals an MMU guest may import from `env`. */
 export const MMU_ALLOWED_ENV_GLOBALS = new Set<string>([
-	"__memory_base",
-	"__table_base",
 	"__stack_pointer",
 	"kw_uk_tls",
 ]);
 
+/** The functions of a program that the kernel calls, in the order of its `struct wasm_program_exports`. */
+export const PROGRAM_EXPORTS = [
+	"_rk_start", // its start code, which is called with a pointer to argc
+	"__rk_init_data",
+	"_rk_call_clone",
+	"_rk_call_sighandler",
+	"_rk_call_sigaction",
+] as const;
+
 export function isAllowedMmuEnvFunc(name: string): boolean {
 	return name.startsWith("kw_sys_") || MMU_ALLOWED_ENV_FUNCS.has(name);
-}
-
-/** Fast O(sections) scan for the `"rekernel.mmu"` custom section before `WebAssembly.compile()`. */
-export function hasMmuSection(bytes: Uint8Array): boolean {
-	if (bytes.length < 8 ||
-		bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d ||
-		bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00) {
-		return false;
-	}
-	try {
-		const r = new Reader(bytes, 8, bytes.length);
-		while (!r.atEnd()) {
-			const id = r.byte();
-			const len = r.uleb32();
-			const end = r.pos + len;
-			if (end > r.end) return false;
-			if (id === 0) {
-				const nlen = r.uleb32();
-				if (nlen === MMU_SECTION_NAME.length && r.pos + nlen <= end) {
-					let match = true;
-					for (let i = 0; i < nlen; i++) {
-						if (bytes[r.pos + i] !== MMU_SECTION_NAME.charCodeAt(i)) { match = false; break; }
-					}
-					if (match) return true;
-				}
-			}
-			r.pos = end;
-		}
-	} catch {
-		return false;
-	}
-	return false;
 }
 
 export class MmuVerifyError extends Error {
@@ -104,11 +80,9 @@ export class MmuVerifyError extends Error {
 }
 
 export interface MmuVerifyResult {
-	dylink: DylinkInfo;
-	mmuVersion: number;
+	/** Bytes of its data and bss. */
+	memSize: number;
 	functionCount: number;
-	/** Of its private table; 0 without one. */
-	tableSize: number;
 }
 
 interface FuncType {
@@ -287,7 +261,6 @@ function atomicOpInfo(sub: number): { isWrite: boolean; pops: number; pushes: nu
 type SymVal =
 	| { k: "unk" }
 	| { k: "const"; v: bigint; vaId?: number }
-	| { k: "mem_base_plus"; off: bigint; vaId?: number }
 	| { k: "va_sum"; vaId: number; baseId: number }
 	| { k: "va_or_base"; vaId: number; baseId: number }
 	| { k: "va32"; vaId: number }
@@ -512,7 +485,6 @@ function mergeLocalVal(a: SymVal, b: SymVal, aVaId: number, bVaId: number): SymV
 	}
 	// Same vaId preserved if both sides identical const
 	if (a.k === "const" && b.k === "const" && a.v === b.v) return a;
-	if (a.k === "mem_base_plus" && b.k === "mem_base_plus" && a.off === b.off) return a;
 	void aVaId;
 	void bVaId;
 	return UNK;
@@ -624,7 +596,6 @@ interface ModuleCtx {
 	nTotalFuncs: number;
 	fFault: number;
 	fPreempt: number;
-	gMemoryBase: number;
 	gTlsSet: Set<number>;
 	gMmuEpoch: number;
 	nTotalGlobals: number;
@@ -983,10 +954,9 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 
 	const stack: SymVal[] = [];
 	let proven: ProvenState = emptyProven();
-	/** `vaId` is the address `offset` in a program that is linked for the address it has, or `__memory_base + offset`,
-	 *  which is as far from a page boundary: so it is below 4 GiB, and its place in its page is known. */
-	const proveStaticAddress = (vaId: number, offset: bigint): void => {
-		const pageOff = Number(offset & BigInt(PAGE_MASK));
+	/** `vaId` is the constant `address`: so it is below 4 GiB, and its place in its page is known. */
+	const proveStaticAddress = (vaId: number, address: bigint): void => {
+		const pageOff = Number(address & BigInt(PAGE_MASK));
 		addUniq(proven.vaLt4G, vaId);
 		setMap(proven.staticOffK, proven.staticOffV, vaId, pageOff);
 		setMap(proven.maxSizeK, proven.maxSizeV, vaId, PAGE_SIZE - pageOff);
@@ -1962,8 +1932,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					push({ k: "va_sum", vaId: ls.vaId, baseId: ls.vaId });
 				} else if (ls.val.k === "const") {
 					push({ k: "const", v: ls.val.v, vaId: ls.vaId });
-				} else if (ls.val.k === "mem_base_plus") {
-					push({ k: "mem_base_plus", off: ls.val.off, vaId: ls.vaId });
 				} else {
 					push(ls.val);
 				}
@@ -2029,9 +1997,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					}
 				} else if (v.k === "pb") {
 					stored = { ...v, srcLoc: idx, srcVer: nextVer };
-				} else if (v.k === "mem_base_plus") {
-					proveStaticAddress(newVaId, v.off);
-					stored = { k: "mem_base_plus", off: v.off, vaId: newVaId };
 				} else if (v.k === "const") {
 					if (localTypes[idx] === VAL_I64 && isStaticAddress(v.v)) proveStaticAddress(newVaId, v.v);
 					stored = { k: "const", v: v.v, vaId: newVaId };
@@ -2062,8 +2027,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 				if (gidx >= ctx.nTotalGlobals) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid global.get ${gidx}`);
 				if (gidx === ctx.gMmuEpoch) {
 					push({ k: "epoch" });
-				} else if (gidx === ctx.gMemoryBase) {
-					push({ k: "mem_base_plus", off: 0n });
 				} else {
 					push(UNK);
 				}
@@ -2319,8 +2282,6 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 					push({ k: "epoch_plus1" });
 				} else if (a.k === "const" && a.vaId === undefined && b.k === "const") {
 					push({ k: "const", v: BigInt.asIntN(64, a.v + b.v) });
-				} else if (a.k === "mem_base_plus" && b.k === "const" && b.v >= 0n && a.off + b.v < MAX_STATIC_FAST_OFFSET) {
-					push({ k: "mem_base_plus", off: a.off + b.v });
 				} else if (a.k === "va_minus1_off" && b.k === "const" && b.v === 1n) {
 					// ((va - 1) & 0xfff) + 1 => back-chunk bound for va!
 					push({ k: "chunk_bound", vaIds: [], backVaIds: [a.vaId] });
@@ -2414,11 +2375,7 @@ function verifyFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): void {
 			}
 			case 0xa7: { // i32.wrap_i64
 				const a = pop();
-				if (a.k === "mem_base_plus") {
-					const id = a.vaId ?? nextVaId++;
-					proveStaticAddress(id, a.off);
-					push({ k: "va32", vaId: id });
-				} else if (a.k === "const" && a.vaId === undefined && isStaticAddress(a.v)) {
+				if (a.k === "const" && a.vaId === undefined && isStaticAddress(a.v)) {
 					// (That a local is constant may be known in this branch only: `local.set` proved what is always so.)
 					const id = nextVaId++;
 					proveStaticAddress(id, a.v);
@@ -2627,7 +2584,6 @@ function isStaticAddress(v: bigint): boolean {
 function extractVaId(v: SymVal): number | undefined {
 	if (v.k === "va_sum") return v.vaId;
 	if (v.k === "const") return v.vaId;
-	if (v.k === "mem_base_plus") return v.vaId;
 	return undefined;
 }
 
@@ -2692,6 +2648,17 @@ function applySimdNonMemStack(
 	push(UNK);
 }
 
+/** Bytes of data and bss that a "dylink.0" section names (tool-conventions, DynamicLinking.md). */
+function readMemSize(section: Uint8Array): number {
+	const r = new Reader(section);
+	while (!r.atEnd()) {
+		const type = r.uleb32();
+		const info = new Reader(r.take(r.uleb32()));
+		if (type === DYLINK_MEM_INFO) return info.uleb32();
+	}
+	throw new MmuVerifyError("dylink.0 section without memory information");
+}
+
 /**
  * Strictly verify an untrusted Wasm64 MMU guest module binary BEFORE `WebAssembly.compile()`.
  * Throws `MmuVerifyError` on any violation.
@@ -2726,7 +2693,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 	};
 
 	let lastRank = 0;
-	let dylink: DylinkInfo | undefined;
+	let memSize = -1;
 	let mmuVersion = -1;
 
 	const types: FuncType[] = [];
@@ -2737,7 +2704,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 
 	let fFault = -1;
 	let fPreempt = -1;
-	let gMemoryBase = -1;
 	const gTlsSet = new Set<number>();
 	const seenImports = new Set<string>();
 	let nImpMemories = 0;
@@ -2745,7 +2711,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 	let nDefGlobals = 0;
 	let lastDefGlobalIsZeroMutI64 = false;
 	let nTables = 0;
-	let tableSize = 0;
 	let nTags = 0;
 	let nElemSegs = 0;
 	let nDataSegs = 0;
@@ -2765,9 +2730,8 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 			const cr = new Reader(payload);
 			const name = cr.name();
 			const body = payload.subarray(cr.pos);
-			if (name === "dylink.0") {
-				dylink = parseDylink(body);
-				if (!dylink) throw new MmuVerifyError("malformed dylink.0 section");
+			if (name === DYLINK_SECTION_NAME) {
+				memSize = readMemSize(body);
 			} else if (name === MMU_SECTION_NAME) {
 				if (body.length < 1) throw new MmuVerifyError("empty rekernel.mmu section");
 				mmuVersion = body[0]!;
@@ -2801,7 +2765,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 				break;
 			}
 			case 2: { // import
-				if (!dylink) throw new MmuVerifyError("missing dylink.0 before import section");
 				const n = sr.uleb32();
 				for (let i = 0; i < n; i++) {
 					const mod = sr.name();
@@ -2843,7 +2806,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 							field === "__indirect_function_table"
 						) {
 							throw new MmuVerifyError(`forbidden kernel internal import env.${field}`);
-						} else if (!isAllowedMmuEnvFunc(field) && !dylink.weak.has(field)) {
+						} else if (!isAllowedMmuEnvFunc(field)) {
 							throw new MmuVerifyError(`unauthorized function import env.${field}`);
 						}
 						impFuncTypes.push(tidx);
@@ -2859,7 +2822,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 								throw new MmuVerifyError(`memory 0 must be env.memory (shared mem64), got ${field} flags=0x${lflags.toString(16)}`);
 							}
 						} else if (nImpMemories === 1) {
-							if (field !== "pt" || lflags !== 0x03 || min !== BigInt(PT_MEM_PAGES) || max !== BigInt(PT_MEM_PAGES)) {
+							if (field !== "pt" || lflags !== 0x03 || min !== BigInt(PT_PAGES) || max !== BigInt(PT_PAGES)) {
 								throw new MmuVerifyError(`memory 1 must be env.pt (shared 128-page mem32), got ${field} flags=0x${lflags.toString(16)} ${min}..${max}`);
 							}
 						} else {
@@ -2871,26 +2834,11 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 						const mut = sr.byte();
 						if (mut !== 0 && mut !== 1) throw new MmuVerifyError("invalid global mutability");
 						const gidx = nImpGlobals++;
-						if (mod === "env") {
-							if (!MMU_ALLOWED_ENV_GLOBALS.has(field)) {
-								throw new MmuVerifyError(`unauthorized global import env.${field}`);
-							}
-							if (vt !== VAL_I64) throw new MmuVerifyError(`env.${field} must be i64`);
-							if (field === "__memory_base") {
-								if (mut !== 0) throw new MmuVerifyError("env.__memory_base must be immutable");
-								gMemoryBase = gidx;
-							} else if (field === "__table_base") {
-								if (mut !== 0) throw new MmuVerifyError("env.__table_base must be immutable");
-							} else if (field === "kw_uk_tls") {
-								gTlsSet.add(gidx);
-							}
-						} else if (mod === "GOT.func" || mod === "GOT.mem") {
-							if (!dylink.weak.has(field) || vt !== VAL_I64 || mut !== 1) {
-								throw new MmuVerifyError(`unauthorized GOT import ${mod}.${field}`);
-							}
-						} else {
+						if (mod !== "env" || !MMU_ALLOWED_ENV_GLOBALS.has(field)) {
 							throw new MmuVerifyError(`unauthorized global import ${mod}.${field}`);
 						}
+						if (vt !== VAL_I64) throw new MmuVerifyError(`env.${field} must be i64`);
+						if (field === "kw_uk_tls") gTlsSet.add(gidx);
 						globalTypes.push(vt);
 						globalMut.push(mut);
 					} else if (kind === 4) { // tag
@@ -2926,7 +2874,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 						throw new MmuVerifyError(`table 0 limits must be fixed and <= ${MAX_TABLE_SIZE}, got ${min}..${max}`);
 					}
 					nTables++;
-					tableSize = Number(max);
 				}
 				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in table section");
 				break;
@@ -2997,7 +2944,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 		}
 	}
 
-	if (!dylink) throw new MmuVerifyError("missing dylink.0 custom section");
+	if (memSize < 0) throw new MmuVerifyError("missing dylink.0 custom section");
 	if (mmuVersion !== MMU_VERIFY_ABI_VERSION) throw new MmuVerifyError("missing rekernel.mmu v2 custom section");
 	if (nImpMemories !== 2) throw new MmuVerifyError(`expected exactly 2 imported memories (env.memory, env.pt), got ${nImpMemories}`);
 	if (fFault < 0) throw new MmuVerifyError("missing required env.kw_uk_mmu_fault import");
@@ -3051,7 +2998,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 			}
 		}
 		if (!er.atEnd()) throw new MmuVerifyError("trailing bytes in export section");
-		for (const req of ["_rk_start", "__rk_init_data", "_rk_call_clone", "_rk_call_sighandler", "_rk_call_sigaction"]) {
+		for (const req of PROGRAM_EXPORTS) {
 			if (!seen.has(req)) throw new MmuVerifyError(`missing required export ${req}`);
 		}
 	}
@@ -3150,7 +3097,6 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 		nTotalFuncs,
 		fFault,
 		fPreempt,
-		gMemoryBase,
 		gTlsSet,
 		gMmuEpoch,
 		nTotalGlobals: globalTypes.length,
@@ -3171,10 +3117,5 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 		verifyFunction(fi, bodies[fi]!, ctx);
 	}
 
-	return {
-		dylink,
-		mmuVersion,
-		functionCount: nDefFuncs,
-		tableSize,
-	};
+	return { memSize, functionCount: nDefFuncs };
 }

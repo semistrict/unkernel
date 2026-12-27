@@ -6,9 +6,11 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { MmuVerifyError, hasMmuSection, verifyMmuModule } from "../js/core/mmu-verify.ts";
+import { MmuVerifyError, PROGRAM_EXPORTS, verifyMmuModule } from "../js/core/mmu-verify.ts";
 import { ProgramHost } from "../js/core/programs.ts";
 import {
+	G_EPOCH,
+	G_TLS,
 	PT_WRITE_OFFSET,
 	VAL_FUNCREF,
 	VAL_I32,
@@ -35,27 +37,26 @@ function assertRejected(bytes: Uint8Array<ArrayBuffer>, pattern: RegExp, wasmVal
 
 /** Assert `bytes` passes BOTH `verifyMmuModule` AND `new WebAssembly.Module`. */
 function assertAccepted(bytes: Uint8Array<ArrayBuffer>): void {
-	const res = verifyMmuModule(bytes);
-	assert.equal(res.mmuVersion, 2);
+	assert.doesNotThrow(() => verifyMmuModule(bytes));
 	assert.doesNotThrow(() => new WebAssembly.Module(bytes));
 }
 
 describe("MMU load-time verifier: valid instrumented patterns", () => {
-	it("accepts minimal valid MMU v2 module", () => {
-		const mod = buildMmuModule();
-		assert.equal(hasMmuSection(mod), true);
+	it("accepts minimal valid MMU v2 module, and says how large its data is", () => {
+		const mod = buildMmuModule({ memSize: 0x1234 });
 		assertAccepted(mod);
+		assert.equal(verifyMmuModule(mod).memSize, 0x1234);
 	});
 
-	it("accepts valid single-page load, wrap-safe base+offset, static __memory_base fast path, and grouped RW PB", () => {
+	it("accepts valid single-page load, wrap-safe base+offset, and grouped RW PB", () => {
 		const mod = buildMmuModule({
 			targetLocals: [
 				[4, VAL_I32], // 1: p, 2: va32, 3: off, 4: tmp
 				[4, VAL_I64], // 5: a, 6: pb, 7: saved_epoch, 8: base
 			],
 			targetCode: [
-				// Save epoch at entry: loc 7 = g_mmu_epoch (global 3)
-				0x23, 3, 0x21, 7,
+				// Save epoch at entry: loc 7 = g_mmu_epoch 
+				0x23, G_EPOCH, 0x21, 7,
 
 				// 1. Valid single-page i32.load on param 0
 				...emitValidLoad32(0, 1, 2, 3), 0x1a,
@@ -69,14 +70,7 @@ describe("MMU load-time verifier: valid instrumented patterns", () => {
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x20, 3, 0xad, 0x84, 0x28, ...memarg(2, 0, 0), 0x1a,
 				0x0b,
 
-				// 3. Static `__memory_base + 16` fast path (no >> 32, no cross-page check, offset=16 in memarg)
-				0x23, 0, 0x42, 16, 0x7c, 0x22, 5,
-				0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
-				0x04, 0x40, 0x05,
-				0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, 16), 0x1a,
-				0x0b,
-
-				// 4. Grouped RW PB (span = 64) + read + write + non-leaf call with epoch check + reuse
+				// 3. Grouped RW PB (span = 64) + read + write + non-leaf call with epoch check + reuse
 				...emitValidPbInit(0, 1, 2, 3, 6, true, 64),
 				0x20, 6, 0x50, 0x04, 0x40, 0x05,
 				0x20, 6, 0x28, ...memarg(2, 0, 0), 0x1a,
@@ -84,9 +78,9 @@ describe("MMU load-time verifier: valid instrumented patterns", () => {
 				0x0b,
 				// Call f_nonleaf (func 8) + epoch check
 				0x10, 8,
-				0x23, 3, 0x20, 7, 0x52, 0x04, 0x40,
+				0x23, G_EPOCH, 0x20, 7, 0x52, 0x04, 0x40,
 				...emitValidPbInit(0, 1, 2, 3, 6, true, 64),
-				0x23, 3, 0x21, 7,
+				0x23, G_EPOCH, 0x21, 7,
 				0x0b,
 				// Reuse PB after verified epoch check!
 				0x20, 6, 0x50, 0x04, 0x40, 0x05,
@@ -233,30 +227,6 @@ describe("MMU load-time verifier: Attack Class 2 — forged addresses, wraparoun
 		}), /non-zero memarg offset/);
 	});
 
-	it("rejects static __memory_base + K with K >= 0xE000_0000 or crossing page boundary", () => {
-		assertRejected(buildMmuModule({
-			targetLocals: [[1, VAL_I32]],
-			targetCode: [
-				0x23, 0, 0x42, ...sleb(0xe000_0000n), 0x7c, // >= 3.5 GiB!
-				0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
-				0x04, 0x40, 0x05,
-				0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, 0), 0x1a,
-				0x0b, 0x42, 0,
-			],
-		}), /unverified memory 0/);
-
-		assertRejected(buildMmuModule({
-			targetLocals: [[1, VAL_I32]],
-			targetCode: [
-				0x23, 0, 0x42, ...sleb(4094), 0x7c, // 4094 + 4 > 4096!
-				0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
-				0x04, 0x40, 0x05,
-				0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, 4094), 0x1a,
-				0x0b, 0x42, 0,
-			],
-		}), /static PA offset .* exceeds page/);
-	});
-
 	it("rejects a constant address that is >= 4 GiB, negative, or at another place of the page", () => {
 		const load = (address: number[], pageOff: number) => buildMmuModule({
 			targetLocals: [[1, VAL_I32]],
@@ -282,7 +252,7 @@ describe("MMU load-time verifier: Attack Class 2 — forged addresses, wraparoun
 		assertRejected(buildMmuModule({
 			targetLocals: [[1, VAL_I32]],
 			targetCode: [
-				0x23, 0, 0x42, ...sleb(4092), 0x7c,
+				0x42, ...sleb(0x10_0000 + 4092),
 				0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x04, 0x40, 0x05,
 				// Bakes 4092 into PA AND ALSO passes 4092 in memarg.offset -> 8184 (next physical page!)
@@ -464,7 +434,7 @@ describe("MMU load-time verifier: Attack Class 5 — stale translations, epochs,
 			targetLocals: [[3, VAL_I32], [1, VAL_I64]],
 			targetCode: [
 				...emitValidPbInit(0, 1, 2, 3, 4, false, 16),
-				0x10, 1, 0x23, 3, 0x42, 1, 0x7c, 0x24, 3, 0x1a,
+				0x10, 1, 0x23, G_EPOCH, 0x42, 1, 0x7c, 0x24, G_EPOCH, 0x1a,
 				0x20, 4, 0x50, 0x04, 0x40, 0x05, 0x20, 4, 0x28, ...memarg(2, 0, 0), 0x1a, 0x0b,
 				0x42, 0,
 			],
@@ -474,7 +444,7 @@ describe("MMU load-time verifier: Attack Class 5 — stale translations, epochs,
 		assertRejected(buildMmuModule({
 			targetLocals: [[3, VAL_I32], [2, VAL_I64]], // 4: pb, 5: saved_epoch
 			targetCode: [
-				0x23, 3, 0x21, 5,
+				0x23, G_EPOCH, 0x21, 5,
 				...emitValidPbInit(0, 1, 2, 3, 4, false, 16),
 				0x10, 8, // f_nonleaf
 				0x20, 4, 0x50, 0x04, 0x40, 0x05, 0x20, 4, 0x28, ...memarg(2, 0, 0), 0x1a, 0x0b,
@@ -486,7 +456,7 @@ describe("MMU load-time verifier: Attack Class 5 — stale translations, epochs,
 		assertRejected(buildMmuModule({
 			targetLocals: [[3, VAL_I32], [2, VAL_I64]],
 			targetCode: [
-				0x23, 3, 0x21, 5,
+				0x23, G_EPOCH, 0x21, 5,
 				...emitValidPbInit(0, 1, 2, 3, 4, false, 16),
 				0x42, 0, 0x41, 1, 0x11, 2, 0, 0x1a, // call_indirect type 2 table 0
 				0x20, 4, 0x50, 0x04, 0x40, 0x05, 0x20, 4, 0x28, ...memarg(2, 0, 0), 0x1a, 0x0b,
@@ -506,28 +476,8 @@ describe("MMU load-time verifier: Attack Class 5 — stale translations, epochs,
 		}), /return_call to import .* not preceded by g_mmu_epoch \+= 1/);
 
 		assertRejected(buildMmuModule({
-			targetCode: [0x42, 0, 0x24, 3, 0x42, 0], // global.set $g_mmu_epoch 0!
+			targetCode: [0x42, 0, 0x24, G_EPOCH, 0x42, 0], // global.set $g_mmu_epoch 0!
 		}), /forbidden non-increment global\.set on g_mmu_epoch/);
-	});
-
-	it("rejects loop backedge mutation of mem_base_plus local (static fast-path spoofing)", () => {
-		assertRejected(buildMmuModule({
-			targetLocals: [[1, VAL_I32], [1, VAL_I64]], // 1: p, 2: va
-			targetCode: [
-				// Before loop: loc 2 = __memory_base + 0
-				0x23, 0, 0x21, 2,
-				0x03, 0x40, // loop
-				// Try to use static fast path on loc 2 inside loop!
-				0x20, 2, 0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
-				0x04, 0x40, 0x05,
-				0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, 0), 0x1a,
-				0x0b,
-				// Mutate loc 2 to attacker address on backedge!
-				0x20, 0, 0x21, 2,
-				0x0c, 0,
-				0x0b, 0x42, 0,
-			],
-		}), /unverified memory 0/);
 	});
 
 	it("rejects loop backedge mutation of a local with a constant address", () => {
@@ -551,7 +501,7 @@ describe("MMU load-time verifier: Attack Class 5 — stale translations, epochs,
 		assertRejected(buildMmuModule({
 			targetLocals: [[3, VAL_I32], [2, VAL_I64]], // 1..3: i32, 4: pb, 5: se
 			targetCode: [
-				0x23, 3, 0x21, 5,
+				0x23, G_EPOCH, 0x21, 5,
 				...emitValidPbInit(0, 1, 2, 3, 4, false, 16),
 				0x03, 0x40, // loop
 				0x20, 4, 0x50, 0x04, 0x40, 0x05,
@@ -608,10 +558,6 @@ describe("MMU load-time verifier: Attack Class 6 — indirect call isolation", (
 		}), /forbidden table import/);
 	});
 
-	it("says how large table 0 is, which has the functions at its end", () => {
-		assert.equal(verifyMmuModule(buildMmuModule({ tableLimits: { min: 18, max: 18 } })).tableSize, 18);
-	});
-
 	it("rejects unbounded or resizable table 0", () => {
 		assertRejected(buildMmuModule({ tableLimits: { min: 4 } }), /table 0 must have a maximum bound/);
 		assertRejected(buildMmuModule({ tableLimits: { min: 4, max: 8 } }), /table 0 limits must be fixed/);
@@ -659,24 +605,25 @@ describe("MMU load-time verifier: Attack Class 6 — indirect call isolation", (
 });
 
 describe("MMU load-time verifier: Attack Class 7 — unauthorized imports, PT/TLS tampering & structure", () => {
-	it("rejects unauthorized imports and weak imports of kernel internals", () => {
+	it("rejects unauthorized imports, and those of kernel internals", () => {
 		for (const name of ["_start", "kw_resume", "kw_uk_trap", "kw_uk_usp", "kw_uk_mmu_fault_pfn", "evil_host_fn"]) {
 			assertRejected(buildMmuModule({
 				extraImports: [[...str("env"), ...str(name), 0x00, 3]],
 				extraImpFuncCount: 1,
 			}), /(forbidden kernel internal|unauthorized function) import/);
 		}
-		// Even marked weak in dylink.0, kernel internals are blocked!
-		assertRejected(buildMmuModule({
-			weakSymbols: ["kw_uk_trap"],
-			extraImports: [[...str("env"), ...str("kw_uk_trap"), 0x00, 3]],
-			extraImpFuncCount: 1,
-		}), /forbidden kernel internal import/);
 		// Non-env import module
 		assertRejected(buildMmuModule({
 			extraImports: [[...str("wasi_snapshot_preview1"), ...str("proc_exit"), 0x00, 3]],
 			extraImpFuncCount: 1,
 		}), /forbidden function import module/);
+		// What a program that is not linked for its address has
+		for (const [module, name] of [["env", "__memory_base"], ["env", "__table_base"], ["GOT.mem", "environ"], ["GOT.func", "main"]] as const) {
+			assertRejected(buildMmuModule({
+				extraImports: [[...str(module), ...str(name), 0x03, VAL_I64, module === "env" ? 0 : 1]],
+				extraImpGlobalCount: 1,
+			}), /unauthorized global import/);
+		}
 	});
 
 	it("rejects writing, bulk-writing, SIMD, or atomics on memory 1 (env.pt)", () => {
@@ -703,7 +650,7 @@ describe("MMU load-time verifier: Attack Class 7 — unauthorized imports, PT/TL
 
 	it("rejects global.set on env.kw_uk_tls and memory.grow", () => {
 		assertRejected(buildMmuModule({
-			targetCode: [0x42, 0, 0x24, 2, 0x42, 0], // global 2 = env.kw_uk_tls
+			targetCode: [0x42, 0, 0x24, G_TLS, 0x42, 0],
 		}), /forbidden global\.set on env\.kw_uk_tls/);
 
 		assertRejected(buildMmuModule({
@@ -724,6 +671,7 @@ describe("MMU load-time verifier: Attack Class 7 — unauthorized imports, PT/TL
 		assertRejected(buildMmuModule({ badCloneSig: true }), /_rk_call_clone has invalid signature/);
 		assertRejected(buildMmuModule({ mmuVersion: 1 }), /unsupported MMU ABI version 1/);
 		assertRejected(buildMmuModule({ omitMmuSection: true }), /missing rekernel\.mmu v2/);
+		assertRejected(buildMmuModule({ omitDylink: true }), /missing dylink\.0/);
 		assertRejected(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00]), /invalid wasm magic/, false);
 	});
 });
@@ -817,10 +765,10 @@ describe("MMU load-time verifier: Attack Class 8 — abstract-domain, stack-desy
 		assertRejected(buildMmuModule({
 			targetLocals: [[3, VAL_I32], [2, VAL_I64]], // 4: pb, 5: saved_epoch
 			targetCode: [
-				0x23, 3, 0x21, 5,
+				0x23, G_EPOCH, 0x21, 5,
 				...emitValidPbInit(0, 1, 2, 3, 4, true, 16),
 				// Read $g_mmu_epoch BEFORE call, hold on stack across f_nonleaf!
-				0x23, 3, 0x10, 8, 0x20, 5, 0x52, 0x04, 0x40, 0x00, 0x0b,
+				0x23, G_EPOCH, 0x10, 8, 0x20, 5, 0x52, 0x04, 0x40, 0x00, 0x0b,
 				0x20, 4, 0x50, 0x04, 0x40, 0x00, 0x0b,
 				0x20, 4, 0x41, 1, 0x36, ...memarg(2, 0, 0),
 				0x42, 0,
@@ -832,7 +780,7 @@ describe("MMU load-time verifier: Attack Class 8 — abstract-domain, stack-desy
 		assertRejected(buildMmuModule({
 			targetLocals: [[3, VAL_I32], [2, VAL_I64]], // 4: pb, 5: saved_epoch
 			targetCode: [
-				0x23, 3, 0x21, 5,
+				0x23, G_EPOCH, 0x21, 5,
 				0x02, 0x40,
 				0x1f, 0x40, 1, 0x02, 0,
 				0x20, 0, 0x21, 5, // overwrite saved_epoch with attacker param!
@@ -841,7 +789,7 @@ describe("MMU load-time verifier: Attack Class 8 — abstract-domain, stack-desy
 				0x0b,
 				...emitValidPbInit(0, 1, 2, 3, 4, true, 16),
 				0x10, 8,
-				0x23, 3, 0x20, 5, 0x52, 0x04, 0x40, 0x00, 0x0b,
+				0x23, G_EPOCH, 0x20, 5, 0x52, 0x04, 0x40, 0x00, 0x0b,
 				0x20, 4, 0x50, 0x04, 0x40, 0x00, 0x0b,
 				0x20, 4, 0x41, 1, 0x36, ...memarg(2, 0, 0),
 				0x42, 0,
@@ -861,13 +809,13 @@ describe("MMU load-time verifier: Attack Class 8 — abstract-domain, stack-desy
 		assertRejected(buildMmuModule({
 			targetLocals: [[3, VAL_I32], [2, VAL_I64]], // 4: pb, 5: saved_epoch
 			targetCode: [
-				0x23, 3, 0x21, 5,
+				0x23, G_EPOCH, 0x21, 5,
 				...emitValidPbInit(0, 1, 2, 3, 4, true, 16),
 				0x20, 0, 0xa7, 0x04, 0x40,
 				0x10, 8,         // call f_nonleaf -> PB becomes epoch_pending
-				0x23, 3, 0x21, 5, // re-save S = epoch AFTER call on one branch only
+				0x23, G_EPOCH, 0x21, 5, // re-save S = epoch AFTER call on one branch only
 				0x0b,
-				0x23, 3, 0x20, 5, 0x52, 0x04, 0x40, 0x00, 0x0b,
+				0x23, G_EPOCH, 0x20, 5, 0x52, 0x04, 0x40, 0x00, 0x0b,
 				0x20, 4, 0x50, 0x04, 0x40, 0x00, 0x0b,
 				0x20, 4, 0x41, 99, 0x36, ...memarg(2, 0, 0),
 				0x42, 0,
@@ -880,19 +828,19 @@ describe("MMU load-time verifier: Attack Class 8 — abstract-domain, stack-desy
 			targetLocals: [[3, VAL_I32], [2, VAL_I64], [1, VAL_I32]], // 4: pb, 5: saved_epoch, 6: flag
 			tags: [3],
 			targetCode: [
-				0x23, 3, 0x21, 5,
+				0x23, G_EPOCH, 0x21, 5,
 				0x20, 0, 0xa7, 0x21, 6,
 				0x03, 0x40, // loop $L
 				0x20, 6, 0x04, 0x40,
 				0x41, 0, 0x21, 6,
 				0x1f, 0x40, 1, 0x02, 1, // try_table (catch_all -> $L)
-				0x23, 3, 0x42, 1, 0x7c, 0x21, 5, // forge S = epoch + 1
+				0x23, G_EPOCH, 0x42, 1, 0x7c, 0x21, 5, // forge S = epoch + 1
 				0x08, 0, // throw 0 -> lands at $L
 				0x0b,
 				0x0b,
 				...emitValidPbInit(0, 1, 2, 3, 4, true, 16),
 				0x10, 8,
-				0x23, 3, 0x20, 5, 0x52, 0x04, 0x40, 0x00, 0x0b,
+				0x23, G_EPOCH, 0x20, 5, 0x52, 0x04, 0x40, 0x00, 0x0b,
 				0x20, 4, 0x50, 0x04, 0x40, 0x00, 0x0b,
 				0x20, 4, 0x41, 99, 0x36, ...memarg(2, 0, 0),
 				0x0b,
@@ -973,110 +921,116 @@ function makeDummyWasmTrap(): WebAssembly.ExportValue {
 	return new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports.t!;
 }
 
-describe("ProgramHost untrusted-guest boundary enforcement", () => {
-	it("rejects non-MMU binary with ENOEXEC when requireMmu is true", async () => {
-		const mem = new WebAssembly.Memory({ initial: 16n, maximum: 256n, shared: true, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
-		const host = new ProgramHost({ memory: () => mem, requireMmu: true });
-		const tbl = new WebAssembly.Table({ element: "anyfunc", initial: 16n, address: "i64" } as unknown as WebAssembly.TableDescriptor);
-		host.attach({
-			__indirect_function_table: tbl,
-			kw_uk_trap: makeDummyWasmTrap(),
-			kw_uk_mmu_fault_pfn: () => 0,
-			kw_uk_preempt: () => 0n,
-			kw_uk_tls: new WebAssembly.Global({ value: "i64", mutable: true }, 0n),
-			kw_uk_usp: new WebAssembly.Global({ value: "i64", mutable: true }, 0n),
-		});
+/** `f` as Wasm calls it, in a stack that `f` can suspend; `params` and the result are of these types. */
+function promisingCall(f: unknown, params: number[]): (...args: unknown[]) => Promise<number> {
+	const type = [0x60, params.length, ...params, 1, VAL_I32];
+	const code = [0, ...params.flatMap((_, i) => [0x20, i]), 0x10, 0, 0x0b];
+	const wasm = new Uint8Array([
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+		1, 1 + type.length, 1, ...type,
+		2, 7, 1, 1, 104, 1, 99, 0, 0,
+		3, 2, 1, 0,
+		7, 5, 1, 1, 99, 0, 1,
+		10, 2 + code.length, 1, code.length, ...code,
+	]);
+	const { exports } = new WebAssembly.Instance(new WebAssembly.Module(wasm), { h: { c: f as WebAssembly.ImportValue } });
+	return WebAssembly.promising(exports.c as (...args: unknown[]) => number) as (...args: unknown[]) => Promise<number>;
+}
 
-		const imps = host.imports();
-		const open = imps.wasm_program_open as (k: bigint, kl: bigint, sz: bigint, info: bigint) => number;
-		const write = imps.wasm_program_write as (h: number, off: bigint, buf: bigint, len: bigint) => number;
-		const compileSusp = imps.wasm_program_compile as { value?: unknown };
-		const plainPic = buildMmuModule({ omitMmuSection: true });
-		const u8 = new Uint8Array(mem.buffer);
-		u8.set(new TextEncoder().encode("plain-pic"), 1024);
-		u8.set(plainPic, 4096);
-		const handle = open(1024n, 9n, BigInt(plainPic.length), 2048n);
-		assert.ok(handle > 0);
-		assert.equal(write(handle, 0n, 4096n, BigInt(plainPic.length)), 0);
-		assert.ok(compileSusp);
-		assert.equal(hasMmuSection(plainPic), false);
-	});
+describe("ProgramHost", () => {
+	const ENOEXEC = -8, EAGAIN = -11, EINVAL = -22, ENOSYS = -38;
+	const KEY = 1024n, INFO = 2048n, EXPORTS = 3072n, FILE = 4096n;
+	const global = () => new WebAssembly.Global({ value: "i64", mutable: true }, 0n);
 
-	it("enforces requireMmu, load-time verification, #mmuEnv allowlist, and memBase bounds in ProgramHost", async () => {
-		const mem = new WebAssembly.Memory({ initial: 16n, maximum: 65536n, shared: true, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
+	/** A host for a kernel with `exports` too, and what the kernel does to run the program `bytes`. */
+	function setUp(exports: WebAssembly.Exports = { kw_uk_mmu_fault_pfn: () => 1 }) {
+		const memory = new WebAssembly.Memory({ initial: 16n, maximum: 65536n, shared: true, address: "i64" } as unknown as WebAssembly.MemoryDescriptor);
+		const table = new WebAssembly.Table({ element: "anyfunc", initial: 16n, address: "i64" } as unknown as WebAssembly.TableDescriptor);
 		const logs: string[] = [];
-		const host = new ProgramHost({ memory: () => mem, requireMmu: true, log: (m) => logs.push(m) });
-		const tbl = new WebAssembly.Table({ element: "anyfunc", initial: 16n, address: "i64" } as unknown as WebAssembly.TableDescriptor);
+		const host = new ProgramHost({ memory: () => memory, log: (m) => logs.push(m) });
 		host.attach({
-			__indirect_function_table: tbl,
-			kw_uk_trap: makeDummyWasmTrap(),
+			__indirect_function_table: table,
 			_start: () => {},
 			kw_resume: () => {},
-			kw_uk_mmu_fault_pfn: () => 1,
+			kw_uk_trap: makeDummyWasmTrap(),
 			kw_uk_preempt: () => 0n,
-			kw_uk_tls: new WebAssembly.Global({ value: "i64", mutable: true }, 0n),
-			kw_uk_usp: new WebAssembly.Global({ value: "i64", mutable: true }, 0n),
+			kw_uk_tls: global(),
+			kw_uk_usp: global(),
+			...exports,
 		});
+		const imports = host.imports();
+		const call = (name: string) => imports[name] as (...args: unknown[]) => number;
+		const compile = promisingCall(imports.wasm_program_compile, [VAL_I32, VAL_I64]);
+		const start = promisingCall(imports.wasm_program_start, [VAL_I32, VAL_I32, VAL_I64]);
+		let files = 0;
+		return {
+			logs, call, start,
+			info: () => new DataView(memory.buffer, Number(INFO), 16),
+			/** The functions that a start said it has. */
+			functions: () => PROGRAM_EXPORTS.map((_, i) => {
+				const slot = new DataView(memory.buffer, Number(EXPORTS)).getBigUint64(8 * i, true);
+				return (table as unknown as { get(slot: bigint): unknown }).get(slot);
+			}),
+			slots: () => Number(table.length),
+			open(bytes: Uint8Array): number {
+				const u8 = new Uint8Array(memory.buffer);
+				u8.set(new TextEncoder().encode(`k${files++ % 10}`), Number(KEY));
+				u8.set(bytes, Number(FILE));
+				return call("wasm_program_open")(KEY, 2n, BigInt(bytes.length), INFO);
+			},
+			async compile(handle: number, size: number): Promise<number> {
+				assert.equal(call("wasm_program_write")(handle, 0n, FILE, BigInt(size)), 0);
+				for (;;) {
+					const status = await compile(handle, INFO);
+					if (status !== EAGAIN) return status;
+				}
+			},
+		};
+	}
 
-		const imps = host.imports();
-		const mmuCreate = imps.wasm_mmu_create as () => number;
-		const startMmu = imps.wasm_program_start_mmu as (h: number, pt: number, base: bigint, out: bigint) => number;
-		const open = imps.wasm_program_open as (k: bigint, kl: bigint, sz: bigint, info: bigint) => number;
-		const write = imps.wasm_program_write as (h: number, off: bigint, buf: bigint, len: bigint) => number;
-		const pt = mmuCreate();
-		assert.ok(pt > 0);
+	it("runs no programs on a kernel that cannot translate their addresses", () => {
+		assert.equal(setUp({}).open(buildMmuModule()), ENOSYS);
+	});
 
-		// Use a tiny Wasm host-caller to call Suspending wasm_program_compile!
-		const callerWasm = new Uint8Array([
-			0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-			1, 7, 1, 0x60, 2, 0x7f, 0x7e, 1, 0x7f,
-			2, 7, 1, 1, 104, 1, 99, 0, 0,
-			3, 2, 1, 0,
-			7, 5, 1, 1, 99, 0, 1,
-			10, 10, 1, 8, 0, 0x20, 0, 0x20, 1, 0x10, 0, 0x0b,
-		]);
-		const inst = new WebAssembly.Instance(new WebAssembly.Module(callerWasm), {
-			h: { c: imps.wasm_program_compile as WebAssembly.ImportValue },
-		});
-		const compileAsync = WebAssembly.promising(inst.exports.c as (h: number, info: bigint) => number) as (h: number, info: bigint) => Promise<number>;
-
-		const u8 = new Uint8Array(mem.buffer);
-
-		// 1. Plain PIC rejected when requireMmu: true
-		const plainPic = buildMmuModule({ omitMmuSection: true });
-		u8.set(new TextEncoder().encode("k1"), 1024);
-		u8.set(plainPic, 4096);
-		const h1 = open(1024n, 2n, BigInt(plainPic.length), 2048n);
-		assert.equal(write(h1, 0n, 4096n, BigInt(plainPic.length)), 0);
-		let rc = -11;
-		while (rc === -11) rc = await compileAsync(h1, 2048n);
-		assert.equal(rc, -8, "non-MMU binary must fail compile with ENOEXEC (-8) when requireMmu is true");
-
-		// 2. Malicious MMU binary rejected before WebAssembly.compile() with ENOEXEC (-8)
+	it("refuses programs that are not isolated, may leave their memory, or need what the kernel has not", async () => {
 		const evil = buildMmuModule({ targetCode: [0x20, 0, 0x28, ...memarg(2, 0, 0), 0x1a, 0x42, 0] });
-		u8.set(new TextEncoder().encode("k2"), 1024);
-		u8.set(evil, 4096);
-		const h2 = open(1024n, 2n, BigInt(evil.length), 2048n);
-		assert.equal(write(h2, 0n, 4096n, BigInt(evil.length)), 0);
-		rc = -11;
-		while (rc === -11) rc = await compileAsync(h2, 2048n);
-		assert.equal(rc, -8, "unverified MMU binary must fail compile with ENOEXEC (-8)");
+		const unknown = buildMmuModule({ extraImports: [[...str("env"), ...str("kw_sys_new"), 0x00, 3]], extraImpFuncCount: 1 });
+		for (const [bytes, why] of [
+			[buildMmuModule({ omitMmuSection: true }), /missing rekernel\.mmu/],
+			[evil, /unverified memory 0/],
+			[unknown, /this kernel has no kw_sys_new/],
+		] as const) {
+			const host = setUp();
+			assert.equal(await host.compile(host.open(bytes), bytes.length), ENOEXEC);
+			assert.match(host.logs.join("\n"), why);
+		}
+	});
 
-		// 3. Valid MMU binary compiles cleanly, rejects bad memBase, and accepts aligned memBase <= 256 MiB!
-		const good = buildMmuModule();
-		u8.set(new TextEncoder().encode("k3"), 1024);
-		u8.set(good, 4096);
-		const h3 = open(1024n, 2n, BigInt(good.length), 2048n);
-		assert.equal(write(h3, 0n, 4096n, BigInt(good.length)), 0);
-		rc = -11;
-		while (rc === -11) rc = await compileAsync(h3, 2048n);
-		assert.equal(rc, 0, `valid MMU binary should compile, logs: ${logs.join("\n")}`);
+	it("gives an instance the kernel's calls that programs may use, and the kernel its functions", async () => {
+		const host = setUp();
+		const program = buildMmuModule({ memSize: 0x5_4321 });
+		const handle = host.open(program);
+		assert.equal(host.info().getUint32(8, true), 0, "not loaded yet");
+		assert.equal(await host.compile(handle, program.length), 0, host.logs.join("\n"));
+		assert.equal(host.info().getBigUint64(0, true), 0x5_4321n);
+		assert.equal(host.info().getUint32(8, true), 1);
 
-		// Unaligned memBase -> ENOEXEC (-8)
-		assert.equal(startMmu(h3, pt, 0x1001n, 3072n), -8);
-		// Out-of-range memBase > 256 MiB -> ENOEXEC (-8)
-		assert.equal(startMmu(h3, pt, 0x2000_0000n, 3072n), -8);
-		// Valid aligned memBase = 0x0010_0000n -> 0!
-		assert.equal(startMmu(h3, pt, 0x0010_0000n, 3072n), 0);
+		const pt = host.call("wasm_mmu_create")();
+		assert.ok(pt > 0);
+		assert.equal(await host.start(handle, pt + 1, EXPORTS), EINVAL, "without its page table");
+		assert.equal(await host.start(handle, pt, EXPORTS), 0, host.logs.join("\n"));
+		assert.ok(host.functions().every((f) => typeof f === "function"));
+		assert.equal(await host.start(handle, pt, EXPORTS), EINVAL, "it has an instance");
+
+		// Its slots are for the next one, and keep nothing alive meanwhile.
+		const slots = host.slots();
+		host.call("wasm_program_close")(handle);
+		assert.ok(host.functions().every((f) => f === null));
+		for (let i = 0; i < 2000; i++) {
+			const again = host.call("wasm_program_open")(KEY, 2n, BigInt(program.length), INFO);
+			assert.equal(await host.start(again, pt, EXPORTS), 0);
+			host.call("wasm_program_close")(again);
+		}
+		assert.equal(host.slots(), slots);
 	});
 });
