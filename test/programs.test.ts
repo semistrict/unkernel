@@ -49,7 +49,7 @@ describe("native wasm64 programs", { skip, concurrency: true }, () => {
 			{ what: "run, misbehave and end alone", command: "prog suite", tests: 23 },
 			{ what: "fork()", command: "forks suite", tests: 16 },
 			{ what: "memory of their own", command: `mmu suite ${cpus}`, tests: 17 },
-			{ what: "interrupts of loops", command: "interrupts suite", tests: 7 },
+			{ what: "interrupts of loops", command: "interrupts suite", tests: 8 },
 		]) {
 			it(`${what} (${name})`, async () => {
 				const output = await boot(command, cpus, worker);

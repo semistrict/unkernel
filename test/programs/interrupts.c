@@ -155,6 +155,34 @@ static __attribute__((noinline)) void jump(jmp_buf env, int value)
 	longjmp(env, value);
 }
 
+static __attribute__((noinline, noreturn)) void jump_for_ever(void)
+{
+	for (;;) {
+		jmp_buf here;
+
+		if (!setjmp(here))
+			jump(here, 1);
+	}
+}
+
+/* A handler leaves a program that is itself in the middle of a jump, or was about to be. */
+static int test_jumps(void)
+{
+	alarm_each(0);
+	signal(SIGALRM, on_leave);
+	for (volatile int i = 0; i < 200; i++) {
+		const int sig = sigsetjmp(out, 1);
+
+		if (!sig) {
+			ualarm(300, 0);
+			jump_for_ever();
+		}
+		CHECK(sig == SIGALRM);
+	}
+	signal(SIGALRM, on_alarm);
+	return 0;
+}
+
 static void *jump_often(void *arg)
 {
 	const int base = (int)(intptr_t)arg;
@@ -288,6 +316,7 @@ static const struct test tests[] = {
 	{ "registers", test_registers },
 	{ "fork", test_fork },
 	{ "leave", test_leave },
+	{ "jumps", test_jumps },
 	{ "exceptions", test_exceptions },
 	{ "spin", test_spin },
 	{ "kill", test_kill },
