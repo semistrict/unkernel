@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -241,7 +242,49 @@ static int test_kill(void)
 	return 0;
 }
 
+static int before(const struct timespec *a, const struct timespec *b)
+{
+	return a->tv_sec != b->tv_sec ? a->tv_sec < b->tv_sec : a->tv_nsec < b->tv_nsec;
+}
+
+/* libc has the time of most clocks from the kernel in another way than the system call, which is to know no other. */
+static int test_clocks(void)
+{
+	static const clockid_t clocks[] = {
+		CLOCK_REALTIME, CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW,
+		CLOCK_BOOTTIME, CLOCK_TAI, CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID,
+	};
+	struct timespec first, t, last;
+	struct timeval tv;
+
+	for (size_t i = 0; i < sizeof(clocks) / sizeof(*clocks); i++)
+		for (int round = 0; round < 1000; round++) {
+			CHECK(syscall(SYS_clock_gettime, clocks[i], &first) == 0);
+			CHECK(clock_gettime(clocks[i], &t) == 0);
+			CHECK(syscall(SYS_clock_gettime, clocks[i], &last) == 0);
+			if (before(&t, &first) || before(&last, &t) || t.tv_nsec >= 1000000000)
+				return fail("clock %d: %lld.%09ld is not between %lld.%09ld and %lld.%09ld", clocks[i],
+					    (long long)t.tv_sec, t.tv_nsec, (long long)first.tv_sec, first.tv_nsec,
+					    (long long)last.tv_sec, last.tv_nsec);
+		}
+	errno = 0;
+	CHECK(clock_gettime(99, &t) == -1 && errno == EINVAL);
+
+	/* The time that somebody sets is that of all. */
+	CHECK(clock_gettime(CLOCK_REALTIME, &first) == 0);
+	first.tv_sec += 100000;
+	CHECK(clock_settime(CLOCK_REALTIME, &first) == 0);
+	CHECK(clock_gettime(CLOCK_REALTIME, &t) == 0 && syscall(SYS_gettimeofday, &tv, NULL) == 0);
+	last = first;
+	last.tv_sec -= 100000;
+	CHECK(clock_settime(CLOCK_REALTIME, &last) == 0);
+	CHECK(!before(&t, &first) && t.tv_sec - first.tv_sec < 1000);
+	CHECK(tv.tv_sec - t.tv_sec < 1000 && tv.tv_sec >= t.tv_sec);
+	return 0;
+}
+
 static const struct test tests[] = {
+	{ "clocks", test_clocks },
 	{ "registers", test_registers },
 	{ "fork", test_fork },
 	{ "leave", test_leave },
