@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <vfork_call.h>
+#include "anywhere.h"
 #include "suite.h"
 
 /* Where the program is, for exec. */
@@ -365,6 +366,47 @@ static int test_setjmp(void)
 	if (!cpid)
 		_exit(landed == 77 ? 0 : 95);
 	CHECK(cpid > 0 && landed == 77 && !failed(cpid));
+	return 0;
+}
+
+/* fork() at any of the steps of a computation, and again soon after. */
+static long steps, next_fork;
+static int forks_left;
+static pid_t children[2];
+
+static KEPT long step(long v)
+{
+	if (++steps == next_fork && forks_left) {
+		int i = --forks_left;
+		/* Next where some of the functions that called this one have returned, and some have not. */
+		next_fork += 1 + steps % 7;
+		children[i] = fork();
+		if (!children[i])
+			children[0] = children[1] = 0;
+	}
+	return (long)(((uint64_t)(v ^ steps) * 1103515245 + 12345) & 0x7fffffff);
+}
+
+static int test_anywhere(void)
+{
+	pid_t parent = getpid();
+	uint64_t want = compute();
+	long all = steps;
+
+	CHECK(all > 100);
+	for (long at = 1; at <= all; at++) {
+		steps = 0, next_fork = at, forks_left = 2;
+		children[0] = children[1] = 0;
+		uint64_t got = compute();
+		int is_wrong = got != want || steps != all;
+		for (int i = 0; i < 2; i++)
+			if (children[i] < 0 || (children[i] && failed(children[i])))
+				is_wrong |= 2;
+		if (getpid() != parent)
+			_exit(is_wrong);
+		if (is_wrong)
+			return fail("fork() at step %ld of %ld: %s", at, all, is_wrong & 1 ? "parent" : "child");
+	}
 	return 0;
 }
 
@@ -794,6 +836,7 @@ static const struct test tests[] = {
 	{ "orphan", test_orphan },
 	{ "exec", test_exec },
 	{ "setjmp", test_setjmp },
+	{ "anywhere", test_anywhere },
 	{ "signals", test_signals },
 	{ "shared", test_shared },
 	{ "threads", test_threads },
