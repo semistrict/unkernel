@@ -1059,6 +1059,11 @@ async function settled(b: HttpBase) {
 	while (b.pending.size) await Promise.allSettled([...b.pending.values()]);
 }
 
+/** Wait until the server got a request that begins at `from` (and ends at `to`): one that no read waits for can come later than the read. */
+async function requested(s: { ranges: Array<[number, number]> }, from: number, to?: number) {
+	while (!s.ranges.some(([a, e]) => a === from && (to === undefined || e === to))) await new Promise((r) => setTimeout(r, 5));
+}
+
 /** Read [from, to) in `step` pieces, one after the other, checking the bytes. */
 async function readSeq(b: HttpBase, img: Uint8Array, from: number, to: number, step = 128 * KiB) {
 	for (let off = from; off < to; off += step) {
@@ -1127,7 +1132,7 @@ test("HttpBase read-ahead: chunks arrive streamed, so a read waits only for its 
 		const b = await HttpBase.open(s.url, { prefetch: false });
 		await b.read(4 * CS, 4096);   // chunk 4: lazy (chunk 3 is not here)
 		await b.read(5 * CS, 4096);   // chunk 5: lazy, after chunk 4: read-ahead of chunks 6-9, held after chunk 6
-		assert.deepEqual(s.ranges.at(-1), [6 * CS, 10 * CS]);
+		await requested(s, 6 * CS, 10 * CS);
 		const r6 = await Promise.race([Promise.resolve(b.read(6 * CS, 4096)), new Promise((r) => setTimeout(() => r("timeout"), 2000))]);
 		assert.deepEqual(r6, s.img.subarray(6 * CS, 6 * CS + 4096));
 		const r7 = b.read(7 * CS, 4096);
@@ -1152,7 +1157,7 @@ test("HttpBase: without cacheTurns a chunk's readers resume when its bytes are i
 		assert.deepEqual(await late(b.read(MiB - 4096, 4096)), s.img.subarray(MiB - 4096, MiB));
 		// Chunk 4, right after the prefetch, and its read-ahead window, chunks 5-8: a read of its last chunk.
 		await b.read(4 * CS, 4096);
-		while (!s.ranges.some(([a, e]) => a === 5 * CS && e === 9 * CS)) await new Promise((r) => setTimeout(r, 5));
+		await requested(s, 5 * CS, 9 * CS);
 		assert.deepEqual(await late(b.read(8 * CS, 4096)), s.img.subarray(8 * CS, 8 * CS + 4096));
 		gate.resolve();
 		await settled(b);
@@ -1322,7 +1327,7 @@ test("HttpBase cacheTurns: each maxRequest block has a URL of its own; one reque
 		holds.add(7 * MiB + CS);
 		gate = deferred();
 		const held2 = b.read(7 * MiB + CS, 2 * CS);
-		while (!s.ranges.some(([a]) => a === 7 * MiB + CS)) await new Promise((r) => setTimeout(r, 5));
+		await requested(s, 7 * MiB + CS);
 		etag = '"another build"';
 		await assert.rejects(async () => b.read(7 * MiB + 3 * CS, 4096), /changed since it was opened/);
 		assert.equal(asked.at(-1), `?kwb=3 ${range(7 * MiB + 3 * CS, 8 * MiB)} no-store`);
