@@ -477,6 +477,15 @@ static int test_threads(void)
 	return 0;
 }
 
+/* What the machine has for programs that is not in use yet. */
+static size_t free_memory(void)
+{
+	return (size_t)sysconf(_SC_AVPHYS_PAGES) * page_size;
+}
+
+/* The blocks have up to 32 << heap_scales bytes. */
+static int heap_scales;
+
 /* Blocks of all sizes around those from which malloc() takes them from another place, in many threads. */
 static void *use_heap(void *arg)
 {
@@ -486,7 +495,7 @@ static void *use_heap(void *arg)
 
 	for (int round = 0; round < ROUNDS; round++) {
 		int i = rand_r(&seed) % BLOCKS, how = rand_r(&seed) % 4;
-		size_t size = 1 + rand_r(&seed) % (64 << rand_r(&seed) % 16), kept = 0;
+		size_t size = 1 + rand_r(&seed) % (64 << rand_r(&seed) % heap_scales), kept = 0;
 		unsigned char *at = block[i].at, mark = (unsigned char)(i + 1);
 
 		if (block[i].size && (at[0] != mark || at[block[i].size / 2] != mark || at[block[i].size - 1] != mark))
@@ -514,13 +523,45 @@ static void *use_heap(void *arg)
 	return NULL;
 }
 
+/* What is freed is there for the next malloc(), without a fault for each piece of it, however much is free next to it. */
+static int same_block_again(size_t free_pieces)
+{
+	enum { LARGE = 600 << 10, PIECE = 256 << 10, ROUNDS = 10 };
+	void *piece[free_pieces + 1];
+	struct rusage first, last;
+
+	for (size_t i = 0; i < free_pieces; i++)
+		CHECK((piece[i] = malloc(PIECE)));
+	for (size_t i = 0; i < free_pieces; i++)
+		free(piece[i]);
+	for (int round = 0; round < ROUNDS; round++) {
+		volatile char *large = malloc(LARGE);
+
+		CHECK(large);
+		for (size_t n = 0; n < LARGE; n += 1024)
+			large[n] = (char)round;
+		free((void *)large);
+		/* The second can begin elsewhere than the first, for which the heap had to grow. */
+		if (round == 1)
+			getrusage(RUSAGE_SELF, &first);
+	}
+	getrusage(RUSAGE_SELF, &last);
+	if (last.ru_minflt - first.ru_minflt >= ROUNDS)
+		return fail("%ld faults for the same block again, with %zu free pieces", last.ru_minflt - first.ru_minflt, free_pieces);
+	return 0;
+}
+
 static int test_heap(void)
 {
-	enum { THREADS = 4, LARGE = 600 << 10 };
+	enum { THREADS = 4 };
 	pthread_t threads[THREADS];
-	struct rusage first, last;
 	void *problem;
 
+	for (size_t free_pieces = 0; free_pieces <= 16; free_pieces++)
+		if (same_block_again(free_pieces))
+			return 1;
+
+	heap_scales = free_memory() < 256 << 20 ? 14 : 16;
 	for (int i = 0; i < THREADS; i++)
 		CHECK(!pthread_create(&threads[i], NULL, use_heap, (void *)(intptr_t)(i + 1)));
 	for (int i = 0; i < THREADS; i++) {
@@ -528,21 +569,6 @@ static int test_heap(void)
 		if (problem)
 			return fail("%s", (const char *)problem);
 	}
-
-	/* What is freed is there for the next malloc(), without a fault for each piece of it. */
-	for (int round = 0; round < 50; round++) {
-		volatile char *large = malloc(LARGE);
-
-		CHECK(large);
-		for (size_t n = 0; n < LARGE; n += 1024)
-			large[n] = (char)round;
-		free((void *)large);
-		if (!round)
-			getrusage(RUSAGE_SELF, &first);
-	}
-	getrusage(RUSAGE_SELF, &last);
-	if (last.ru_minflt - first.ru_minflt > 10)
-		return fail("%ld faults for the same block again", last.ru_minflt - first.ru_minflt);
 	return 0;
 }
 
@@ -576,11 +602,11 @@ static int is_as_marked(const struct marked *m)
 static int test_large_pieces(void)
 {
 	enum { COLLAPSE = 25 /* MADV_COLLAPSE */ };
-	size_t len = 64 << 20, free_memory = (size_t)sysconf(_SC_AVPHYS_PAGES) * page_size;
+	size_t len = 64 << 20;
 	struct marked m;
 	void *moved;
 
-	if (free_memory < 4 * len)
+	if (free_memory() < 4 * len)
 		len = 4 << 20;
 	m.pages = len / page_size;
 	m.marks = calloc(1, m.pages);
@@ -592,8 +618,8 @@ static int test_large_pieces(void)
 	madvise(m.at, len, COLLAPSE);
 	CHECK(!is_as_marked(&m));
 
-	/* Near the end, where the pieces are largest. */
-	size_t page = m.pages - m.pages / 32 + 3;
+	/* Where the pieces are largest. */
+	size_t page = m.pages * 3 / 4 + 3;
 	CHECK(!madvise(m.at + page * page_size, page_size, MADV_DONTNEED));
 	m.marks[page] = 0;
 	page += 5;

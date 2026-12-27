@@ -122,9 +122,11 @@ patch("src/internal/syscall.h", "#undef syscall", (
 # What free() gives back to the kernel, malloc() mostly asks for again soon: compilers go through blocks of some
 # 100 KiB all the time. For a program with an address space of its own, that is a fault for each piece of it, and an
 # interrupt of every CPU for each block that goes. So blocks of up to 1 MiB stay in the heap (glibc's do up to 32 MiB).
+# free() gives a piece of the heap back when that grows beyond the next power of two. With the same block again and again
+# that can be each time, so it is for pieces that are much larger than any block.
 patch("src/malloc/oldmalloc/malloc_impl.h", "0x100000", (
     "#define MMAP_THRESHOLD (0x1c00*SIZE_ALIGN)", "#define MMAP_THRESHOLD 0x100000"), (
-    "#define RECLAIM 163840", "#define RECLAIM 0x100000"))
+    "#define RECLAIM 163840", "#define RECLAIM 0x800000"))
 # Those above 0x1c00*SIZE_ALIGN are all in the last bin, whatever their size, so malloc() has to look for one that is
 # large enough.
 patch("src/malloc/oldmalloc/malloc.c", "CHUNK_SIZE(c) < n", (
