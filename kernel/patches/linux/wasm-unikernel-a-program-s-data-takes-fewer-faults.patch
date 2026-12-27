@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 27 Dec 2026 02:44:32 +0200
+Subject: [PATCH] wasm: unikernel: a program's data takes fewer faults
+
+A program writes its data as it starts, 64 KiB with each fault: a compiler had
+half of all its faults for that. Folios of the data are as large now as fit
+into it.
+---
+ arch/wasm/include/asm/pgtable.h |  2 +-
+ arch/wasm/kernel/uk_mmu.c       | 25 +++++++++++++++++++++----
+ mm/memory.c                     |  6 +++---
+ 3 files changed, 25 insertions(+), 8 deletions(-)
+
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -531,7 +531,7 @@ static inline void update_mmu_cache_pmd(struct vm_area_struct *vma, unsigned lon
+  */
+ bool uk_mm_in_window(struct mm_struct *mm);
+ #define mm_forbids_zeropage uk_mm_in_window
+-unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders);
++unsigned long uk_anon_orders(struct vm_fault *vmf, unsigned long orders);
+ #define arch_anon_orders uk_anon_orders
+ #define arch_reuses_folios uk_mm_in_window
+ pte_t uk_ptep_clear_flush_for_copy(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -214,20 +214,37 @@ bool uk_mm_in_window(struct mm_struct *mm)
+ 	return uk_in_window(mm->context.program);
+ }
+ 
++/* The largest folio for @addr that has nothing but the program's data in it. */
++static unsigned int uk_data_order(struct mm_struct *mm, unsigned long addr)
++{
++	unsigned int order;
++
++	for (order = get_order(UK_MMU_LARGEST_FOLIO); order; order--) {
++		unsigned long size = PAGE_SIZE << order, start = ALIGN_DOWN(addr, size);
++
++		if (start >= mm->start_data && start + size <= mm->end_data)
++			break;
++	}
++	return order;
++}
++
+ /*
+  * A small program should stay small: 64 KiB at a time, and from 1 MiB up a
+- * sixteenth of what the program has.
++ * sixteenth of what the program has. But its data is written as it starts, and
++ * is there in as few faults as can be.
+  */
+-unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders)
++unsigned long uk_anon_orders(struct vm_fault *vmf, unsigned long orders)
+ {
++	struct mm_struct *mm = vmf->vma->vm_mm;
+ 	unsigned long pages;
+ 
+-	if (!uk_mm_in_window(vma->vm_mm))
++	if (!uk_mm_in_window(mm))
+ 		return 0;
+ 	/* The generic code takes a folio as large as a PMD for one that a PMD maps. */
+ 	if (get_order(UK_MMU_LARGEST_FOLIO) == PMD_ORDER && (orders & BIT(PMD_ORDER - 1)))
+ 		orders |= BIT(PMD_ORDER);
+-	pages = max(get_mm_counter(vma->vm_mm, MM_ANONPAGES) / 16, SZ_64K >> PAGE_SHIFT);
++	pages = max(get_mm_counter(mm, MM_ANONPAGES) / 16, SZ_64K >> PAGE_SHIFT);
++	pages = max(pages, 1UL << uk_data_order(mm, vmf->address));
+ 	return orders & (BIT(ilog2(pages) + 1) - 1);
+ }
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5476,8 +5476,8 @@ static bool pte_range_none(pte_t *pte, int nr_pages)
+ }
+ 
+ #ifndef arch_anon_orders
+-/* Those of @orders that a fault on new memory of @vma may use. */
+-#define arch_anon_orders(vma, orders)	(orders)
++/* Those of @orders that the fault @vmf on new memory may use. */
++#define arch_anon_orders(vmf, orders)	(orders)
+ #endif
+ 
+ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
+@@ -5505,7 +5505,7 @@ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
+ 	 */
+ 	orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT,
+ 					  BIT(PMD_ORDER) - 1);
+-	orders = arch_anon_orders(vma, orders);
++	orders = arch_anon_orders(vmf, orders);
+ 	orders = thp_vma_suitable_orders(vma, vmf->address, orders);
+ 
+ 	if (!orders)

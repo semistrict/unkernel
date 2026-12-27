@@ -546,6 +546,97 @@ static int test_heap(void)
 	return 0;
 }
 
+/* Memory whose pages each have a mark at both ends, or zeros. */
+struct marked {
+	unsigned char *at, *marks;
+	size_t pages;
+};
+
+static void mark(struct marked *m, size_t page, unsigned char value)
+{
+	m->at[page * page_size] = m->at[(page + 1) * page_size - 1] = value;
+	m->marks[page] = value;
+}
+
+static int is_as_marked(const struct marked *m)
+{
+	for (size_t i = 0; i < m->pages; i++) {
+		unsigned char first = m->at[i * page_size], last = m->at[(i + 1) * page_size - 1];
+
+		if (first != m->marks[i] || last != m->marks[i])
+			return fail("page %zu of %zu has %d and %d, not %d", i, m->pages, first, last, m->marks[i]);
+	}
+	return 0;
+}
+
+/*
+ * A program that has much memory gets more in pieces of up to 2 MiB. Each page
+ * of those is still one of its own, to take away, to protect and to copy.
+ */
+static int test_large_pieces(void)
+{
+	enum { COLLAPSE = 25 /* MADV_COLLAPSE */ };
+	size_t len = 64 << 20, free_memory = (size_t)sysconf(_SC_AVPHYS_PAGES) * page_size;
+	struct marked m;
+	void *moved;
+
+	if (free_memory < 4 * len)
+		len = 4 << 20;
+	m.pages = len / page_size;
+	m.marks = calloc(1, m.pages);
+	m.at = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(m.marks && m.at != MAP_FAILED);
+	for (size_t i = 0; i < m.pages; i++)
+		mark(&m, i, (unsigned char)(i % 255 + 1));
+	/* The kernel can refuse to make larger ones of them, but nothing else. */
+	madvise(m.at, len, COLLAPSE);
+	CHECK(!is_as_marked(&m));
+
+	/* Near the end, where the pieces are largest. */
+	size_t page = m.pages - m.pages / 32 + 3;
+	CHECK(!madvise(m.at + page * page_size, page_size, MADV_DONTNEED));
+	m.marks[page] = 0;
+	page += 5;
+	CHECK(!mprotect(m.at + page * page_size, page_size, PROT_READ));
+	CHECK(!is_as_marked(&m));
+	CHECK(!mprotect(m.at + page * page_size, page_size, PROT_READ | PROT_WRITE));
+	mark(&m, page, 200);
+	page += 5;
+	moved = mmap(NULL, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(moved != MAP_FAILED);
+	CHECK(mremap(m.at + page * page_size, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, moved) == moved);
+	CHECK(*(unsigned char *)moved == m.marks[page]);
+	CHECK(mmap(m.at + page * page_size, page_size, PROT_READ | PROT_WRITE,
+		   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == m.at + page * page_size);
+	m.marks[page] = 0;
+	CHECK(!munmap(moved, page_size));
+	CHECK(!is_as_marked(&m));
+
+	/* Both write to pages next to each other's. */
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	for (size_t i = pid ? 1 : 0; i < m.pages; i += 7)
+		mark(&m, i, pid ? 201 : 202);
+	if (!pid)
+		_exit(is_as_marked(&m) ? 1 : 42);
+	CHECK(!is_as_marked(&m));
+	int st = status_of(pid);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 42);
+	for (size_t i = 0; i < m.pages; i += 3)
+		mark(&m, i, 203);
+	CHECK(!is_as_marked(&m));
+
+	/* The next to have this memory finds nothing in it. */
+	CHECK(!munmap(m.at, len));
+	m.at = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(m.at != MAP_FAILED);
+	memset(m.marks, 0, m.pages);
+	CHECK(!is_as_marked(&m));
+	CHECK(!munmap(m.at, len));
+	free(m.marks);
+	return 0;
+}
+
 /* 10. Multi-generation fork() + orphan outliving parent. */
 static int test_generations_and_orphan(void)
 {
@@ -973,6 +1064,7 @@ static const struct test tests[] = {
 	{ "restart_then_trap", test_restart_then_trap },
 	{ "threads", test_threads },
 	{ "heap", test_heap },
+	{ "large_pieces", test_large_pieces },
 	{ "generations_and_orphan", test_generations_and_orphan },
 	{ "smp_fork", test_smp_fork },
 	{ "pthread_fork", test_pthread_fork },
