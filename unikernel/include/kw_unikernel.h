@@ -41,6 +41,13 @@ void kw_uk_tls_set(unsigned long tp);
 /* Cooperatively poll host IRQs/timers and yield if a slice has elapsed. */
 void kw_uk_poll(void);
 
+/*
+ * The host can ask the first program to end (its power button), which then gets
+ * SIGTERM. PID 1 gets no signal that it has no handler for, so this says that
+ * it has one. A request that came before waits for this.
+ */
+void kw_uk_power_ready(void);
+
 /* Unmap a detached thread's stack safely after leaving it, then exit the thread. */
 void kw_uk_unmap_exit(void *base, unsigned long size);
 

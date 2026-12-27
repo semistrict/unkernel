@@ -78,7 +78,7 @@ diff --git a/arch/wasm/include/asm/tlbflush.h b/arch/wasm/include/asm/tlbflush.h
 diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
 --- a/arch/wasm/include/asm/unikernel.h
 +++ b/arch/wasm/include/asm/unikernel.h
-@@ -185,6 +185,7 @@ void uk_mmu_new_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsi
+@@ -186,6 +186,7 @@ void uk_mmu_new_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsi
  void uk_mmu_remap(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
  void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start,
  			unsigned long end);

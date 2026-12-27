@@ -164,7 +164,7 @@ diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel
  void __noreturn uk_enter_program(void);
  void __noreturn uk_resume_program(void);
  void __noreturn kw_uk_program_ended(long code);
-@@ -174,7 +144,7 @@ void __noreturn kw_uk_exit_on_kstack(void *unmap_base,
+@@ -175,7 +145,7 @@ void __noreturn kw_uk_exit_on_kstack(void *unmap_base,
  				     unsigned long unmap_size);
  void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size);
  void kw_poll_now(void);
@@ -173,7 +173,7 @@ diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel
  long __uk_kstack_preempt(void);
  long __uk_kstack_yield(long movable);
  long __uk_kstack_fork_stack(void);
-@@ -187,10 +157,6 @@ void uk_mmu_remap(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
+@@ -188,10 +158,6 @@ void uk_mmu_remap(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
  void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start,
  			unsigned long end);
  void uk_mmu_wrprotect(struct mm_struct *mm);
@@ -184,7 +184,7 @@ diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel
  #ifdef CONFIG_SMP
  bool kw_user_try_enter(void);
  void kw_user_enter(void);
-@@ -228,6 +194,4 @@ static __always_inline void uk_leave_kernel(unsigned long in_user)
+@@ -229,6 +195,4 @@ static __always_inline void uk_leave_kernel(unsigned long in_user)
  	}
  }
  
@@ -2170,7 +2170,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  				continue;
  			w->uaddr = uaddr2;
  			WRITE_ONCE(w->bucket, b2);
-@@ -1580,15 +1396,15 @@ void kw_uk_poll(void)
+@@ -1588,15 +1404,15 @@ void kw_uk_power_ready(void)
   * ------------------------------------------------------------------------- */
  /*
   * What a handler gets, and how the system call that it interrupted goes on.
@@ -2190,7 +2190,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	__sighandler_t handler;
  	siginfo_t info;
  	struct ucontext uc;
-@@ -1608,13 +1424,11 @@ static bool uk_call_interrupted(long ret)
+@@ -1616,13 +1432,11 @@ static bool uk_call_interrupted(long ret)
  }
  
  static void uk_fill_signal_frame(struct uk_signal_frame *frame,
@@ -2205,7 +2205,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	frame->sig = ksig->sig;
  	frame->siginfo = ksig->ka.sa.sa_flags & SA_SIGINFO;
  	frame->handler = ksig->ka.sa.sa_handler;
-@@ -1641,12 +1455,12 @@ static bool uk_setup_handler(struct uk_signal_frame *frame, long ret, bool resta
+@@ -1649,12 +1463,12 @@ static bool uk_setup_handler(struct uk_signal_frame *frame, long ret, bool resta
  	if (WARN_ON_ONCE(uk_on_kstack((unsigned long)frame)))
  		return false;
  
@@ -2221,7 +2221,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  {
  	struct ksignal ksig;
  	struct uk_signal_frame *frame;
-@@ -1656,7 +1470,7 @@ static struct uk_signal_frame *uk_setup_mmu_handler(long ret, bool restart)
+@@ -1664,7 +1478,7 @@ static struct uk_signal_frame *uk_setup_mmu_handler(long ret, bool restart)
  	frame = kmalloc(sizeof(*frame), GFP_KERNEL);
  	if (!frame)
  		do_group_exit(SIGSEGV);
@@ -2230,7 +2230,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	return frame;
  }
  
-@@ -1667,22 +1481,18 @@ static struct uk_signal_frame *uk_setup_mmu_handler(long ret, bool restart)
+@@ -1675,22 +1489,18 @@ static struct uk_signal_frame *uk_setup_mmu_handler(long ret, bool restart)
   */
  static int uk_deliver_pending_signals(long *retp)
  {
@@ -2263,7 +2263,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	}
  	/* No handler took the mask of a sigsuspend() or ppoll() that ended. */
  	restore_saved_sigmask();
-@@ -1704,195 +1514,159 @@ static long uk_end_handler(void *arg)
+@@ -1712,195 +1522,159 @@ static long uk_end_handler(void *arg)
  	return uk_setup_handler(frame, frame->ret, frame->restart);
  }
  
@@ -2557,7 +2557,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  }
  
  void kw_uk_unmap_exit(void *base, unsigned long size)
-@@ -1907,44 +1681,27 @@ struct uk_thread_ctx {
+@@ -1915,44 +1689,27 @@ struct uk_thread_ctx {
  	void *owned_stack;
  	size_t owned_stack_size;
  	unsigned long tls;
@@ -2610,7 +2610,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  {
  	struct uk_thread_ctx *ctx = p;
  	int (*fn)(void *) = ctx->fn;
-@@ -1952,13 +1709,13 @@ static long uk_thread_call_adapter(void *p)
+@@ -1960,13 +1717,13 @@ static long uk_thread_call_adapter(void *p)
  
  	kfree(ctx);
  	uk_leave_kernel(1);
@@ -2626,7 +2626,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	struct uk_program *prog = uk_current_program();
  
  	current->thread.uk_tls = ctx->tls;
-@@ -1969,32 +1726,25 @@ static int uk_thread_entry(void *p)
+@@ -1977,32 +1734,25 @@ static int uk_thread_entry(void *p)
  	current->thread.uk_in_handler = 0;
  	current->thread.uk_clear_child_tid =
  		(ctx->flags & CLONE_CHILD_CLEARTID) ? (int __user *)ctx->ctid : NULL;
@@ -2664,7 +2664,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  }
  
  #ifdef CONFIG_SMP
-@@ -2011,25 +1761,24 @@ static int uk_next_cpu(void)
+@@ -2019,25 +1769,24 @@ static int uk_next_cpu(void)
  #endif
  
  /*
@@ -2701,7 +2701,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	return uk_next_cpu();
  #else
  	return 0;
-@@ -2059,47 +1808,30 @@ static long uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+@@ -2067,47 +1816,30 @@ static long uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
  		/* As the program linked into the kernel, which PID 1 runs. */
  		.kthread = is_thread && !current->mm,
  	};
@@ -2761,7 +2761,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	}
  
  	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-@@ -2109,45 +1841,31 @@ static long uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+@@ -2117,45 +1849,31 @@ static long uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
  	ctx->fn = fn;
  	ctx->arg = arg;
  	ctx->tls = (flags & CLONE_SETTLS) ? (unsigned long)tls : current->thread.uk_tls;
@@ -2817,7 +2817,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	}
  	return tid;
  }
-@@ -2159,10 +1877,7 @@ static long uk_clone_kstack(void *arg)
+@@ -2167,10 +1885,7 @@ static long uk_clone_kstack(void *arg)
  	return uk_clone(c->fn, c->stack, c->flags, c->arg, c->ptid, c->tls, c->ctid);
  }
  
@@ -2829,7 +2829,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
  		 int *ptid, void *tls, int *ctid)
  {
-@@ -2213,7 +1928,7 @@ static void uk_reset_thread(void)
+@@ -2221,7 +1936,7 @@ static void uk_reset_thread(void)
  	current->thread.uk_clear_child_tid = NULL;
  	current->thread.uk_in_handler = 0;
  	current->thread.uk_on_given_stack = 0;
@@ -2838,7 +2838,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	current->thread.uk_any_cpu = 0;
  }
  
-@@ -2221,53 +1936,37 @@ static void uk_reset_thread(void)
+@@ -2229,53 +1944,37 @@ static void uk_reset_thread(void)
  void __noreturn uk_enter_program(void)
  {
  	struct uk_program *prog = uk_current_program();
@@ -2906,7 +2906,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  long __uk_kstack_preempt(void)
  {
  	long ret = 0;
-@@ -2318,22 +2017,21 @@ void __noreturn uk_resume_program(void)
+@@ -2326,22 +2025,21 @@ void __noreturn uk_resume_program(void)
  /*
   * May the caller fork()? Its call stack is unwound for that to the start of
   * the program, or of the task in it, and wound up again, in the child too, so
@@ -2936,7 +2936,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  }
  
  long __section(".text.__uk_kstack_execve")
-@@ -2453,7 +2151,7 @@ __uk_kstack_mprotect(long a0, long a1, long a2)
+@@ -2461,7 +2159,7 @@ __uk_kstack_mprotect(long a0, long a1, long a2)
  {
  	long ret;
  restart:
@@ -2945,7 +2945,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		ret = __se_sys_mprotect(a0, a1, a2);
  	else
  		ret = 0;
-@@ -2555,7 +2253,7 @@ restart:
+@@ -2563,7 +2261,7 @@ restart:
  long __section(".text.kw_sys_clone")
  kw_sys_clone(long a0, long a1, long a2, long a3, long a4)
  {
@@ -2954,7 +2954,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	if (!(a0 & CLONE_VM))
  		return -ENOSYS;
  	return __uk_enter_clone(a0, a1, a2, a3, a4);
-@@ -2568,7 +2266,7 @@ __uk_kstack_mmap(long a0, long a1, long a2, long a3, long a4, long a5)
+@@ -2576,7 +2274,7 @@ __uk_kstack_mmap(long a0, long a1, long a2, long a3, long a4, long a5)
  {
  	long ret;
  restart:
@@ -2963,7 +2963,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		ret = __se_sys_mmap(a0, a1, a2, a3, a4, a5);
  	else
  		ret = uk_sys_mmap(a0, a1, a2, a3, a4, a5);
-@@ -2580,7 +2278,7 @@ __uk_kstack_munmap(long a0, long a1)
+@@ -2588,7 +2286,7 @@ __uk_kstack_munmap(long a0, long a1)
  {
  	long ret;
  restart:
@@ -2972,7 +2972,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		ret = __se_sys_munmap(a0, a1);
  	else
  		ret = uk_sys_munmap(a0, a1);
-@@ -2592,7 +2290,7 @@ __uk_kstack_mremap(long a0, long a1, long a2, long a3, long a4)
+@@ -2600,7 +2298,7 @@ __uk_kstack_mremap(long a0, long a1, long a2, long a3, long a4)
  {
  	long ret;
  restart:
@@ -2981,7 +2981,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		ret = __se_sys_mremap(a0, a1, a2, a3, a4);
  	else
  		ret = uk_sys_mremap(a0, a1, a2, a3);
-@@ -2604,7 +2302,7 @@ __uk_kstack_msync(long a0, long a1, long a2)
+@@ -2612,7 +2310,7 @@ __uk_kstack_msync(long a0, long a1, long a2)
  {
  	long ret;
  restart:
@@ -2990,7 +2990,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		ret = __se_sys_msync(a0, a1, a2);
  	else
  		ret = uk_sys_msync(a0, a1, (int)a2);
-@@ -2616,7 +2314,7 @@ __uk_kstack_madvise(long a0, long a1, long a2)
+@@ -2624,7 +2322,7 @@ __uk_kstack_madvise(long a0, long a1, long a2)
  {
  	long ret;
  restart:
@@ -2999,7 +2999,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		ret = __se_sys_madvise(a0, a1, a2);
  	else
  		ret = uk_sys_madvise(a0, a1, (int)a2);
-@@ -2628,7 +2326,7 @@ __uk_kstack_brk(long a0)
+@@ -2636,7 +2334,7 @@ __uk_kstack_brk(long a0)
  {
  	long ret;
  restart:
@@ -3008,7 +3008,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		ret = __se_sys_brk(a0);
  	else
  		ret = uk_sys_brk(a0);
-@@ -2640,7 +2338,7 @@ __uk_kstack_futex(long a0, long a1, long a2, long a3, long a4, long a5)
+@@ -2648,7 +2346,7 @@ __uk_kstack_futex(long a0, long a1, long a2, long a3, long a4, long a5)
  {
  	long ret;
  restart:

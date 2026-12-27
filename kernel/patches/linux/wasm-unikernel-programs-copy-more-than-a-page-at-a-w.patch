@@ -43,7 +43,7 @@ diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
 diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
 --- a/arch/wasm/include/asm/unikernel.h
 +++ b/arch/wasm/include/asm/unikernel.h
-@@ -182,6 +182,7 @@ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write);
+@@ -183,6 +183,7 @@ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write);
  bool kw_mmu_walk(unsigned long addr, bool write, pte_t *pte);
  int kw_mmu_fault(unsigned long addr, bool write);
  void uk_mmu_new_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsigned int nr);

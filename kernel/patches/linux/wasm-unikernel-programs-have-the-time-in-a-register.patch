@@ -40,7 +40,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  #include <linux/uaccess.h>
  #include <linux/uio.h>
  #include <linux/vmalloc.h>
-@@ -3287,7 +3289,7 @@ long __section(".text.kw_sys_getegid") kw_sys_getegid(void)
+@@ -3295,7 +3297,7 @@ long __section(".text.kw_sys_getegid") kw_sys_getegid(void)
  long __section(".text.kw_sys_gettimeofday") kw_sys_gettimeofday(long a0, long a1)
  {
  	if (a0 != 0) {
@@ -49,7 +49,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		s64 tv[2] = { (s64)(ns / 1000000000ULL), (s64)((ns % 1000000000ULL) / 1000ULL) };
  
  		if (test_thread_flag(TIF_UNIKERNEL))
-@@ -3355,21 +3357,46 @@ restart:
+@@ -3363,21 +3365,46 @@ restart:
  	UK_KSTACK_EPILOGUE(ret, restart);
  }
  

@@ -26,9 +26,9 @@ A host that does not have wasm_tcp_init() has all of it as before.
  net/ipv4/Kconfig             |   10 +
  net/ipv4/Makefile            |    1 +
  net/ipv4/af_inet.c           |    3 +
- net/ipv4/kwtcp.c             | 1066 ++++++++++++++++++++++++++++++++++
+ net/ipv4/kwtcp.c             | 1083 ++++++++++++++++++++++++++++++++++
  net/ipv4/tcp_output.c        |    4 +
- 12 files changed, 1259 insertions(+), 2 deletions(-)
+ 12 files changed, 1276 insertions(+), 2 deletions(-)
  create mode 100644 include/linux/kwnet.h
  create mode 100644 include/net/kwtcp.h
  create mode 100644 net/ipv4/kwtcp.c
@@ -388,7 +388,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
 new file mode 100644
 --- /dev/null
 +++ b/net/ipv4/kwtcp.c
-@@ -0,0 +1,1066 @@
+@@ -0,0 +1,1083 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwtcp: TCP connections that the host's kernel makes.
@@ -1157,17 +1157,18 @@ new file mode 100644
 +#define KWTCP_NO_DEVICE	INT_MAX
 +
 +/*
-+ * A socket for a connection from @from, on the queue of @lsk and locked: the
-+ * way of a SYN cookie, that is of a connection of which the first thing seen
-+ * is the packet that completes it.
++ * A socket for a connection from @from, locked, and *@asked, with which it can
++ * go on the queue of @lsk: the way of a SYN cookie, that is of a connection of
++ * which the first thing seen is the packet that completes it.
 + */
 +static struct sock *kwtcp_child(struct sock *lsk,
 +				const struct kwtcp_port *port, __be32 from,
-+				u16 from_port)
++				u16 from_port, struct request_sock **asked)
 +{
 +	struct tcp_options_received no_options = {};
 +	struct request_sock *req;
 +	struct sock *child = NULL;
++	bool is_owner;
 +	struct rtable *route;
 +	struct sk_buff *skb;
 +	struct tcphdr *th;
@@ -1208,7 +1209,15 @@ new file mode 100644
 +	inet_rsk(req)->ir_iif = KWTCP_NO_DEVICE;
 +	req->rsk_window_clamp = U16_MAX;
 +	req->rsk_rcv_wnd = U16_MAX;
-+	child = tcp_get_cookie_sock(lsk, skb, req, &route->dst);
++	child = inet_csk(lsk)->icsk_af_ops->syn_recv_sock(lsk, skb, req,
++							  &route->dst, NULL,
++							  &is_owner, NULL);
++	if (child) {
++		refcount_set_release(&req->rsk_refcnt, 1);
++		*asked = req;
++	} else {
++		__reqsk_free(req);
++	}
 +out:
 +	consume_skb(skb);
 +	return child;
@@ -1220,6 +1229,7 @@ new file mode 100644
 + */
 +static bool kwtcp_accept(struct kwtcp_port *port, struct sock *lsk)
 +{
++	struct request_sock *asked;
 +	struct wasm_tcp_peer peer;
 +	struct sock *child = NULL;
 +	struct kwtcp *k;
@@ -1246,11 +1256,12 @@ new file mode 100644
 +	 */
 +	for (i = 0; lsk && !child && i < 4; i++)
 +		child = kwtcp_child(lsk, port, htonl(ntohl(peer.address) + i),
-+				    peer.port);
++				    peer.port, &asked);
 +	if (!child) {
 +		kwtcp_free(k, true);
 +		return true;
 +	}
++	/* A program that has it already would take it for one of TCP's own. */
 +	tcp_clear_xmit_timers(child);
 +	kwtcp_attach(child, k);
 +	tcp_set_state(child, TCP_ESTABLISHED);
@@ -1259,8 +1270,14 @@ new file mode 100644
 +	/* What came with it, or has not been said yet. */
 +	kwtcp_set_ready(k, WASM_TCP_READABLE | WASM_TCP_WRITABLE | KWTCP_UNSURE);
 +	kwtcp_update(child, k);
-+	bh_unlock_sock(child);
-+	lsk->sk_data_ready(lsk);
++	if (inet_csk_reqsk_queue_add(lsk, asked, child)) {
++		bh_unlock_sock(child);
++		lsk->sk_data_ready(lsk);
++	} else {
++		/* Nobody listens any more: kwtcp_destroy(). */
++		bh_unlock_sock(child);
++		reqsk_put(asked);
++	}
 +	sock_put(child);
 +	return true;
 +}

@@ -244,7 +244,7 @@ diff --git a/arch/wasm/include/asm/uk_syscalls_tbl.h b/arch/wasm/include/asm/uk_
 diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
 --- a/arch/wasm/include/asm/unikernel.h
 +++ b/arch/wasm/include/asm/unikernel.h
-@@ -228,10 +228,6 @@ static __always_inline void uk_leave_kernel(unsigned long in_user)
+@@ -229,10 +229,6 @@ static __always_inline void uk_leave_kernel(unsigned long in_user)
  	}
  }
  
@@ -977,7 +977,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
   * ------------------------------------------------------------------------- */
  unsigned long kw_uk_tls_get(void)
  {
-@@ -1586,117 +1575,6 @@ void kw_uk_poll(void)
+@@ -1594,117 +1583,6 @@ void kw_uk_power_ready(void)
  	uk_leave_kernel(in_user);
  }
  
@@ -1095,7 +1095,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  /* -------------------------------------------------------------------------
   * Unix signals (rt_sigaction + delivery on syscall return for Postgres!)
   * ------------------------------------------------------------------------- */
-@@ -1827,8 +1705,9 @@ static long uk_end_handler(void *arg)
+@@ -1835,8 +1713,9 @@ static long uk_end_handler(void *arg)
  }
  
  /*
@@ -1107,7 +1107,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
   */
  static noinline void uk_call_handler(struct uk_signal_frame *frame)
  {
-@@ -2134,8 +2013,7 @@ static int uk_next_cpu(void)
+@@ -2142,8 +2021,7 @@ static int uk_next_cpu(void)
  /*
   * The CPU a new program thread runs on, for good: its stack is a fiber of that CPU's host thread,
   * which can't move. The online CPUs in turn, so that a program's threads run in parallel, each
@@ -1117,7 +1117,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
   *
   * A program from a file is in the function table of the one CPU that ran its exec, so its
   * threads stay there, and so does a vfork() child, which returns into its parent's code. One in a
-@@ -2144,20 +2022,12 @@ static int uk_next_cpu(void)
+@@ -2152,20 +2030,12 @@ static int uk_next_cpu(void)
  static int uk_clone_cpu(unsigned long flags)
  {
  #ifdef CONFIG_SMP
@@ -1139,7 +1139,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		return (int)raw_smp_processor_id();
  	}
  	return uk_next_cpu();
-@@ -2289,39 +2159,6 @@ static long uk_clone_kstack(void *arg)
+@@ -2297,39 +2167,6 @@ static long uk_clone_kstack(void *arg)
  	return uk_clone(c->fn, c->stack, c->flags, c->arg, c->ptid, c->tls, c->ctid);
  }
  
@@ -1179,7 +1179,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  /*
   * On the kernel's stack: this sleeps, for a vfork() child too, and meanwhile
   * the program's own may hold the contents of another's (uk_fork.c).
-@@ -2329,14 +2166,9 @@ static noinline long uk_vfork_copy(int (*fn)(void *), void *stack, void *arg)
+@@ -2337,14 +2174,9 @@ static noinline long uk_vfork_copy(int (*fn)(void *), void *stack, void *arg)
  long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
  		 int *ptid, void *tls, int *ctid)
  {
@@ -1195,7 +1195,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	if (uk_on_kstack(kw_uk_stack_pointer())) {
  		ret = uk_clone(fn, stack, flags, arg, ptid, tls, ctid);
  	} else {
-@@ -2348,187 +2180,6 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+@@ -2356,187 +2188,6 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
  	return ret;
  }
  
@@ -1383,7 +1383,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  static void __noreturn uk_do_process_exit(long code)
  {
  	/* Any thread of init may end it. */
-@@ -2562,7 +2213,6 @@ static void uk_reset_thread(void)
+@@ -2570,7 +2221,6 @@ static void uk_reset_thread(void)
  	current->thread.uk_clear_child_tid = NULL;
  	current->thread.uk_in_handler = 0;
  	current->thread.uk_on_given_stack = 0;
@@ -1391,7 +1391,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	current->thread.uk_mmu_fork_cpu = -1;
  	current->thread.uk_any_cpu = 0;
  }
-@@ -2709,621 +2359,111 @@ restart:
+@@ -2717,621 +2367,111 @@ restart:
  }
  
  /* -------------------------------------------------------------------------
@@ -2085,7 +2085,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  
  long __section(".text.kw_sys_get_robust_list") kw_sys_get_robust_list(long a0, long a1, long a2)
  {
-@@ -3403,264 +2543,6 @@ long __section(".text.kw_sys_clock_gettime") kw_sys_clock_gettime(long a0, long
+@@ -3411,264 +2551,6 @@ long __section(".text.kw_sys_clock_gettime") kw_sys_clock_gettime(long a0, long
  	return __uk_enter_clock_gettime(a0, a1);
  }
  
@@ -2350,7 +2350,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  long __section(".text.__uk_kstack_clone")
  __uk_kstack_clone(long a0, long a1, long a2, long a3, long a4)
  {
-@@ -3673,592 +2555,14 @@ restart:
+@@ -3681,592 +2563,14 @@ restart:
  long __section(".text.kw_sys_clone")
  kw_sys_clone(long a0, long a1, long a2, long a3, long a4)
  {
@@ -2945,7 +2945,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  long __section(".text.__uk_kstack_mmap")
  __uk_kstack_mmap(long a0, long a1, long a2, long a3, long a4, long a5)
  {
-@@ -4365,7 +2669,7 @@ __uk_kstack_exit(long a0)
+@@ -4373,7 +2677,7 @@ __uk_kstack_exit(long a0)
   * when a caller actually invokes kw_uk_syscall). */
  
  /* -------------------------------------------------------------------------
@@ -2954,7 +2954,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
   * ------------------------------------------------------------------------- */
  static void uk_setup_fs(void)
  {
-@@ -4506,6 +2810,7 @@ static int kw_unikernel_after_snap(void *from_snap)
+@@ -4514,6 +2818,7 @@ static int kw_unikernel_after_snap(void *from_snap)
  	long rc;
  
  	if (from_snap) {
@@ -2962,7 +2962,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  #ifdef CONFIG_BLK_DEV_KWDAX
  		extern void kwdax_probe_after_restore(void);
  		kwdax_probe_after_restore();
-@@ -4516,17 +2821,6 @@ static int kw_unikernel_after_snap(void *from_snap)
+@@ -4524,17 +2829,6 @@ static int kw_unikernel_after_snap(void *from_snap)
  #endif
  	}
  
@@ -2980,7 +2980,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  	uk_priv_init();
  
  	set_thread_flag(TIF_UNIKERNEL);
-@@ -4591,7 +2885,6 @@ static int kw_unikernel_after_snap(void *from_snap)
+@@ -4599,7 +2893,6 @@ static int kw_unikernel_after_snap(void *from_snap)
  	{
  		unsigned long stack_bytes = ALIGN(stack_kb << 10, 65536UL);
  
@@ -2988,7 +2988,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		if (!uk_priv_cur) {
  			stack = vzalloc(stack_bytes);
  		} else if (uk_priv_end - uk_priv_cur > stack_bytes) {
-@@ -4600,7 +2893,6 @@ static int kw_unikernel_after_snap(void *from_snap)
+@@ -4608,7 +2901,6 @@ static int kw_unikernel_after_snap(void *from_snap)
  		} else {
  			stack = NULL;
  		}
@@ -2996,7 +2996,7 @@ diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
  		if (!stack)
  			panic("unkernel: no memory for a stack of %zu KiB", stack_kb);
  
-@@ -4633,10 +2925,6 @@ int kw_unikernel_exec(void)
+@@ -4641,10 +2933,6 @@ int kw_unikernel_exec(void)
  		extern void rcu_expedite_gp(void);
  		rcu_expedite_gp();
  	}
@@ -3314,7 +3314,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
  static unsigned int kwtcp_num_ports;
  
  struct kwtcp_cpu {
-@@ -1012,24 +1014,47 @@ bool kwtcp_idle(long long timeout)
+@@ -1029,24 +1031,47 @@ bool kwtcp_idle(long long timeout)
  	return true;
  }
  
@@ -3372,7 +3372,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
  	for_each_possible_cpu(cpu)
  		INIT_WORK(per_cpu_ptr(&kwtcp_cpus.work, cpu), kwtcp_cpu_work);
  
-@@ -1060,7 +1085,7 @@ static int __init kwtcp_init(void)
+@@ -1077,7 +1102,7 @@ static int __init kwtcp_init(void)
  	kwtcp_ops.set_rcvbuf = NULL;
  
  	static_branch_enable(&kwtcp_on);

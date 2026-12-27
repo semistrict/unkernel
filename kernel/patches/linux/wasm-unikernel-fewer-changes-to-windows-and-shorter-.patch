@@ -100,7 +100,7 @@ diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor
 diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
 --- a/arch/wasm/include/asm/unikernel.h
 +++ b/arch/wasm/include/asm/unikernel.h
-@@ -180,7 +180,7 @@ long __uk_kstack_fork_stack(void);
+@@ -181,7 +181,7 @@ long __uk_kstack_fork_stack(void);
  unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write);
  bool kw_mmu_walk(unsigned long addr, bool write, pte_t *pte);
  int kw_mmu_fault(unsigned long addr, bool write);
