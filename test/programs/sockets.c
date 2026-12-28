@@ -7,6 +7,8 @@
 //   sockets test ADDRESS PORT [NAME]  a client of it: the tests, with "ok NAME" or "not ok NAME: why" for each,
 //                                     only that one, or with -NAME all but that one
 //   sockets bench ADDRESS PORT        a client of it that measures
+//   sockets typed ADDRESS PORT        a client of one whose console somebody types "typed" at, each time that this
+//                                     says "type"
 //   sockets stop ADDRESS PORT         ends it
 //   sockets refused ADDRESS PORT      a client of a port that nobody listens on
 //   sockets unreachable ADDRESS PORT  a client on a machine that has no way out
@@ -23,6 +25,9 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -160,6 +165,29 @@ static int wait_for(int s, int events, int ms)
 
 /* ---- The server ---- */
 
+/*
+ * An echo on the first CPU, which is the one that looks for console input: until there is some, which it sends. One
+ * thread answers all, so that the CPU also waits for what comes to @s.
+ */
+static void echo_until_typed(int s)
+{
+	struct pollfd either[2] = { { .fd = s, .events = POLLIN }, { .fd = STDIN_FILENO, .events = POLLIN } };
+	char data[64];
+	ssize_t n;
+#ifdef __linux__
+	cpu_set_t first;
+
+	CPU_ZERO(&first);
+	CPU_SET(0, &first);
+	sched_setaffinity(0, sizeof(first), &first);
+#endif
+	while (poll(either, 2, -1) > 0) {
+		n = read(either[1].revents ? STDIN_FILENO : s, data, sizeof(data));
+		if (n <= 0 || send_all(s, data, n) < 0 || either[1].revents)
+			return;
+	}
+}
+
 /* Of all of its processes: what "half" received after it had ended its own side; -1 before that. */
 static int64_t *after_end;
 
@@ -253,6 +281,8 @@ static void serve_connection(int s, int stop)
 		while (recv(s, line, 1, MSG_DONTWAIT) < 0)
 			for (volatile int i = 0; i < 1000000; i++)
 				;
+	} else if (!strcmp(word, "typed")) {
+		echo_until_typed(s);
 	} else if (!strcmp(word, "stop")) {
 		(void)!write(stop, "x", 1);
 	} else if (!strcmp(word, "exec")) { /* as inetd does */
@@ -806,6 +836,29 @@ static int test_again(void)
 	return 0;
 }
 
+/*
+ * Two servers, each a process, are asked in turns: many times one after the other, so that a guest expects the next
+ * from the same one, and then not. No answer is late.
+ */
+static int test_turns(void)
+{
+	int s[2];
+	char c;
+
+	for (int i = 0; i < 2; i++)
+		CHECK((s[i] = ask("echo")) >= 0);
+	for (int turn = 0; turn < 60; turn++) {
+		for (int i = 0; i < 100; i++) {
+			CHECK(send(s[turn % 2], "x", 1, 0) == 1);
+			CHECK(wait_for(s[turn % 2], POLLIN, 2000) && recv(s[turn % 2], &c, 1, 0) == 1);
+		}
+		pause_ms(turn % 3 * 5);
+	}
+	for (int i = 0; i < 2; i++)
+		close(s[i]);
+	return 0;
+}
+
 /* Readers of one connection in two threads, and one who closes it. */
 static void *read_one(void *socket)
 {
@@ -1015,6 +1068,7 @@ static const struct test tests[] = {
 	{ "interrupted", test_interrupted },
 	{ "many", test_many },
 	{ "again", test_again },
+	{ "turns", test_turns },
 	{ "shutdown-wakes", test_shutdown_wakes },
 	{ "datagrams", test_datagrams },
 #ifdef __linux__
@@ -1032,6 +1086,31 @@ static int stop(void)
 	CHECK(s >= 0);
 	CHECK(recv(s, &c, 1, 0) == 0);
 	close(s);
+	return 0;
+}
+
+/* What is typed at the server comes here soon, first when nothing else does, then among requests. */
+static int typed(void)
+{
+	for (int among = 0; among < 2; among++) {
+		int s = ask("typed");
+		double asked;
+		char c;
+
+		CHECK(s >= 0);
+		for (int i = 0; i < 1000; i++)
+			CHECK(send(s, "x", 1, 0) == 1 && recv(s, &c, 1, 0) == 1 && c == 'x');
+		printf("type\n");
+		fflush(stdout);
+		asked = now();
+		do {
+			CHECK(!among || send(s, "x", 1, 0) == 1);
+			CHECK(wait_for(s, POLLIN, 5000) && recv(s, &c, 1, 0) == 1);
+			CHECK(now() - asked < 5);
+		} while (among && c == 'x');
+		CHECK(c == 't');
+		close(s);
+	}
 	return 0;
 }
 
@@ -1166,7 +1245,7 @@ int main(int argc, char **argv)
 	if (!strcmp(what, "self"))
 		return self_test();
 	if (argc < 4) {
-		fprintf(stderr, "usage: sockets serve|test|bench|stop|refused|unreachable ADDRESS PORT, or sockets self\n");
+		fprintf(stderr, "usage: sockets serve|test|bench|typed|stop|refused|unreachable ADDRESS PORT, or sockets self\n");
 		return 2;
 	}
 	if (!strcmp(what, "serve"))
@@ -1176,6 +1255,7 @@ int main(int argc, char **argv)
 	if (!strcmp(what, "test"))
 		return RUN_TESTS(tests, "", argc > 4 ? argv[4] : NULL);
 	if (!strcmp(what, "bench") ? bench() :
+	    !strcmp(what, "typed") ? typed() :
 	    !strcmp(what, "stop") ? stop() :
 	    refused(!strcmp(what, "unreachable") ? ENETUNREACH : ECONNREFUSED)) {
 		printf("not ok %s: %s\n", what, why);
