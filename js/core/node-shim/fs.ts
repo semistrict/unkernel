@@ -716,17 +716,7 @@ export function createFsModules(sys: SyscallClient, loop: EventLoop) {
 	function wrapCb<T extends (...a: any[]) => any>(fn: T) {
 		return (...args: any[]) => {
 			const cb = args.pop() as (err: Error | null, res?: unknown) => void;
-			loop.beginAsync();
-			queueMicrotask(() => {
-				try {
-					const res = fn(...args);
-					cb(null, res);
-				} catch (e) {
-					cb(e as Error);
-				} finally {
-					loop.endAsync();
-				}
-			});
+			loop.callBack(() => [fn(...args)], cb);
 		};
 	}
 
@@ -938,32 +928,17 @@ export function createFsModules(sys: SyscallClient, loop: EventLoop) {
 		},
 		writeSync, write: (fd: number, data: Uint8Array | string, ...rest: any[]) => {
 			const cb = rest.pop() as (e: Error | null, n?: number, d?: unknown) => void;
-			loop.beginAsync();
-			queueMicrotask(() => {
-				try { cb(null, writeSync(fd, data, rest[0], rest[1], rest[2]), data); }
-				catch (e) { cb(e as Error); }
-				finally { loop.endAsync(); }
-			});
+			loop.callBack(() => [writeSync(fd, data, rest[0], rest[1], rest[2]), data], cb);
 		},
 		writevSync, writev: (fd: number, buffers: ArrayBufferView[], posOrCb: number | null | ((e: Error | null, n?: number, bufs?: ArrayBufferView[]) => void), maybeCb?: (e: Error | null, n?: number, bufs?: ArrayBufferView[]) => void) => {
 			const pos = typeof posOrCb === "function" ? null : posOrCb;
 			const cb = (typeof posOrCb === "function" ? posOrCb : maybeCb)!;
-			loop.beginAsync();
-			queueMicrotask(() => {
-				try { cb(null, writevSync(fd, buffers, pos), buffers); }
-				catch (e) { cb(e as Error); }
-				finally { loop.endAsync(); }
-			});
+			loop.callBack(() => [writevSync(fd, buffers, pos), buffers], cb);
 		},
 		readvSync, readv: (fd: number, buffers: ArrayBufferView[], posOrCb: number | null | ((e: Error | null, n?: number, bufs?: ArrayBufferView[]) => void), maybeCb?: (e: Error | null, n?: number, bufs?: ArrayBufferView[]) => void) => {
 			const pos = typeof posOrCb === "function" ? null : posOrCb;
 			const cb = (typeof posOrCb === "function" ? posOrCb : maybeCb)!;
-			loop.beginAsync();
-			queueMicrotask(() => {
-				try { cb(null, readvSync(fd, buffers, pos), buffers); }
-				catch (e) { cb(e as Error); }
-				finally { loop.endAsync(); }
-			});
+			loop.callBack(() => [readvSync(fd, buffers, pos), buffers], cb);
 		},
 		cpSync, cp: wrapCb(cpSync),
 		opendirSync, opendir: wrapCb(opendirSync),

@@ -136,6 +136,11 @@ export class SyscallClient {
 		if (ms > 0) Atomics.wait(this.#ctl, JS_CH_SLEEP, 0, ms);
 	}
 
+	/** Runs nothing in this worker any more. The host, which has the program's status by now, ends it. */
+	halt(): never {
+		for (;;) Atomics.wait(this.#ctl, JS_CH_SLEEP, 0);
+	}
+
 	// ---- FD I/O ----
 	read(fd: number, len: number): SyscallReply {
 		return this.call(R_READ, new JsEnc().u32(fd).u32(len));
@@ -580,6 +585,15 @@ export class SyscallClient {
 	}
 }
 
+/** What an event loop asks of the program that it runs. */
+export interface LoopProgram {
+	/** Nothing keeps the program alive. If this starts something that does, it is called again after that. */
+	beforeExit(): void;
+	exit(): never;
+	/** Something that a handler of the program's threw. Returns if the program goes on. */
+	uncaught(error: unknown): void;
+}
+
 /**
  * Coordinates guest epoll FD readiness events, caught POSIX signals, SIGCHLD
  * child reaping, and ref-counted handles so the Worker's native JS event loop
@@ -588,20 +602,21 @@ export class SyscallClient {
  */
 export class EventLoop {
 	#sys: SyscallClient;
-	#fdHandlers = new Map<number, (events: number) => void>();
+	#fdHandlers = new Map<number, { events: number; cb: (revents: number) => void }>();
 	#sigHandlers = new Map<number, Set<() => void>>();
 	#childHandlers = new Map<number, (status: number) => void>();
 	#childReaperInstalled = false;
 	#refs = new Set<object>();
 	#idleCheckScheduled = false;
 	#started = false;
-	#exited = false;
-	#onIdle: () => void;
+	#program: LoopProgram;
+	/** beforeExit() was called, and nothing has kept the program alive since. */
+	#leaving = false;
 	#pendingAsync = 0;
 
-	constructor(sys: SyscallClient, onIdle: () => void) {
+	constructor(sys: SyscallClient, program: LoopProgram) {
 		this.#sys = sys;
-		this.#onIdle = onIdle;
+		this.#program = program;
 	}
 
 	/** Called after top-level entrypoint finishes executing. */
@@ -610,13 +625,18 @@ export class EventLoop {
 		this.scheduleIdleCheck();
 	}
 
-	markExited(): void {
-		this.#exited = true;
-	}
-
 	/** Keep process alive for a handle (server, socket, child, timer, watcher). */
 	ref(handle: object): void {
 		this.#refs.add(handle);
+		this.#stay();
+	}
+
+	/** What keeps the program alive makes for another beforeExit(), but not a timer that is unref()'d where it is made. */
+	#stay(): void {
+		if (!this.#leaving) return;
+		queueMicrotask(() => {
+			if (this.refCount !== 0) this.#leaving = false;
+		});
 	}
 
 	/** Release handle keep-alive; schedules idle exit check if zero remain. */
@@ -624,9 +644,10 @@ export class EventLoop {
 		if (this.#refs.delete(handle)) this.scheduleIdleCheck();
 	}
 
-	/** Track an in-flight async operation (e.g. fs.promises, nextTick) so exit waits for it. */
+	/** Track an in-flight async operation (e.g. fs.promises) so exit waits for it. Microtasks need no such care. */
 	beginAsync(): void {
 		this.#pendingAsync++;
+		this.#stay();
 	}
 
 	endAsync(): void {
@@ -639,27 +660,48 @@ export class EventLoop {
 	}
 
 	scheduleIdleCheck(): void {
-		if (!this.#started || this.#exited || this.#idleCheckScheduled) return;
+		if (!this.#started || this.#idleCheckScheduled) return;
 		this.#idleCheckScheduled = true;
-		// Use setTimeout(..., 0) so pending microtasks & Promise reactions drain first
 		const rawSetTimeout = (globalThis as { __kwRawSetTimeout?: typeof setTimeout }).__kwRawSetTimeout ?? setTimeout;
-		rawSetTimeout(() => {
+		// The first is after the microtasks of now. A browser then tells which promises they rejected: the second is after that.
+		rawSetTimeout(() => rawSetTimeout(() => {
 			this.#idleCheckScheduled = false;
-			if (!this.#started || this.#exited) return;
-			if (this.#refs.size === 0 && this.#pendingAsync === 0) {
-				this.#onIdle();
+			if (this.refCount !== 0) return;
+			if (this.#leaving) this.#program.exit();
+			this.#leaving = true;
+			this.#run(() => this.#program.beforeExit());
+			this.scheduleIdleCheck();
+		}, 0), 0);
+	}
+
+	/** Calls `cb` with an outcome of `fn` in a microtask, as Node.js does. What `cb` throws is not an outcome. */
+	callBack(fn: () => unknown[], cb: (err: Error | null, ...res: any[]) => void): void {
+		this.beginAsync();
+		queueMicrotask(() => {
+			let outcome: [Error | null, ...unknown[]];
+			try {
+				outcome = [null, ...fn()];
+			} catch (e) {
+				outcome = [e as Error];
 			}
-		}, 0);
+			try {
+				cb(...outcome);
+			} finally {
+				this.endAsync();
+			}
+		});
 	}
 
 	watchFd(fd: number, events: number, cb: (revents: number) => void): number {
 		const had = this.#fdHandlers.has(fd);
-		this.#fdHandlers.set(fd, cb);
+		this.#fdHandlers.set(fd, { events, cb });
 		return this.#sys.watchCtl(had ? WATCH_MOD : WATCH_ADD, fd, events);
 	}
 
 	rearmFd(fd: number, events: number): number {
-		if (!this.#fdHandlers.has(fd)) return 0;
+		const watch = this.#fdHandlers.get(fd);
+		if (!watch) return 0;
+		watch.events = events;
 		return this.#sys.watchCtl(WATCH_MOD, fd, events);
 	}
 
@@ -705,6 +747,17 @@ export class EventLoop {
 		this.#childHandlers.delete(pid);
 	}
 
+	/** Runs a handler of the program's; false if it threw, and the program goes on all the same. */
+	#run(handler: () => void): boolean {
+		try {
+			handler();
+			return true;
+		} catch (e) {
+			this.#program.uncaught(e);
+			return false;
+		}
+	}
+
 	reapChildren(): void {
 		for (;;) {
 			const r = this.#sys.procWaitpid(-1, true);
@@ -712,40 +765,20 @@ export class EventLoop {
 			const cb = this.#childHandlers.get(r.pid);
 			if (cb) {
 				this.#childHandlers.delete(r.pid);
-				try {
-					cb(r.status);
-				} catch (e) {
-					queueMicrotask(() => { throw e; });
-				}
+				this.#run(() => cb(r.status));
 			}
 		}
 	}
 
 	/** Dispatch incoming OP_EVENTS batch from host postMessage. */
 	dispatch(events: JsEvent[]): void {
-		if (this.#exited) return;
 		for (const ev of events) {
 			if (ev.fd < 0) {
-				const sig = -ev.fd;
-				const set = this.#sigHandlers.get(sig);
-				if (set) {
-					for (const fn of [...set]) {
-						try {
-							fn();
-						} catch (e) {
-							queueMicrotask(() => { throw e; });
-						}
-					}
-				}
+				for (const fn of [...(this.#sigHandlers.get(-ev.fd) ?? [])]) this.#run(fn);
 			} else {
-				const fn = this.#fdHandlers.get(ev.fd);
-				if (fn) {
-					try {
-						fn(ev.events);
-					} catch (e) {
-						queueMicrotask(() => { throw e; });
-					}
-				}
+				const watch = this.#fdHandlers.get(ev.fd);
+				// One that threw may not have come to ask for the next event (EPOLLONESHOT).
+				if (watch && !this.#run(() => watch.cb(ev.events))) this.rearmFd(ev.fd, watch.events);
 			}
 		}
 		this.scheduleIdleCheck();

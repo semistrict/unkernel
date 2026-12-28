@@ -339,9 +339,10 @@ export function createNetModule(sys: SyscallClient, loop: EventLoop): Record<str
 				}
 				if (r.data.length === 0) {
 					this.#eof = true;
-					this.push(null);
-					if (!this.allowHalfOpen && !this.writableEnded) {
-						this.end();
+					try {
+						this.push(null);
+					} finally {
+						if (!this.allowHalfOpen && !this.writableEnded) this.end();
 					}
 					return;
 				}
@@ -398,8 +399,11 @@ export function createNetModule(sys: SyscallClient, loop: EventLoop): Record<str
 				// and attaching higher-level listeners never receive synchronous data.
 				queueMicrotask(() => {
 					if (!this.destroyed && this.fd >= 0 && !this.#eof && !this.#paused) {
-						this.#drainReads();
-						this.#rearm();
+						try {
+							this.#drainReads();
+						} finally {
+							this.#rearm();
+						}
 					}
 				});
 			}

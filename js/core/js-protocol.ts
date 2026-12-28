@@ -345,7 +345,7 @@ export type JsToWorker =
 	| { t: "events"; events: JsEvent[] };
 
 export type JsFromWorker =
-	| { t: "exit"; code: number; msg?: string }
+	| { t: "exit"; code: number }
 	| { t: "log"; msg: string };
 
 /** Host-side handle to one JS execution worker. */
@@ -359,4 +359,6 @@ export interface JsProgramEndpoint {
 export interface JsProgramPort {
 	post(msg: JsFromWorker, transfer?: Transferable[]): void;
 	onMessage(fn: (m: JsToWorker) => void): void;
+	/** Calls `fn` with what is thrown in this worker, or what a promise is `rejected` with, and nothing catches. The worker lives on. */
+	onUncaught(fn: (error: unknown, rejected?: Promise<unknown>) => void): void;
 }

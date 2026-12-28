@@ -485,9 +485,12 @@ export function createChildProcessModule(
 					closed = true;
 					loop.unwatchFd(fd);
 					sys.close(fd);
-					stream.push(null);
-					this.#openPipes--;
-					this.#maybeEmitClose();
+					try {
+						stream.push(null);
+					} finally {
+						this.#openPipes--;
+						this.#maybeEmitClose();
+					}
 				};
 				const drain = () => {
 					while (!closed) {
@@ -522,8 +525,11 @@ export function createChildProcessModule(
 				const parsed = parseWaitStatus(status);
 				this.exitCode = parsed.exitCode;
 				this.signalCode = parsed.signalCode;
-				this.emit("exit", this.exitCode, this.signalCode);
-				this.#maybeEmitClose();
+				try {
+					this.emit("exit", this.exitCode, this.signalCode);
+				} finally {
+					this.#maybeEmitClose();
+				}
 			});
 
 			queueMicrotask(() => {
@@ -534,9 +540,12 @@ export function createChildProcessModule(
 
 		#maybeEmitClose(): void {
 			if (this.#exited && this.#openPipes === 0) {
-				this.#ipcCleanup?.();
 				this.unref();
-				this.emit("close", this.exitCode, this.signalCode);
+				try {
+					this.#ipcCleanup?.();
+				} finally {
+					this.emit("close", this.exitCode, this.signalCode);
+				}
 			}
 		}
 	}

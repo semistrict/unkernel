@@ -414,7 +414,7 @@ class JsSession {
 		worker.on = {
 			message: (m) => {
 				if (m.t === "exit") {
-					this.end({ code: m.code, msg: m.msg });
+					this.end({ code: m.code });
 				} else if (m.t === "log") {
 					ctx.log(m.msg);
 				}

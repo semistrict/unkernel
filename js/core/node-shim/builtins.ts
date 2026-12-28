@@ -906,18 +906,10 @@ export function createDnsModule(sys: SyscallClient, loop: EventLoop) {
 	function lookup(hostname: string, optsOrCb: unknown, maybeCb?: (...args: any[]) => void): void {
 		const opts = typeof optsOrCb === "function" ? undefined : (optsOrCb as number | { family?: number; all?: boolean });
 		const cb = (typeof optsOrCb === "function" ? optsOrCb : maybeCb!) as (...args: any[]) => void;
-		loop.beginAsync();
-		queueMicrotask(() => {
-			try {
-				const res = lookupSync(hostname, opts);
-				if (Array.isArray(res)) cb(null, res);
-				else cb(null, res.address, res.family);
-			} catch (e) {
-				cb(e);
-			} finally {
-				loop.endAsync();
-			}
-		});
+		loop.callBack(() => {
+			const res = lookupSync(hostname, opts);
+			return Array.isArray(res) ? [res] : [res.address, res.family];
+		}, cb);
 	}
 
 	const promises = {
@@ -1200,12 +1192,18 @@ export function createWorkerThreadsModule(loop: EventLoop, runner?: WorkerSpawnR
 
 			queueMicrotask(() => {
 				if (this.#terminated) return;
-				this.emit("online");
-				void runner.runWorker(filename, options, childMod).catch((err) => {
-					if (this.#terminated) return;
-					if (this.listenerCount("error") > 0) this.emit("error", err);
-					this.#finish(1);
-				});
+				try {
+					this.emit("online");
+				} finally {
+					void runner.runWorker(filename, options, childMod).catch((err) => {
+						if (this.#terminated) return;
+						try {
+							if (this.listenerCount("error") > 0) this.emit("error", err);
+						} finally {
+							this.#finish(1);
+						}
+					});
+				}
 			});
 		}
 

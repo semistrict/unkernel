@@ -26,7 +26,7 @@ import { createModuleLoader } from "./node-shim/loader.ts";
 import { transformEsmSource } from "./node-shim/esm-transform.ts";
 import { createNetModule } from "./node-shim/net.ts";
 import { createPathModule } from "./node-shim/path.ts";
-import { ProcessExitSignal, createProcess } from "./node-shim/process.ts";
+import { createProcess } from "./node-shim/process.ts";
 import { createNodePtyModule } from "./node-shim/pty.ts";
 import { createSqliteModule, registerSqliteWasmBackend } from "./node-shim/sqlite.ts";
 import { createSqliteWasmBackend } from "./node-shim/sqlite-wasm.ts";
@@ -174,42 +174,45 @@ export function serveJsProgram(port: JsProgramPort): void {
 	});
 }
 
+/** What to print for `thrown`. That can be anything, so that to make a string of it can throw too. */
+function thrownText(thrown: unknown): string {
+	try {
+		return thrown instanceof Error ? thrown.stack || `${thrown.name}: ${thrown.message}` : String(thrown);
+	} catch {
+		return "Uncaught: a value that cannot be printed";
+	}
+}
+
 function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArrayBuffer): EventLoop {
 	const sys = new SyscallClient(channel);
 	let exited = false;
 
-	const finish = (code: number, msg?: string) => {
-		if (exited) return;
-		exited = true;
-		loop.markExited();
-		try {
-			proc.emit("exit", code);
-		} catch {
-			// ignore errors in exit handlers
+	/** Ends the program: nothing of it runs once this has told the host its status. */
+	const finish = (code: number): never => {
+		if (!exited) {
+			exited = true; // a handler can call process.exit() itself, which then decides
+			try {
+				proc.emit("exit", code);
+			} catch {
+				// ignore errors in exit handlers
+			}
 		}
 		try {
 			sqliteMod._flushAll();
 		} catch {
 			// ignore flush errors on exit
 		}
-		port.post({ t: "exit", code: code & 0xff, msg });
+		port.post({ t: "exit", code: code & 0xff });
+		return sys.halt();
 	};
 
-	const loop = new EventLoop(sys, () => {
-		if (exited) return;
-		try {
-			proc.emit("beforeExit", proc.exitCode ?? 0);
-		} catch (e) {
-			if (e instanceof ProcessExitSignal) return;
-			handleUncaught(e);
-			return;
-		}
-		if (!exited && loop.refCount === 0) {
-			finish(proc.exitCode ?? 0);
-		}
+	const loop = new EventLoop(sys, {
+		beforeExit: () => void proc.emit("beforeExit", proc.exitCode ?? 0),
+		exit: () => finish(proc.exitCode ?? 0),
+		uncaught: (e) => handleUncaught(e),
 	});
 
-	const proc = createProcess(sys, loop, start, (code) => finish(code));
+	const proc = createProcess(sys, loop, start, finish);
 	const pathMod = createPathModule(() => proc.cwd());
 	const bufferMod = createBufferModule();
 	const eventsMod = createEventsModule();
@@ -428,37 +431,31 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 		return bare in builtins ? builtins[bare] : undefined;
 	};
 
-	function handleUncaught(err: unknown): void {
-		if (err instanceof ProcessExitSignal) return;
-		if (proc.listenerCount("uncaughtException") > 0) {
-			try {
+	/**
+	 * What the program threw, or what a promise of its was `rejected` with, and nothing of it caught.
+	 * Returns if a handler of the program's takes it: the program goes on. Ends the program otherwise.
+	 */
+	function handleUncaught(err: unknown, rejected?: Promise<unknown>): void {
+		try {
+			if (rejected && proc.listenerCount("unhandledRejection") > 0) {
+				proc.emit("unhandledRejection", err, rejected);
+				return;
+			}
+			if (proc.listenerCount("uncaughtException") > 0) {
 				proc.emit("uncaughtException", err);
 				return;
-			} catch (e2) {
-				err = e2;
 			}
+		} catch (e) {
+			err = e;
 		}
-		const text = err instanceof Error ? (err.stack || `${err.name}: ${err.message}`) : String(err);
-		proc.stderr.write(`${text}\n`);
-		finish(1);
+		try {
+			proc.stderr.write(`${thrownText(err)}\n`);
+		} finally {
+			finish(1);
+		}
 	}
 
-	if (typeof globalThis.addEventListener === "function") {
-		globalThis.addEventListener("unhandledrejection", (ev: any) => {
-			const reason = ev?.reason;
-			if (reason instanceof ProcessExitSignal) {
-				ev?.preventDefault?.();
-				return;
-			}
-			if (proc.listenerCount("unhandledRejection") > 0) {
-				ev?.preventDefault?.();
-				proc.emit("unhandledRejection", reason, ev?.promise);
-				return;
-			}
-			ev?.preventDefault?.();
-			handleUncaught(reason);
-		});
-	}
+	port.onUncaught(handleUncaught);
 
 	proc.execArgv = cli.execArgv;
 
@@ -523,9 +520,7 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 								await testMod._flush(pathMod.relative(proc.cwd(), file) || file);
 							}
 						} catch (e) {
-							if (e instanceof ProcessExitSignal) throw e;
-							const text = e instanceof Error ? (e.stack || `${e.name}: ${e.message}`) : String(e);
-							proc.stderr.write(`✖ ${file}\n${text}\n`);
+							proc.stderr.write(`✖ ${file}\n${thrownText(e)}\n`);
 							proc.exitCode = 1;
 						}
 					}
@@ -556,10 +551,10 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 					if (testMod._hasPending()) await testMod._flush();
 				}
 			}
-			loop.markEntryDone();
 		} catch (e) {
 			handleUncaught(e);
 		}
+		loop.markEntryDone();
 	})();
 
 	return loop;

@@ -13,13 +13,6 @@ import { EventEmitter } from "./events.ts";
 import { Readable, Writable } from "./stream.ts";
 import type { EventLoop, SyscallClient } from "./syscall.ts";
 
-export class ProcessExitSignal {
-	readonly code: number;
-	constructor(code: number) {
-		this.code = code;
-	}
-}
-
 export interface NodeProcess extends EventEmitter {
 	argv: string[];
 	argv0: string;
@@ -69,7 +62,7 @@ export function createProcess(
 	sys: SyscallClient,
 	loop: EventLoop,
 	start: JsStartInfo,
-	onExit: (code: number) => void,
+	onExit: (code: number) => never,
 ): NodeProcess {
 	let currentCwd = start.cwd;
 	const startTimeMs = performance.now();
@@ -362,16 +355,12 @@ export function createProcess(
 	proc.hrtime = hrtime;
 	proc.uptime = () => (performance.now() - startTimeMs) / 1000;
 	proc.nextTick = (fn, ...args) => {
-		loop.beginAsync();
-		queueMicrotask(() => {
-			try { fn(...args); } finally { loop.endAsync(); }
-		});
+		queueMicrotask(() => fn(...args));
 	};
 	proc.exit = ((code?: number) => {
 		const exitCode = code !== undefined ? (code | 0) : (proc.exitCode ?? 0);
 		proc.exitCode = exitCode;
-		onExit(exitCode);
-		throw new ProcessExitSignal(exitCode);
+		return onExit(exitCode);
 	}) as NodeProcess["exit"];
 	proc.kill = (pid: number, signal: string | number = "SIGTERM") => {
 		const sigNum = typeof signal === "number" ? signal : (SIG_NUM[signal] ?? SIG_NUM[`SIG${signal}`] ?? 15);

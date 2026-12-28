@@ -97,7 +97,6 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 			const closeMaster = () => {
 				if (this.#closed) return;
 				this.#closed = true;
-				flushDecoder();
 				if (this.#masterFd >= 0) {
 					loop.unwatchFd(this.#masterFd);
 					sys.close(this.#masterFd);
@@ -107,6 +106,7 @@ export function createNodePtyModule(sys: SyscallClient, loop: EventLoop, proc: N
 					this.#refd = false;
 					loop.unref(this);
 				}
+				flushDecoder();
 				if (!this.#exited) {
 					// Child may have exited before SIGCHLD delivery reached JS.
 					loop.reapChildren();
