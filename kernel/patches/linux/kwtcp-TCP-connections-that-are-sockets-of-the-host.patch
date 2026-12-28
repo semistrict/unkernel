@@ -388,7 +388,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
 new file mode 100644
 --- /dev/null
 +++ b/net/ipv4/kwtcp.c
-@@ -0,0 +1,1083 @@
+@@ -0,0 +1,1087 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwtcp: TCP connections that the host's kernel makes.
@@ -569,7 +569,11 @@ new file mode 100644
 +/* The host had no more for @bits, when kwtcp.ready was still @seen or later. */
 +static void kwtcp_clear_ready(struct kwtcp *k, int seen, int bits)
 +{
-+	if (seen & (WASM_TCP_ENDED | WASM_TCP_FAILED))
++	if (seen & WASM_TCP_FAILED)
++		return;
++	if (seen & WASM_TCP_ENDED)
++		bits &= ~WASM_TCP_READABLE;
++	if (!bits)
 +		return;
 +	/* Or else an event came. */
 +	atomic_try_cmpxchg(&k->ready, &seen, seen & ~bits);

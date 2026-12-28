@@ -182,7 +182,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
  /* ---- What it is ready for ---- */
  
  /* Set @bits. What they were before. */
-@@ -344,6 +419,8 @@ static void kwtcp_event(const struct wasm_tcp_event *event, u32 round)
+@@ -348,6 +423,8 @@ static void kwtcp_event(const struct wasm_tcp_event *event, u32 round)
  		/* Or else kwtcp_release_cb() does it. */
  		if (!sock_owned_by_user(sk))
  			kwtcp_update(sk, k);
@@ -191,7 +191,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
  		if (what & WASM_TCP_READABLE)
  			sk->sk_data_ready(sk);
  		if (what & ~before & WASM_TCP_WRITABLE)
-@@ -387,6 +464,7 @@ static ssize_t kwtcp_receive(struct sock *sk, struct kwtcp *k,
+@@ -391,6 +468,7 @@ static ssize_t kwtcp_receive(struct sock *sk, struct kwtcp *k,
  	/* A round that begins later sees that this is gone. */
  	smp_mb();
  	WRITE_ONCE(k->received_in, READ_ONCE(kwtcp_round));
@@ -199,7 +199,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
  	if (n > 0) {
  		if (flags & MSG_PEEK)
  			;
-@@ -511,6 +589,7 @@ static ssize_t kwtcp_send(struct sock *sk, struct kwtcp *k, struct msghdr *msg)
+@@ -515,6 +593,7 @@ static ssize_t kwtcp_send(struct sock *sk, struct kwtcp *k, struct msghdr *msg)
  	if (n < (ssize_t)len) {
  		iov_iter_revert(&msg->msg_iter, len - max_t(ssize_t, n, 0));
  		if (n >= 0 || n == -EAGAIN) {
@@ -207,7 +207,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
  			kwtcp_clear_ready(k, seen, WASM_TCP_WRITABLE);
  		} else {
  			local_bh_disable();
-@@ -750,6 +829,7 @@ bool kwtcp_connect(struct sock *sk, int *err)
+@@ -754,6 +833,7 @@ bool kwtcp_connect(struct sock *sk, int *err)
  		*err = -ENOBUFS;
  		return true;
  	}
@@ -215,7 +215,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
  	kwtcp_attach(sk, k);
  	*err = wasm_tcp_connect(k->id, inet->inet_daddr, ntohs(inet->inet_dport));
  	if (*err < 0) {
-@@ -947,26 +1027,24 @@ void kwtcp_listening(struct sock *sk)
+@@ -951,26 +1031,24 @@ void kwtcp_listening(struct sock *sk)
  void kwtcp_accepted(struct socket *newsock, struct sock *newsk)
  {
  	if (static_branch_unlikely(&kwtcp_on) &&
@@ -247,7 +247,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
  	    cmpxchg(&kwtcp_waiter, -1, id) >= 0)
  		return false;
  	cpu->round = kwtcp_round + 1;
-@@ -979,27 +1057,26 @@ static bool kwtcp_wait_events(struct kwtcp_cpu *cpu, long long timeout)
+@@ -983,27 +1061,26 @@ static bool kwtcp_wait_events(struct kwtcp_cpu *cpu, long long timeout)
  	return true;
  }
  
@@ -289,7 +289,7 @@ diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
  	for (i = 0; i < cpu->count; i++) {
  		const struct wasm_tcp_event *event = &cpu->events[i];
  		u32 port = event->id & ~WASM_TCP_PORT;
-@@ -1022,6 +1099,20 @@ bool kwtcp_idle(long long timeout)
+@@ -1026,6 +1103,20 @@ bool kwtcp_idle(long long timeout)
  {
  	struct kwtcp_cpu *cpu = this_cpu_ptr(&kwtcp_cpus);
  

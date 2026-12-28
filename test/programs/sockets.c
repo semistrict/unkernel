@@ -258,10 +258,12 @@ static void serve_connection(int s, int stop)
 		send_all(s, &got, sizeof(got));
 	} else if (!strcmp(word, "reset")) {
 		setsockopt(s, SOL_SOCKET, SO_LINGER, &at_once, sizeof(at_once));
-	} else if (!strcmp(word, "half")) { /* ends its side first */
+	} else if (!strcmp(word, "half")) { /* ends its side first, optionally pauses NUMBER ms */
 		__atomic_store_n(after_end, -1, __ATOMIC_SEQ_CST);
 		send_all(s, "hello", 5);
 		shutdown(s, SHUT_WR);
+		if (number)
+			pause_ms(number);
 		__atomic_store_n(after_end, receive_pattern(s), __ATOMIC_SEQ_CST);
 	} else if (!strcmp(word, "after-end")) {
 		while ((got = __atomic_load_n(after_end, __ATOMIC_SEQ_CST)) < 0)
@@ -535,6 +537,40 @@ static int test_server_ends_first(void)
 	s = ask("after-end");
 	CHECK(s >= 0);
 	CHECK(receive_all(s, &got, sizeof(got)) == sizeof(got) && got == 3000000);
+	close(s);
+
+	/* Peer half-closes and pauses reading: nonblocking send must return EAGAIN, not spin. */
+	s = ask("half 300");
+	CHECK(s >= 0);
+	CHECK(receive_all(s, back, sizeof(back)) == 5 && !memcmp(back, "hello", 5));
+	CHECK(set_blocking(s, 0) == 0);
+	{
+		static unsigned char block[100000];
+		uint64_t sent = 0;
+		int waited = 0;
+
+		while (sent < 30000000) {
+			size_t part = 30000000 - sent < sizeof(block) ? 30000000 - sent : sizeof(block);
+			ssize_t n;
+
+			for (size_t i = 0; i < part; i++)
+				block[i] = at(sent + i);
+			n = send(s, block, part, MSG_DONTWAIT | MSG_NOSIGNAL);
+			if (n < 0) {
+				CHECK(errno == EAGAIN);
+				waited++;
+				CHECK(wait_for(s, POLLOUT, 20000) & POLLOUT);
+			} else {
+				CHECK(n > 0);
+				sent += n;
+			}
+		}
+		CHECK(waited > 0);
+	}
+	close(s);
+	s = ask("after-end");
+	CHECK(s >= 0);
+	CHECK(receive_all(s, &got, sizeof(got)) == sizeof(got) && got == 30000000);
 	close(s);
 	return 0;
 }

@@ -250,3 +250,16 @@ it("a program's handler of its exit runs once, and can choose another status", a
 		process.exit(7);`);
 	assert.deepEqual(ended, { code: 9, stderr: "exit 7" });
 });
+
+it("an error in a program's exit handler is printed and fails with status 1 without re-emitting exit", async () => {
+	const { code, stderr } = await run(`
+		let count = 0;
+		process.on("exit", () => {
+			count++;
+			process.stderr.write("runs=" + count + " ");
+			throw new Error("exit check failed");
+		});`);
+	assert.equal(code, 1);
+	assert.match(stderr, /^runs=1 .*exit check failed/s);
+	assert.doesNotMatch(stderr, /runs=2/);
+});

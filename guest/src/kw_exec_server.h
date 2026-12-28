@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -227,18 +228,20 @@ static int start_program(pid_t *pid, char **argv, char **envp, const char *cwd, 
 }
 
 /*
- * Between the host and the program's pipes, until the program has closed its
- * output. It takes that while its input is full: a program may read no more
- * until someone has read what it wrote.
+ * Between the host and the program's pipes, until the program has ended and
+ * closed its output. It takes output while input is full: a program may read no
+ * more until someone has read what it wrote.
  */
 static void serve_program(int s, pid_t pid, int in, const int out[2], struct frame *f)
 {
-	enum { OUT, ERR, HOST, IN };
+	enum { OUT, ERR, HOST, IN, CHILD };
+	int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
 	struct pollfd p[] = {
 		[OUT] = { .fd = out[0], .events = POLLIN },
 		[ERR] = { .fd = out[1], .events = POLLIN },
 		[HOST] = { .fd = s, .events = POLLIN },
 		[IN] = { .fd = -1, .events = POLLOUT },	/* while @f has input for it, from @done */
+		[CHILD] = { .fd = pidfd, .events = POLLIN },
 	};
 	static const uint8_t types[] = { [OUT] = T_DATA, [ERR] = T_STDERR };
 	uint8_t buf[16384];
@@ -246,7 +249,7 @@ static void serve_program(int s, pid_t pid, int in, const int out[2], struct fra
 	int hung_up = 0;
 
 	(void)fcntl(in, F_SETFL, O_NONBLOCK);
-	while (p[OUT].fd >= 0 || p[ERR].fd >= 0) {
+	while (p[OUT].fd >= 0 || p[ERR].fd >= 0 || p[CHILD].fd >= 0) {
 		if (poll(p, sizeof(p) / sizeof(p[0]), -1) < 0) {
 			if (errno == EINTR)
 				continue;
@@ -271,7 +274,7 @@ static void serve_program(int s, pid_t pid, int in, const int out[2], struct fra
 			} else if (f->type == T_DATA && f->len && in >= 0) {
 				done = 0;
 				p[IN].fd = in;
-				p[IN].revents = 0;
+				p[IN].revents = POLLOUT;
 				p[HOST].events = POLLRDHUP;
 			} else if (f->type == T_EOF && in >= 0) {
 				close(in);
@@ -289,16 +292,31 @@ static void serve_program(int s, pid_t pid, int in, const int out[2], struct fra
 			if (n > 0)
 				done += (size_t)n;
 			/* That is all, or it does not read any more. */
-			if (n < 0 ? errno != EAGAIN && errno != EINTR : done == f->len) {
+			if (n < 0 && errno != EAGAIN && errno != EINTR) {
+				close(in);
+				in = -1;
+				p[IN].fd = -1;
+				p[HOST].events = POLLIN;
+			} else if (done == f->len) {
 				p[IN].fd = -1;
 				p[HOST].events = POLLIN;
 			}
+		}
+		if (p[CHILD].fd >= 0 && p[CHILD].revents) {
+			close(p[CHILD].fd);
+			p[CHILD].fd = -1;
 		}
 		if (hung_up && p[HOST].fd >= 0) {
 			p[HOST].fd = -1;
 			kill(-pid, SIGHUP);
 		}
+		if (hung_up && p[IN].fd < 0 && in >= 0) {
+			close(in);
+			in = -1;
+		}
 	}
+	if (p[CHILD].fd >= 0)
+		close(p[CHILD].fd);
 	if (in >= 0)
 		close(in);
 }

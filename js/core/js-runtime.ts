@@ -193,8 +193,13 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 			exited = true; // a handler can call process.exit() itself, which then decides
 			try {
 				proc.emit("exit", code);
-			} catch {
-				// ignore errors in exit handlers
+			} catch (e) {
+				try {
+					proc.stderr.write(`${thrownText(e)}\n`);
+				} catch {
+					// stderr may already be closed
+				}
+				code = 1;
 			}
 		}
 		try {
