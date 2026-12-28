@@ -1404,6 +1404,7 @@ function verifyFunction(fi: number, body: Uint8Array, catches: boolean, ctx: Mod
 			) {
 				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: stale/epoch-pending PB local ${addr.srcLoc} on ${label}`);
 			}
+			chargeWork(proven.pbNz.length);
 			if (!hasArr(proven.pbNz, addr.srcLoc)) {
 				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked PB == 0 on local ${addr.srcLoc} for ${label}`);
 			}
