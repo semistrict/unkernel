@@ -26,6 +26,7 @@ import type { GlHost, GlModuleSource, GlOption } from "./gl.ts";
 import type { VkHost, VkOption, VkPlatform } from "./vk.ts";
 import type { VaHost, VaOption } from "./va.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
+import type { StaticProgramMap } from "./programs.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
 import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
@@ -425,6 +426,10 @@ export interface CreateKernelOptions {
 	consoleRing?: SharedArrayBuffer;
 	/** @internal KernelConfig.flushOutput (the worker's batched "output" messages). */
 	flushOutput?: () => void;
+	/** Pre-compiled static Wasm64 MMU programs keyed by `rekernel.program` stub name (for Cloudflare Workers). */
+	staticPrograms?: StaticProgramMap;
+	/** Allow dynamic `WebAssembly.compile()` for non-stub guest programs (default true; set false on Workers). */
+	allowDynamicCompile?: boolean;
 }
 
 export interface VsockOption {
@@ -1431,6 +1436,8 @@ export async function bootLocalKernel(
 			bluetooth: !!opts.bluetooth,
 			onBluetooth: btOpt?.raw ? btOpt.raw.send : btHost && ((m) => btHost.receive(m)),
 			usbPorts: nUsb,
+			staticPrograms: opts.staticPrograms,
+			allowDynamicCompile: opts.allowDynamicCompile,
 			log: opts.log,
 			write: (bytes) => {
 				opts.onOutput?.(bytes);

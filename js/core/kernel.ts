@@ -52,7 +52,7 @@ import { NATIVE_ONLY } from "./native-only.ts";
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
 import { VsockDevice } from "./vsock.ts";
-import { ProgramHost, type ProgPeer } from "./programs.ts";
+import { ProgramHost, type ProgPeer, type StaticProgramMap } from "./programs.ts";
 import { WasiHost, dropStack, stackDropped } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
@@ -283,6 +283,10 @@ export interface KernelConfig {
 	profile?: ProfileOptions;
 	/** Start the time sampler's thread (Platform.spawnSampler). */
 	spawnSampler?: (init: SamplerInit) => SamplerHandle;
+	/** Pre-compiled static Wasm64 MMU programs keyed by `rekernel.program` stub name (for Cloudflare Workers). */
+	staticPrograms?: StaticProgramMap;
+	/** Allow dynamic `WebAssembly.compile()` for non-stub guest programs (default true; set false on Workers). */
+	allowDynamicCompile?: boolean;
 }
 
 /** Whether the linker's "target_features" section lists `feature`; undefined in a module without the section. */
@@ -652,7 +656,12 @@ export class Kernel {
 		// Memory and its type are read at call time: boot() may retry with
 		// the other memory type. Another CPU's host has a JitHost of its own
 		// (cpu.ts), which mirrors its counters (jitMirrors).
-		this.programs = new ProgramHost({ memory: () => this.memory, log: this.log });
+		this.programs = new ProgramHost({
+			memory: () => this.memory,
+			log: this.log,
+			staticPrograms: opts.staticPrograms,
+			allowDynamicCompile: opts.allowDynamicCompile,
+		});
 		this.jit = new JitHost({ enabled: opts.jit, memory: () => this.memory, memory64: () => this.memory64, log: this.log });
 		this.netRx = [];
 		this.display = new DisplayHost({ enabled: opts.display, memory: () => this.memory, onChange: opts.onDisplay, log: this.log });

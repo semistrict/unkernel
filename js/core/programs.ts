@@ -132,10 +132,164 @@ class InstanceSlots {
 
 type Trap = (sig: number) => Promise<unknown>;
 
+const PROGRAM_STUB_HEADER = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const PROGRAM_STUB_SECTION = "rekernel.program";
+const DYLINK_SECTION = "dylink.0";
+const MAX_STUB_BYTES = 64 * 1024;
+const MAX_KEY_BYTES = 4096;
+
+const stubDecoder = new TextDecoder("utf-8", { fatal: true });
+const stubEncoder = new TextEncoder();
+
+function readUleb32(bytes: Uint8Array, pos: { i: number }): number | null {
+	let result = 0;
+	let shift = 0;
+	for (;;) {
+		if (pos.i >= bytes.length || shift > 28) return null;
+		const b = bytes[pos.i++]!;
+		if (shift === 28 && (b & 0xf0) !== 0) return null;
+		result |= (b & 0x7f) << shift;
+		if ((b & 0x80) === 0) return result >>> 0;
+		shift += 7;
+	}
+}
+
+function readUleb53(bytes: Uint8Array, pos: { i: number }): number | null {
+	let result = 0n;
+	let shift = 0n;
+	for (;;) {
+		if (pos.i >= bytes.length || shift > 63n) return null;
+		const b = bytes[pos.i++]!;
+		result |= BigInt(b & 0x7f) << shift;
+		if ((b & 0x80) === 0) {
+			if (result > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+			return Number(result);
+		}
+		shift += 7n;
+	}
+}
+
+function writeUleb(out: number[], value: number | bigint): void {
+	let v = typeof value === "bigint" ? value : BigInt(value);
+	if (v < 0n) throw new RangeError("ULEB128 requires non-negative integer");
+	do {
+		let b = Number(v & 0x7fn);
+		v >>= 7n;
+		if (v !== 0n) b |= 0x80;
+		out.push(b);
+	} while (v !== 0n);
+}
+
+/**
+ * Parse a `rekernel.program` stub file (same wire format as `runtime/host_wire.zig:writeProgramFile`):
+ * a minimal Wasm module containing only custom sections (`dylink.0` and `rekernel.program`).
+ * Returns null if `bytes` is a real Wasm module (any non-custom section) or malformed.
+ */
+export function parseProgramStub(bytes: Uint8Array): { readonly name: string; readonly memSize: number } | null {
+	if (bytes.length < PROGRAM_STUB_HEADER.length || bytes.length > MAX_STUB_BYTES) return null;
+	for (let i = 0; i < PROGRAM_STUB_HEADER.length; i++) {
+		if (bytes[i] !== PROGRAM_STUB_HEADER[i]) return null;
+	}
+	const pos = { i: PROGRAM_STUB_HEADER.length };
+	let name: string | null = null;
+	let memSize = 0;
+	let hasDylink = false;
+	while (pos.i < bytes.length) {
+		const id = bytes[pos.i++]!;
+		if (id !== 0) return null; // non-custom section: not a stub
+		const secLen = readUleb32(bytes, pos);
+		if (secLen === null || pos.i + secLen > bytes.length) return null;
+		const secEnd = pos.i + secLen;
+		const nameLen = readUleb32(bytes, pos);
+		if (nameLen === null || pos.i + nameLen > secEnd) return null;
+		let secName: string;
+		try {
+			secName = stubDecoder.decode(bytes.subarray(pos.i, pos.i + nameLen));
+		} catch {
+			return null;
+		}
+		pos.i += nameLen;
+		if (secName === PROGRAM_STUB_SECTION) {
+			try {
+				name = stubDecoder.decode(bytes.subarray(pos.i, secEnd));
+			} catch {
+				return null;
+			}
+		} else if (secName === DYLINK_SECTION) {
+			const subPos = { i: pos.i };
+			if (subPos.i < secEnd && bytes[subPos.i++] === 1) {
+				const infoLen = readUleb32(bytes, subPos);
+				if (infoLen === null || subPos.i + infoLen > secEnd) return null;
+				const parsedMem = readUleb53(bytes, subPos);
+				if (parsedMem === null) return null;
+				memSize = parsedMem;
+				hasDylink = true;
+			}
+		}
+		pos.i = secEnd;
+	}
+	if (name === null || !name.length || !hasDylink) return null;
+	return { name, memSize };
+}
+
+/**
+ * Encode a `rekernel.program` stub file matching `runtime/host_wire.zig:writeProgramFile`.
+ * Guests can store this tiny (~45-byte) file on disk; `ProgramHost` resolves `name`
+ * against its `staticPrograms` registry without calling `WebAssembly.compile()`.
+ */
+export function writeProgramStub(name: string, memSize: number): Uint8Array {
+	const nameBytes = stubEncoder.encode(name);
+	const secNameBytes = stubEncoder.encode(PROGRAM_STUB_SECTION);
+	const dylinkNameBytes = stubEncoder.encode(DYLINK_SECTION);
+	const info: number[] = [];
+	writeUleb(info, memSize);
+	info.push(0, 0, 0); // mem_align=0, table_size=0, table_align=0
+
+	const dylinkPayload: number[] = [];
+	writeUleb(dylinkPayload, dylinkNameBytes.length);
+	dylinkPayload.push(...dylinkNameBytes, 1); // WASM_DYLINK_MEM_INFO
+	writeUleb(dylinkPayload, info.length);
+	dylinkPayload.push(...info);
+
+	const progPayload: number[] = [];
+	writeUleb(progPayload, secNameBytes.length);
+	progPayload.push(...secNameBytes, ...nameBytes);
+
+	const out: number[] = [...PROGRAM_STUB_HEADER];
+	out.push(0);
+	writeUleb(out, dylinkPayload.length);
+	out.push(...dylinkPayload);
+	out.push(0);
+	writeUleb(out, progPayload.length);
+	out.push(...progPayload);
+	return new Uint8Array(out);
+}
+
+/** A pre-compiled static Wasm64 MMU program (e.g. from a static `.wasm` import on Cloudflare Workers). */
+export interface StaticProgram {
+	readonly module: WebAssembly.Module;
+	/** Trusted static data+bss size in bytes (never taken from the untrusted guest stub file). */
+	readonly memSize: number;
+}
+
+export type StaticProgramMap = ReadonlyMap<string, StaticProgram> | Readonly<Record<string, StaticProgram>>;
+
 export interface ProgramHostOptions {
 	/** The kernel's memory, read at call time (boot may switch memory types). */
 	memory: () => WebAssembly.Memory;
 	log?: (msg: string) => void;
+	/**
+	 * Pre-compiled Wasm64 MMU modules keyed by `rekernel.program` stub name (e.g. `"/opt/w64/bin/bash"`).
+	 * Lets `--mode separate` run on hosts that disallow `WebAssembly.compile()` (Cloudflare Workers).
+	 */
+	staticPrograms?: StaticProgramMap;
+	/**
+	 * Whether to allow dynamic `WebAssembly.compile()` for non-stub binaries.
+	 * Defaults to true unless explicitly set to false.
+	 */
+	allowDynamicCompile?: boolean;
+	/** Maximum byte size accepted by `wasm_program_open` from the guest kernel. */
+	maxProgramBytes?: number;
 }
 
 /** Cross-CPU program module sharing message (sent over Worker MessagePort, never BroadcastChannel). */
@@ -164,9 +318,19 @@ export class ProgramHost {
 	#env: WebAssembly.ModuleImports | undefined;
 	#slots: InstanceSlots | undefined;
 	#trap: Trap | undefined;
+	#staticPrograms: ReadonlyMap<string, StaticProgram> | undefined;
+	#allowDynamicCompile: boolean;
+	#maxProgramBytes: number;
 
 	constructor(opts: ProgramHostOptions) {
 		this.#opts = opts;
+		if (opts.staticPrograms) {
+			this.#staticPrograms = opts.staticPrograms instanceof Map
+				? opts.staticPrograms
+				: new Map(Object.entries(opts.staticPrograms));
+		}
+		this.#allowDynamicCompile = opts.allowDynamicCompile ?? true;
+		this.#maxProgramBytes = opts.maxProgramBytes ?? (this.#allowDynamicCompile ? CACHE_BYTES : MAX_STUB_BYTES);
 	}
 
 	#postPeer(peer: ProgPeer, msg: SharedProgMsg): void {
@@ -273,11 +437,22 @@ export class ProgramHost {
 		return {
 			wasm_program_open: (key: bigint, keyLen: bigint, size: bigint, info: bigint): number => {
 				if (!this.#env) return ENOSYS;
-				const id = u8().slice(Number(key), Number(key) + Number(keyLen)).join();
+				const mem = u8();
+				const kOff = Number(key);
+				const kLen = Number(keyLen);
+				const progSize = Number(size);
+				if (
+					key < 0n || keyLen < 0n || size < 0n || info < 0n ||
+					kLen === 0 || kLen > MAX_KEY_BYTES ||
+					kOff + kLen > mem.byteLength ||
+					Number(info) + 16 > mem.byteLength
+				) return EINVAL;
+				const id = mem.slice(kOff, kOff + kLen).join();
 				let program = this.#cache.get(id);
 				if (!program) {
+					if (progSize === 0 || progSize > this.#maxProgramBytes) return this.#allowDynamicCompile ? ENOMEM : ENOEXEC;
 					try {
-						program = { key: id, size: Number(size), bytes: new Uint8Array(Number(size)), memSize: 0 };
+						program = { key: id, size: progSize, bytes: new Uint8Array(progSize), memSize: 0 };
 					} catch {
 						return ENOMEM;
 					}
@@ -289,8 +464,17 @@ export class ProgramHost {
 			},
 			wasm_program_write: (handle: number, offset: bigint, buf: bigint, len: bigint): number => {
 				const bytes = this.#running.get(handle)?.program.bytes;
-				if (!bytes || Number(offset) + Number(len) > bytes.length) return EINVAL;
-				bytes.set(u8().subarray(Number(buf), Number(buf) + Number(len)), Number(offset));
+				const mem = u8();
+				const off = Number(offset);
+				const bOff = Number(buf);
+				const n = Number(len);
+				if (
+					!bytes ||
+					offset < 0n || buf < 0n || len < 0n ||
+					off + n > bytes.length ||
+					bOff + n > mem.byteLength
+				) return EINVAL;
+				bytes.set(mem.subarray(bOff, bOff + n), off);
 				return 0;
 			},
 			wasm_program_compile: new WebAssembly.Suspending((handle: number, info: bigint): number | Promise<number> => {
@@ -482,9 +666,23 @@ export class ProgramHost {
 		this.#remember(program);
 		try {
 			const bytes = program.bytes!;
-			// Before the engine sees it: this is what keeps a program in its address space.
-			const { memSize } = verifyMmuModule(bytes);
-			const module = await WebAssembly.compile(bytes);
+			const stub = this.#staticPrograms ? parseProgramStub(bytes) : null;
+			let module: WebAssembly.Module;
+			let memSize: number;
+			if (stub) {
+				const entry = this.#staticPrograms!.get(stub.name);
+				if (!entry) throw new Error(`unknown static program: ${stub.name}`);
+				module = entry.module;
+				// Never trust memSize from the untrusted guest file; always use the host registry's value.
+				memSize = entry.memSize;
+			} else {
+				if (!this.#allowDynamicCompile) {
+					throw new Error("dynamic WebAssembly compilation is disabled on this host");
+				}
+				// Before the engine sees it: this is what keeps a program in its address space.
+				({ memSize } = verifyMmuModule(bytes));
+				module = await WebAssembly.compile(bytes);
+			}
 			const missing = WebAssembly.Module.imports(module).filter(({ name }) => name !== "pt" && !(name in this.#env!));
 			if (missing.length) throw new Error(`this kernel has no ${missing.map(({ name }) => name).join(", ")}`);
 			program.module = module;

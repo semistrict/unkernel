@@ -113,15 +113,23 @@ const SHORT_WAIT_MS = 4;
 
 function shortWait(done: () => void, ms: number): void {
 	if (shortWaitWord === undefined) {
-		try {
-			shortWaitWord = typeof Atomics.waitAsync === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
-		} catch {
+		if (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") {
 			shortWaitWord = null;
+		} else {
+			try {
+				shortWaitWord = typeof Atomics.waitAsync === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+			} catch {
+				shortWaitWord = null;
+			}
 		}
 	}
 	if (!shortWaitWord) return;
-	const r = Atomics.waitAsync(shortWaitWord, 0, 0, ms);
-	if (r.async) void r.value.then(done);
+	try {
+		const r = Atomics.waitAsync(shortWaitWord, 0, 0, ms);
+		if (r.async) void r.value.then(done);
+	} catch {
+		shortWaitWord = null;
+	}
 }
 
 type RefPort = MessagePort & { ref?: () => void; unref?: () => void };
@@ -130,7 +138,12 @@ let yieldChannel: MessageChannel | undefined;
 const yieldWaiters: (() => void)[] = [];
 
 export function yieldToEventLoop(): Promise<void> {
-	if (typeof setImmediate === "function") return new Promise((r) => setImmediate(r));
+	const setImm = (globalThis as { setImmediate?: (cb: () => void) => void }).setImmediate;
+	if (typeof setImm === "function") return new Promise((r) => setImm(r));
+	// Cloudflare Workers forbids reusing a module-global MessageChannel across DO/request I/O contexts.
+	if (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") {
+		return new Promise((r) => setTimeout(r, 0));
+	}
 	if (!yieldChannel) {
 		const ch = new MessageChannel();
 		const port1 = ch.port1 as RefPort;
@@ -145,7 +158,12 @@ export function yieldToEventLoop(): Promise<void> {
 	}
 	return new Promise((r) => {
 		if (yieldWaiters.push(r) === 1) (yieldChannel!.port1 as RefPort).ref?.();
-		yieldChannel!.port2.postMessage(0);
+		try {
+			yieldChannel!.port2.postMessage(0);
+		} catch {
+			yieldWaiters.pop();
+			setTimeout(r, 0);
+		}
 	});
 }
 
