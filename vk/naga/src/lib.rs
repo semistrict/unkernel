@@ -63,11 +63,27 @@ pub unsafe extern "C" fn kwvk_free(ptr: *mut u8, len: usize) {
 	drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
 }
 
+// Maximum SPIR-V module size accepted by translate() (4 MiB).
+const MAX_SPIRV_BYTES: usize = 4 * 1024 * 1024;
+// Maximum options string size accepted by kwvk_translate() (256 KiB).
+const MAX_OPTS_BYTES: usize = 256 * 1024;
+
+fn has_control_char(s: &str) -> bool {
+	s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn kwvk_translate(spv: *const u8, spv_len: usize, opts: *const u8, opts_len: usize) -> *mut u8 {
-	let spv = std::slice::from_raw_parts(spv, spv_len);
-	let opts = std::str::from_utf8(std::slice::from_raw_parts(opts, opts_len)).unwrap_or("");
-	let json = match translate(spv, &Opts::parse(opts)) {
+	let res = if opts_len > MAX_OPTS_BYTES {
+		Err(format!("options: size {} exceeds maximum {} bytes", opts_len, MAX_OPTS_BYTES))
+	} else {
+		let spv = std::slice::from_raw_parts(spv, spv_len);
+		match std::str::from_utf8(std::slice::from_raw_parts(opts, opts_len)) {
+			Ok(opts) => Opts::parse(opts).and_then(|o| translate(spv, &o)),
+			Err(_) => Err("options: invalid UTF-8".into()),
+		}
+	};
+	let json = match res {
 		Ok(s) => s,
 		Err(e) => {
 			let mut s = String::from("{\"error\":");
@@ -92,6 +108,7 @@ struct Opts {
 	push_group: u32,
 	spec: Vec<(String, f64)>,
 	arrays: Vec<(u32, u32, u32, u32)>,
+	#[cfg(debug_assertions)]
 	dump: bool,
 	link: Vec<(u32, String, String)>,
 	storage_formats: Vec<(u32, u32, u32)>,
@@ -101,23 +118,71 @@ struct Opts {
 }
 
 impl Opts {
-	fn parse(s: &str) -> Opts {
+	fn parse(s: &str) -> Result<Opts, String> {
+		Self::parse_inner(s, cfg!(debug_assertions))
+	}
+
+	fn parse_inner(s: &str, allow_debug: bool) -> Result<Opts, String> {
+		#[cfg(debug_assertions)]
 		NO_VALIDATE.store(false, std::sync::atomic::Ordering::Relaxed);
 		STD_LAYOUT.store(false, std::sync::atomic::Ordering::Relaxed);
-		let mut o = Opts { stage: naga::ShaderStage::Vertex, entry: "main".into(), flip_y: false, push_group: 0, spec: Vec::new(), arrays: Vec::new(), dump: false, link: Vec::new(), storage_formats: Vec::new(), features: Vec::new(), limits: None, subgroup_size: None };
-		for line in s.lines() {
-			let Some((k, v)) = line.split_once('=') else { continue };
+		let mut o = Opts {
+			stage: naga::ShaderStage::Vertex,
+			entry: "main".into(),
+			flip_y: false,
+			push_group: 0,
+			spec: Vec::new(),
+			arrays: Vec::new(),
+			#[cfg(debug_assertions)]
+			dump: false,
+			link: Vec::new(),
+			storage_formats: Vec::new(),
+			features: Vec::new(),
+			limits: None,
+			subgroup_size: None,
+		};
+		let mut seen: HashSet<&str> = HashSet::default();
+		for line in s.split('\n') {
+			if line.is_empty() {
+				continue;
+			}
+			if has_control_char(line) {
+				return Err("options: control character not allowed".into());
+			}
+			let Some((k, v)) = line.split_once('=') else {
+				return Err("options: expected key=value".into());
+			};
+			if k.is_empty() {
+				return Err("options: empty key".into());
+			}
+			if !seen.insert(k) {
+				return Err(format!("options: duplicate key {:?}", k));
+			}
 			match k {
 				"stage" => {
 					o.stage = match v {
+						"vertex" => naga::ShaderStage::Vertex,
 						"fragment" => naga::ShaderStage::Fragment,
 						"compute" => naga::ShaderStage::Compute,
-						_ => naga::ShaderStage::Vertex,
+						_ => return Err(format!("options: unknown stage {:?}", v)),
 					}
 				}
-				"entry" => o.entry = v.into(),
+				"entry" => {
+					if v.is_empty() || has_control_char(v) {
+						return Err("options: invalid entry point name".into());
+					}
+					o.entry = v.into();
+				}
 				"flipY" => o.flip_y = v == "1" || v == "true",
-				"dump" => o.dump = v == "1",
+				"dump" => {
+					if !allow_debug {
+						return Err("options: dump is disabled in release builds".into());
+					}
+					#[cfg(debug_assertions)]
+					{
+						o.dump = v == "1";
+					}
+				}
 				"limits" => {
 					let n: Vec<u32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
 					if n.len() == 4 {
@@ -126,7 +191,13 @@ impl Opts {
 				}
 				"subgroupSize" => o.subgroup_size = v.parse().ok().filter(|&n: &u32| n > 0),
 				"features" => o.features = v.split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
-				"noValidate" => NO_VALIDATE.store(v == "1", std::sync::atomic::Ordering::Relaxed),
+				"noValidate" => {
+					if !allow_debug {
+						return Err("options: noValidate is disabled in release builds".into());
+					}
+					#[cfg(debug_assertions)]
+					NO_VALIDATE.store(v == "1", std::sync::atomic::Ordering::Relaxed);
+				}
 				"pushGroup" => o.push_group = v.parse().unwrap_or(0),
 				_ => {
 					// format.<set>.<binding>=<SPIR-V ImageFormat>
@@ -135,31 +206,30 @@ impl Opts {
 						if n.len() == 3 {
 							o.storage_formats.push((n[0], n[1], n[2]));
 						}
-					}
-					// link.<location>=<interpolation>,<sampling>
-					if let Some(l) = k.strip_prefix("link.").and_then(|l| l.parse().ok()) {
+					} else if let Some(l) = k.strip_prefix("link.").and_then(|l| l.parse().ok()) {
+						// link.<location>=<interpolation>,<sampling>
 						let (i, smp) = v.split_once(',').unwrap_or((v, ""));
 						o.link.push((l, i.into(), smp.into()));
-					}
-					// array.<set>.<binding>=<base>,<count>
-					if let Some(sb) = k.strip_prefix("array.") {
+					} else if let Some(sb) = k.strip_prefix("array.") {
+						// array.<set>.<binding>=<base>,<count>
 						let n: Vec<u32> = sb.split('.').chain(v.split(',')).filter_map(|x| x.parse().ok()).collect();
 						if n.len() == 4 {
 							o.arrays.push((n[0], n[1], n[2], n[3]));
 						}
-					}
-					if let Some(id) = k.strip_prefix("spec.") {
+					} else if let Some(id) = k.strip_prefix("spec.") {
 						let val = match v {
 							"true" => 1.0,
 							"false" => 0.0,
 							_ => v.parse().unwrap_or(0.0),
 						};
 						o.spec.push((id.into(), val));
+					} else {
+						return Err(format!("options: unknown key {:?}", k));
 					}
 				}
 			}
 		}
-		o
+		Ok(o)
 	}
 }
 
@@ -177,6 +247,7 @@ fn err_chain(e: &dyn std::error::Error) -> String {
 	s
 }
 
+#[cfg(debug_assertions)]
 static NO_VALIDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // What WGSL allows on WebGPU, as Firefox's naga grants it: the core
@@ -199,7 +270,9 @@ fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, String> {
 	// WGSL cannot lay out were repacked: uniform.rs). Uniformity is left
 	// to WebGPU (naga's analysis differs from Tint's).
 	use naga::valid::ValidationFlags as F;
+	#[allow(unused_mut)]
 	let mut flags = F::all() & !F::CONTROL_FLOW_UNIFORMITY;
+	#[cfg(debug_assertions)]
 	if NO_VALIDATE.load(std::sync::atomic::Ordering::Relaxed) {
 		// Debugging (opts noValidate=1): see the WGSL naga would reject.
 		flags = F::empty();
@@ -218,6 +291,12 @@ fn validate(module: &naga::Module) -> Result<naga::valid::ModuleInfo, String> {
 }
 
 fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
+	if o.entry.is_empty() || has_control_char(&o.entry) {
+		return Err("options: invalid entry point name".into());
+	}
+	if spv.len() > MAX_SPIRV_BYTES {
+		return Err(format!("SPIR-V: module size {} exceeds maximum {} bytes", spv.len(), MAX_SPIRV_BYTES));
+	}
 	if spv.len() % 4 != 0 || spv.len() < 20 {
 		return Err("SPIR-V: bad length".into());
 	}
@@ -228,7 +307,7 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::mark_unwritten_buffers(words);
 	let words = spirv::bake_spec_constants(words, &o.spec);
 	let words = spirv::fold_spec_ops(words);
-	let words = spirv::misc_fixes(words);
+	let words = spirv::misc_fixes(words)?;
 	let words = spirv::strip_memory_operands(words);
 	// Subgroup builtins without subgroup operations: arithmetic on the local
 	// index for the subgroup size the ICD reports (subgroup.rs).
@@ -254,7 +333,8 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 	let words = spirv::split_combined_samplers(words, &fixed)?;
 	let words = spirv::wrap_strided_arrays(words)?;
 	let words = spirv::split_misaligned_vectors(words);
-	let words = uniform::repack_uniform_blocks(words);
+	let words = uniform::repack_uniform_blocks(words)?;
+	#[cfg(debug_assertions)]
 	if o.dump {
 		// Debugging: the pre-passes' SPIR-V instead of a translation.
 		return Err(format!("dump:{}", words.iter().map(|w| format!("{:08x}", w)).collect::<String>()));
@@ -570,31 +650,133 @@ fn translate(spv: &[u8], o: &Opts) -> Result<String, String> {
 // x % 0 = 0 (x - x). Only all-zero divisors (vectors: every component).
 fn defuse_zero_division(module: &mut naga::Module) {
 	use naga::{BinaryOperator as B, Expression as E, Literal as L};
-	fn zero(ex: &naga::Arena<E>, h: naga::Handle<E>, m: &naga::Module, depth: u32) -> Option<ScalarKind> {
-		if depth > 8 {
-			return None;
+	#[derive(Clone, Copy)]
+	enum ZState {
+		Unvisited,
+		Visiting,
+		Done(Option<ScalarKind>),
+	}
+	fn eval_zero(ex: &naga::Arena<E>, root: naga::Handle<E>, m: &naga::Module, gcache: &mut [ZState], lcache: &mut [ZState]) -> Option<ScalarKind> {
+		if let ZState::Done(r) = lcache[root.index()] {
+			return r;
 		}
-		match &ex[h] {
-			E::Literal(L::U32(0) | L::U64(0) | L::U16(0)) => Some(ScalarKind::Uint),
-			E::Literal(L::I32(0) | L::I64(0) | L::I16(0) | L::AbstractInt(0)) => Some(ScalarKind::Sint),
-			E::ZeroValue(ty) => match m.types[*ty].inner {
-				TypeInner::Scalar(sc) | TypeInner::Vector { scalar: sc, .. } if matches!(sc.kind, ScalarKind::Uint | ScalarKind::Sint) => Some(sc.kind),
-				_ => None,
-			},
-			E::Constant(c) => zero(&m.global_expressions, m.constants[*c].init, m, depth + 1),
-			E::Splat { value, .. } => zero(ex, *value, m, depth + 1),
-			E::Compose { components, .. } => {
-				let ks: Vec<Option<ScalarKind>> = components.iter().map(|&c| zero(ex, c, m, depth + 1)).collect();
-				if !ks.is_empty() && ks.iter().all(|k| k.is_some()) { ks[0] } else { None }
+		// (is_global, handle, next_child_idx, first_kind)
+		let mut stack: Vec<(bool, naga::Handle<E>, usize, Option<ScalarKind>)> = vec![(false, root, 0, None)];
+		while let Some((is_g, h, idx, first_k)) = stack.pop() {
+			let cache_get = |g: bool, x: naga::Handle<E>, gc: &[ZState], lc: &[ZState]| if g { gc[x.index()] } else { lc[x.index()] };
+			let cache_set = |g: bool, x: naga::Handle<E>, st: ZState, gc: &mut [ZState], lc: &mut [ZState]| {
+				if g {
+					gc[x.index()] = st;
+				} else {
+					lc[x.index()] = st;
+				}
+			};
+			if idx == 0 {
+				match cache_get(is_g, h, gcache, lcache) {
+					ZState::Done(_) => continue,
+					ZState::Visiting => {
+						cache_set(is_g, h, ZState::Done(None), gcache, lcache);
+						continue;
+					}
+					ZState::Unvisited => cache_set(is_g, h, ZState::Visiting, gcache, lcache),
+				}
 			}
+			let arena = if is_g { &m.global_expressions } else { ex };
+			match &arena[h] {
+				E::Literal(L::U32(0) | L::U64(0) | L::U16(0)) => cache_set(is_g, h, ZState::Done(Some(ScalarKind::Uint)), gcache, lcache),
+				E::Literal(L::I32(0) | L::I64(0) | L::I16(0) | L::AbstractInt(0)) => cache_set(is_g, h, ZState::Done(Some(ScalarKind::Sint)), gcache, lcache),
+				E::ZeroValue(ty) => {
+					let r = match m.types[*ty].inner {
+						TypeInner::Scalar(sc) | TypeInner::Vector { scalar: sc, .. } if matches!(sc.kind, ScalarKind::Uint | ScalarKind::Sint) => Some(sc.kind),
+						_ => None,
+					};
+					cache_set(is_g, h, ZState::Done(r), gcache, lcache);
+				}
+				E::Constant(c) => {
+					let ch = m.constants[*c].init;
+					match gcache[ch.index()] {
+						ZState::Done(r) => cache_set(is_g, h, ZState::Done(r), gcache, lcache),
+						ZState::Visiting => cache_set(is_g, h, ZState::Done(None), gcache, lcache),
+						ZState::Unvisited => {
+							stack.push((is_g, h, 1, None));
+							stack.push((true, ch, 0, None));
+						}
+					}
+				}
+				E::Splat { value, .. } => {
+					let ch = *value;
+					match cache_get(is_g, ch, gcache, lcache) {
+						ZState::Done(r) => cache_set(is_g, h, ZState::Done(r), gcache, lcache),
+						ZState::Visiting => cache_set(is_g, h, ZState::Done(None), gcache, lcache),
+						ZState::Unvisited => {
+							stack.push((is_g, h, 1, None));
+							stack.push((is_g, ch, 0, None));
+						}
+					}
+				}
+				E::Compose { components, .. } => {
+					if components.is_empty() {
+						cache_set(is_g, h, ZState::Done(None), gcache, lcache);
+						continue;
+					}
+					let mut i = idx;
+					let mut fk = first_k;
+					if i > 0 {
+						let prev = components[i - 1];
+						match cache_get(is_g, prev, gcache, lcache) {
+							ZState::Done(Some(k)) => {
+								if fk.is_none() {
+									fk = Some(k);
+								}
+							}
+							_ => {
+								cache_set(is_g, h, ZState::Done(None), gcache, lcache);
+								continue;
+							}
+						}
+					}
+					let mut paused = false;
+					let mut failed = false;
+					while i < components.len() {
+						let ch = components[i];
+						match cache_get(is_g, ch, gcache, lcache) {
+							ZState::Done(Some(k)) => {
+								if fk.is_none() {
+									fk = Some(k);
+								}
+								i += 1;
+							}
+							ZState::Done(None) | ZState::Visiting => {
+								failed = true;
+								break;
+							}
+							ZState::Unvisited => {
+								stack.push((is_g, h, i + 1, fk));
+								stack.push((is_g, ch, 0, None));
+								paused = true;
+								break;
+							}
+						}
+					}
+					if !paused {
+						cache_set(is_g, h, ZState::Done(if failed { None } else { fk }), gcache, lcache);
+					}
+				}
+				_ => cache_set(is_g, h, ZState::Done(None), gcache, lcache),
+			}
+		}
+		match lcache[root.index()] {
+			ZState::Done(r) => r,
 			_ => None,
 		}
 	}
-	let fix = |ex: &naga::Arena<E>, m: &naga::Module| -> Vec<(naga::Handle<E>, E)> {
+	let mut gcache = vec![ZState::Unvisited; module.global_expressions.len()];
+	let fix = |ex: &naga::Arena<E>, m: &naga::Module, gc: &mut [ZState]| -> Vec<(naga::Handle<E>, E)> {
+		let mut lcache = vec![ZState::Unvisited; ex.len()];
 		let mut v = Vec::new();
 		for (h, e) in ex.iter() {
 			if let E::Binary { op: op @ (B::Divide | B::Modulo), left, right } = e {
-				if let Some(kind) = zero(ex, *right, m, 0) {
+				if let Some(kind) = eval_zero(ex, *right, m, gc, &mut lcache) {
 					v.push((h, if *op == B::Divide { E::As { expr: *left, kind, convert: None } } else { E::Binary { op: B::Subtract, left: *left, right: *left } }));
 				}
 			}
@@ -603,9 +785,9 @@ fn defuse_zero_division(module: &mut naga::Module) {
 	};
 	let mut fns: Vec<(naga::Handle<naga::Function>, Vec<(naga::Handle<E>, E)>)> = Vec::new();
 	for (fh, f) in module.functions.iter() {
-		fns.push((fh, fix(&f.expressions, module)));
+		fns.push((fh, fix(&f.expressions, module, &mut gcache)));
 	}
-	let eps: Vec<Vec<(naga::Handle<E>, E)>> = module.entry_points.iter().map(|ep| fix(&ep.function.expressions, module)).collect();
+	let eps: Vec<Vec<(naga::Handle<E>, E)>> = module.entry_points.iter().map(|ep| fix(&ep.function.expressions, module, &mut gcache)).collect();
 	for (fh, v) in fns {
 		for (h, e) in v {
 			module.functions[fh].expressions[h] = e;
@@ -698,41 +880,55 @@ fn struct_paddings(module: &mut naga::Module) -> Result<Vec<Padding>, String> {
 		if changed {
 			let name = format!("kwvkpad{}x", h.index());
 			let mut t = module.types[h].clone();
-			t.name = Some(name.clone());
+			t.name = Some(name);
 			replace_type(&mut module.types, h, t);
-			pads.push(Padding { name, front, sizes });
+			let actual = module.types[h].name.clone().unwrap_or_else(|| format!("kwvkpad{}x", h.index()));
+			pads.push(Padding { name: actual, front, sizes });
 		}
 	}
 	Ok(pads)
 }
 
 fn apply_paddings(wgsl: &mut String, pads: &[Padding]) {
+	if pads.is_empty() {
+		return;
+	}
+	let mut by_name: HashMap<&str, &Padding> = HashMap::default();
 	for p in pads {
-		let head = format!("struct {} {{\n", p.name);
-		let Some(start) = wgsl.find(&head) else { continue };
-		let mut at = start + head.len();
-		let mut ins = String::new();
+		by_name.entry(p.name.as_str()).or_insert(p);
+	}
+	let mut out = String::with_capacity(wgsl.len() + pads.len() * 64);
+	let mut lines = wgsl.split_inclusive('\n');
+	while let Some(line) = lines.next() {
+		out.push_str(line);
+		let Some(name) = line.strip_prefix("struct ").and_then(|r| r.strip_suffix(" {\n")) else {
+			continue;
+		};
+		let Some(p) = by_name.remove(name) else {
+			continue;
+		};
 		let (vecs, words) = (p.front / 16, p.front % 16 / 4);
 		if vecs > 0 {
-			let _ = writeln!(ins, "    _kwvk_pad: array<vec4<u32>, {}>,", vecs);
+			let _ = writeln!(out, "    _kwvk_pad: array<vec4<u32>, {}>,", vecs);
 		}
 		for i in 0..words {
-			let _ = writeln!(ins, "    _kwvk_pad{}: u32,", i);
+			let _ = writeln!(out, "    _kwvk_pad{}: u32,", i);
 		}
-		wgsl.insert_str(at, &ins);
-		at += ins.len();
 		for sz in &p.sizes {
-			let indent = wgsl[at..].len() - wgsl[at..].trim_start().len();
+			let Some(member_line) = lines.next() else {
+				break;
+			};
 			if let Some(n) = sz {
-				let attr = format!("@size({}) ", n);
-				wgsl.insert_str(at + indent, &attr);
-			}
-			match wgsl[at..].find('\n') {
-				Some(e) => at += e + 1,
-				None => break,
+				let indent = member_line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+				out.push_str(&member_line[..indent]);
+				let _ = write!(out, "@size({}) ", n);
+				out.push_str(&member_line[indent..]);
+			} else {
+				out.push_str(member_line);
 			}
 		}
 	}
+	*wgsl = out;
 }
 
 // An input interface block (GLSL `in V { ... } v;`) reaches the entry point
@@ -928,15 +1124,25 @@ fn inline_compute_main(module: &mut naga::Module) -> bool {
 		new.name = ep.function.name.clone();
 		new.arguments = ep.function.arguments.clone();
 		new.result = None;
-		let mut pre = Vec::new();
+		let mut remap: HashMap<naga::Handle<naga::GlobalVariable>, naga::Handle<naga::LocalVariable>> = HashMap::default();
+		let mut entries = Vec::with_capacity(stores.len());
 		for (g, i) in stores {
 			let ty = module.global_variables[g].ty;
 			let l = new.local_variables.append(naga::LocalVariable { name: module.global_variables[g].name.clone(), ty, init: None }, naga::Span::UNDEFINED);
+			remap.entry(g).or_insert(l);
+			entries.push((g, i, l));
+		}
+		if !remap.is_empty() {
 			for (_, e) in new.expressions.iter_mut() {
-				if matches!(e, Expression::GlobalVariable(h) if *h == g) {
-					*e = Expression::LocalVariable(l);
+				if let Expression::GlobalVariable(h) = *e {
+					if let Some(&l) = remap.get(&h) {
+						*e = Expression::LocalVariable(l);
+					}
 				}
 			}
+		}
+		let mut pre = Vec::with_capacity(entries.len() * 2);
+		for (g, i, l) in entries {
 			let arg = new.expressions.append(Expression::FunctionArgument(i), naga::Span::UNDEFINED);
 			let lp = new.expressions.append(Expression::LocalVariable(l), naga::Span::UNDEFINED);
 			let gp = new.expressions.append(Expression::GlobalVariable(g), naga::Span::UNDEFINED);
@@ -1156,13 +1362,22 @@ fn prune_constant_ifs(block: &mut naga::Block, ex: &naga::Arena<naga::Expression
 }
 
 // UniqueArena::replace panics when the new type already exists (unchanged,
-// or equal to another): skip the former, give the latter a distinct name.
+// or equal to another): skip the former, give the latter a distinct name
+// in O(1) amortized time using the handle's unique index and a counter.
 fn replace_type(types: &mut naga::UniqueArena<naga::Type>, h: naga::Handle<naga::Type>, mut t: naga::Type) {
 	if types[h] == t {
 		return;
 	}
-	while types.get(&t).is_some() {
-		t.name = Some(format!("{}_", t.name.as_deref().unwrap_or("T")));
+	if types.get(&t).is_some() {
+		let base = t.name.clone().unwrap_or_else(|| "T".into());
+		let mut n = 0usize;
+		loop {
+			t.name = Some(format!("{}_kw{}_{}", base, h.index(), n));
+			if types.get(&t).is_none() {
+				break;
+			}
+			n += 1;
+		}
 	}
 	types.replace(h, t);
 }
@@ -1194,7 +1409,7 @@ mod tests {
 		let Ok(f) = std::env::var("KWVK_SPV") else { return };
 		let spv = std::fs::read(f).unwrap();
 		let opts = std::env::var("KWVK_OPTS").unwrap_or_default().replace(';', "\n");
-		match super::translate(&spv, &super::Opts::parse(&opts)) {
+		match super::Opts::parse(&opts).and_then(|o| super::translate(&spv, &o)) {
 			Ok(s) => println!("{}", &s[..s.len().min(200)]),
 			Err(e) => println!("error: {}", e),
 		}
@@ -1205,7 +1420,7 @@ mod tests {
 	#[test]
 	fn barrier_continues() {
 		let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/test/shaders/");
-		let tr = |f: &str, opts: &str| super::translate(&std::fs::read(format!("{}{}", dir, f)).unwrap(), &super::Opts::parse(opts)).unwrap();
+		let tr = |f: &str, opts: &str| super::translate(&std::fs::read(format!("{}{}", dir, f)).unwrap(), &super::Opts::parse(opts).unwrap()).unwrap();
 		for f in ["barriercont.comp.spv", "barriercont.comp.opt.spv"] {
 			assert!(!tr(f, "stage=compute\npushGroup=1").contains("continue;"), "{}", f);
 		}
@@ -1220,7 +1435,7 @@ mod tests {
 	#[test]
 	fn uniform_builtins() {
 		let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/test/shaders/");
-		let tr = |f: &str| super::translate(&std::fs::read(format!("{}{}", dir, f)).unwrap(), &super::Opts::parse("stage=compute\npushGroup=1")).unwrap();
+		let tr = |f: &str| super::translate(&std::fs::read(format!("{}{}", dir, f)).unwrap(), &super::Opts::parse("stage=compute\npushGroup=1").unwrap()).unwrap();
 		let w = tr("builtinloop.comp.spv");
 		assert!(w.contains("gl_WorkGroupID_arg: vec3<u32>") && w.contains("gl_NumWorkGroups_arg: vec3<u32>"));
 		let w = tr("builtinneg.comp.spv");
@@ -1235,7 +1450,7 @@ mod tests {
 	#[test]
 	fn virtual_invocations() {
 		let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/test/shaders/");
-		let tr = |f: &str, spec: &str| super::translate(&std::fs::read(format!("{}{}", dir, f)).unwrap(), &super::Opts::parse(&format!("stage=compute\npushGroup=1\nlimits=256,256,64,256\n{}", spec)));
+		let tr = |f: &str, spec: &str| super::translate(&std::fs::read(format!("{}{}", dir, f)).unwrap(), &super::Opts::parse(&format!("stage=compute\npushGroup=1\nlimits=256,256,64,256\n{}", spec)).unwrap());
 		for f in ["virt.comp.spv", "virt.comp.opt.spv"] {
 			for bs in [512, 1024] {
 				let r = tr(f, &format!("spec.0={}", bs)).unwrap();
@@ -1259,7 +1474,7 @@ mod tests {
 	#[test]
 	fn subgroup_builtins() {
 		let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/test/shaders/");
-		let tr = |f: &str, opts: &str| super::translate(&std::fs::read(format!("{}{}", dir, f)).unwrap(), &super::Opts::parse(&format!("stage=compute\npushGroup=1\n{}", opts))).unwrap();
+		let tr = |f: &str, opts: &str| super::translate(&std::fs::read(format!("{}{}", dir, f)).unwrap(), &super::Opts::parse(&format!("stage=compute\npushGroup=1\n{}", opts)).unwrap()).unwrap();
 		for f in ["subgroup.v13.comp.spv", "subgroup.v13.comp.opt.spv"] {
 			for opts in ["spec.0=64\nsubgroupSize=32", "spec.0=48\nsubgroupSize=32", "spec.0=512\nsubgroupSize=32\nlimits=256,256,64,256"] {
 				let r = tr(f, opts);
@@ -1271,5 +1486,353 @@ mod tests {
 		for f in ["subgroupneg.v13.comp.spv", "subgroupneg.v13.comp.opt.spv"] {
 			assert!(tr(f, "subgroupSize=32").contains("\"requires\":[\"subgroups\"]"), "{}", f);
 		}
+	}
+
+	// Helper to build a minimal SPIR-V binary word stream.
+	fn spv_header(bound: u32) -> Vec<u32> {
+		vec![0x0723_0203, 0x0001_0300, 0, bound, 0]
+	}
+	fn spv_push(out: &mut Vec<u32>, op: u32, ops: &[u32]) {
+		out.push(((ops.len() as u32 + 1) << 16) | op);
+		out.extend_from_slice(ops);
+	}
+
+	// #20458: uniform.rs memoization, nesting depth cap, and array length cap.
+	#[test]
+	fn uniform_nested_structs_memoized_and_depth_capped() {
+		// 1) Binary DAG of depth 40 (2^40 paths without memoization) must finish fast.
+		let mut w = spv_header(200);
+		spv_push(&mut w, 22, &[1, 32]); // OpTypeFloat %1 32
+		// S_0 = struct { f32 }
+		let mut prev = 2u32;
+		spv_push(&mut w, 30, &[prev, 1]);
+		spv_push(&mut w, 72, &[prev, 0, 35, 0]); // Offset 0
+		for k in 1..=40u32 {
+			let cur = 2 + k;
+			spv_push(&mut w, 30, &[cur, prev, prev]);
+			spv_push(&mut w, 72, &[cur, 0, 35, 0]);
+			spv_push(&mut w, 72, &[cur, 1, 35, 16]);
+			prev = cur;
+		}
+		spv_push(&mut w, 71, &[prev, 2]); // Block
+		spv_push(&mut w, 32, &[100, 2, prev]); // OpTypePointer Uniform
+		spv_push(&mut w, 59, &[100, 101, 2]); // OpVariable Uniform
+		let r = crate::uniform::repack_uniform_blocks(w);
+		assert!(r.is_ok(), "depth 40 DAG should succeed quickly: {:?}", r.err());
+
+		// 2) Depth 70 (> 64) must return Err cleanly.
+		let mut w = spv_header(200);
+		spv_push(&mut w, 22, &[1, 32]);
+		let mut prev = 2u32;
+		spv_push(&mut w, 30, &[prev, 1]);
+		spv_push(&mut w, 72, &[prev, 0, 35, 0]);
+		for k in 1..=70u32 {
+			let cur = 2 + k;
+			spv_push(&mut w, 30, &[cur, prev]);
+			spv_push(&mut w, 72, &[cur, 0, 35, 0]);
+			prev = cur;
+		}
+		spv_push(&mut w, 71, &[prev, 2]);
+		spv_push(&mut w, 32, &[150, 2, prev]);
+		spv_push(&mut w, 59, &[150, 151, 2]);
+		assert!(crate::uniform::repack_uniform_blocks(w).is_err());
+
+		// 3) Huge uniform array length must return Err cleanly.
+		let mut w = spv_header(50);
+		spv_push(&mut w, 21, &[1, 32, 0]); // u32
+		spv_push(&mut w, 43, &[1, 2, 1_000_000]); // len = 1_000_000
+		spv_push(&mut w, 28, &[3, 1, 2]); // OpTypeArray
+		spv_push(&mut w, 71, &[3, 6, 4]); // ArrayStride 4
+		spv_push(&mut w, 30, &[4, 3]); // Block struct
+		spv_push(&mut w, 71, &[4, 2]); // Block
+		spv_push(&mut w, 72, &[4, 0, 35, 0]); // Offset 0
+		spv_push(&mut w, 32, &[5, 2, 4]); // Pointer Uniform
+		spv_push(&mut w, 59, &[5, 6, 2]); // Variable Uniform
+		assert!(crate::uniform::repack_uniform_blocks(w).is_err());
+	}
+
+	// #20458: spirv.rs OpCopyLogical, flatten_io_arrays, wrap_strided_arrays caps.
+	#[test]
+	fn spirv_unbounded_arrays_rejected() {
+		// 1) OpCopyLogical on huge array -> Err without OOM.
+		let mut w = spv_header(30);
+		spv_push(&mut w, 21, &[1, 32, 0]); // u32
+		spv_push(&mut w, 43, &[1, 2, 0x1000_0000]); // huge len
+		spv_push(&mut w, 28, &[3, 1, 2]); // arr1
+		spv_push(&mut w, 28, &[4, 1, 2]); // arr2
+		spv_push(&mut w, 46, &[3, 5]); // OpConstantNull %3 %5
+		spv_push(&mut w, 400, &[4, 6, 5]); // OpCopyLogical
+		assert!(crate::spirv::misc_fixes(w).is_err());
+
+		// 2) flatten_io_arrays on huge located I/O array -> Err without OOM.
+		let mut w = spv_header(30);
+		spv_push(&mut w, 71, &[6, 30, 0]); // Location 0 on %6
+		spv_push(&mut w, 21, &[1, 32, 0]); // u32
+		spv_push(&mut w, 43, &[1, 2, 0x1000_0000]); // huge len
+		spv_push(&mut w, 28, &[3, 1, 2]); // arr
+		spv_push(&mut w, 32, &[5, 1, 3]); // Input ptr
+		spv_push(&mut w, 59, &[5, 6, 1]); // Input var
+		assert!(crate::spirv::flatten_io_arrays(w).is_err());
+
+		// 3) Non-I/O huge array in flatten_io_arrays does not allocate or OOM.
+		let mut w = spv_header(30);
+		spv_push(&mut w, 21, &[1, 32, 0]);
+		spv_push(&mut w, 43, &[1, 2, 0x1000_0000]);
+		spv_push(&mut w, 28, &[3, 1, 2]);
+		assert!(crate::spirv::flatten_io_arrays(w).is_ok());
+
+		// 4) wrap_strided_arrays with huge ArrayStride -> Err without OOM.
+		let mut w = spv_header(30);
+		spv_push(&mut w, 71, &[3, 6, 0x4000_0000]); // ArrayStride 1 GiB
+		spv_push(&mut w, 22, &[1, 32]); // f32
+		spv_push(&mut w, 21, &[4, 32, 0]);
+		spv_push(&mut w, 43, &[4, 2, 2]);
+		spv_push(&mut w, 28, &[3, 1, 2]);
+		assert!(crate::spirv::wrap_strided_arrays(w).is_err());
+	}
+
+	// #20458: small.rs memoized contains, depth cap, and huge array store cap.
+	#[test]
+	fn small_storage_bounded() {
+		// 1) Depth-30 binary DAG of structs in a 16-bit storage buffer finishes fast.
+		let mut w = spv_header(200);
+		spv_push(&mut w, 14, &[0, 1]); // MemoryModel
+		spv_push(&mut w, 71, &[101, 33, 0]); // Binding 0
+		spv_push(&mut w, 71, &[101, 34, 0]); // Set 0
+		spv_push(&mut w, 21, &[1, 16, 0]); // u16
+		let mut prev = 2u32;
+		spv_push(&mut w, 30, &[prev, 1]);
+		for k in 1..=30u32 {
+			let cur = 2 + k;
+			spv_push(&mut w, 30, &[cur, prev, prev]);
+			prev = cur;
+		}
+		spv_push(&mut w, 32, &[100, 12, prev]); // StorageBuffer ptr
+		spv_push(&mut w, 59, &[100, 101, 12]); // StorageBuffer var
+		spv_push(&mut w, 19, &[110]); // void
+		spv_push(&mut w, 33, &[111, 110]); // fn type
+		spv_push(&mut w, 54, &[110, 112, 0, 111]); // OpFunction
+		spv_push(&mut w, 56, &[]); // OpFunctionEnd
+		assert!(crate::small::lower_small_storage(w, false).is_ok());
+
+		// 2) Store of an array of length 0x1000_0000 into lowered buffer -> Err without OOM.
+		let mut w = spv_header(50);
+		spv_push(&mut w, 14, &[0, 1]);
+		spv_push(&mut w, 71, &[10, 33, 0]); // Binding 0
+		spv_push(&mut w, 71, &[10, 34, 0]); // Set 0
+		spv_push(&mut w, 71, &[4, 6, 2]); // ArrayStride 2
+		spv_push(&mut w, 72, &[5, 0, 35, 0]); // Offset 0
+		spv_push(&mut w, 21, &[1, 16, 0]); // u16
+		spv_push(&mut w, 21, &[2, 32, 0]); // u32
+		spv_push(&mut w, 43, &[2, 3, 0x1000_0000]); // huge len
+		spv_push(&mut w, 43, &[2, 12, 0]); // const 0
+		spv_push(&mut w, 28, &[4, 1, 3]); // arr[0x1000_0000]
+		spv_push(&mut w, 30, &[5, 4]); // struct { arr }
+		spv_push(&mut w, 32, &[6, 12, 5]); // ptr StorageBuffer struct
+		spv_push(&mut w, 32, &[7, 12, 4]); // ptr StorageBuffer arr
+		spv_push(&mut w, 59, &[6, 10, 12]); // var
+		spv_push(&mut w, 19, &[13]); // void
+		spv_push(&mut w, 33, &[14, 13]); // fn type
+		spv_push(&mut w, 46, &[4, 15]); // null arr value
+		spv_push(&mut w, 54, &[13, 16, 0, 14]);
+		spv_push(&mut w, 248, &[17]);
+		spv_push(&mut w, 65, &[7, 18, 10, 12]); // AccessChain to arr
+		spv_push(&mut w, 62, &[18, 15]); // Store huge arr
+		spv_push(&mut w, 253, &[]);
+		spv_push(&mut w, 56, &[]);
+		assert!(crate::small::lower_small_storage(w, false).is_err());
+	}
+
+	// #20540: defuse_zero_division memoizes and short-circuits wide nested composites.
+	#[test]
+	fn defuse_zero_division_wide_composite_dag() {
+		use naga::{BinaryOperator as B, Expression as E, Literal as L, Scalar, Span, Type, TypeInner, VectorSize};
+		let build = |first_nonzero: bool| -> naga::Module {
+			let mut m = naga::Module::default();
+			let u32_ty = m.types.insert(Type { name: None, inner: TypeInner::Scalar(Scalar::U32) }, Span::UNDEFINED);
+			let v2_ty = m.types.insert(Type { name: None, inner: TypeInner::Vector { size: VectorSize::Bi, scalar: Scalar::U32 } }, Span::UNDEFINED);
+			let mut f = naga::Function::default();
+			let z = f.expressions.append(E::Literal(L::U32(0)), Span::UNDEFINED);
+			let one = f.expressions.append(E::Literal(L::U32(1)), Span::UNDEFINED);
+			// 8 levels x 100 components = 10^16 paths without memoization.
+			let mut cur = z;
+			for level in 0..8 {
+				let mut comps = vec![cur; 100];
+				if first_nonzero && level == 0 {
+					comps[0] = one;
+				}
+				cur = f.expressions.append(E::Compose { ty: v2_ty, components: comps }, Span::UNDEFINED);
+			}
+			let lhs = f.expressions.append(E::Literal(L::U32(42)), Span::UNDEFINED);
+			let _ = u32_ty;
+			let _div = f.expressions.append(E::Binary { op: B::Divide, left: lhs, right: cur }, Span::UNDEFINED);
+			let _rem = f.expressions.append(E::Binary { op: B::Modulo, left: lhs, right: cur }, Span::UNDEFINED);
+			m.functions.append(f, Span::UNDEFINED);
+			m
+		};
+
+		// All-zero DAG: finishes instantaneously and defuses both Divide and Modulo.
+		let mut m_zero = build(false);
+		super::defuse_zero_division(&mut m_zero);
+		let (_, f) = m_zero.functions.iter().next().unwrap();
+		let exprs: Vec<&E> = f.expressions.iter().map(|(_, e)| e).collect();
+		assert!(matches!(exprs[exprs.len() - 2], E::As { .. }));
+		assert!(matches!(exprs[exprs.len() - 1], E::Binary { op: B::Subtract, .. }));
+
+		// Non-zero first component: short-circuits and keeps Divide/Modulo intact.
+		let mut m_nz = build(true);
+		super::defuse_zero_division(&mut m_nz);
+		let (_, f) = m_nz.functions.iter().next().unwrap();
+		let exprs: Vec<&E> = f.expressions.iter().map(|(_, e)| e).collect();
+		assert!(matches!(exprs[exprs.len() - 2], E::Binary { op: B::Divide, .. }));
+		assert!(matches!(exprs[exprs.len() - 1], E::Binary { op: B::Modulo, .. }));
+	}
+
+	// #20542: replace_type / drop_point_size O(1) amortized renaming + SPIR-V size cap.
+	#[test]
+	fn drop_point_size_many_colliding_structs_and_size_cap() {
+		use naga::{Binding, BuiltIn, Scalar, Span, StructMember, Type, TypeInner};
+		let mut m = naga::Module::default();
+		let f32_ty = m.types.insert(Type { name: None, inner: TypeInner::Scalar(Scalar::F32) }, Span::UNDEFINED);
+		// Create 2,000 structs that differ only by a member's PointSize binding or distinct member name ->
+		// Wait: UniqueArena deduplicates equal types, so give each a distinct member index with PointSize
+		// or a distinct span/offset? No: each has a different initial name "S0".."S1999"? No, to make them
+		// collide on replace_type, give each a different number of PointSize bindings? Better: give struct k
+		// name None, 2 members [a, b], where member 0 has PointSize and member 1 has Location(k)? Wait, after
+		// dropping PointSize they'd still have Location(k). To make ALL 2,000 structs collide into the EXACT
+		// same Type { name: Some("S"), inner: Struct { members: [f32, f32], span: 8 } } after drop_point_size,
+		// use an existing colliding target and call replace_type 2,000 times, AND also test drop_point_size
+		// with 2,000 distinct structs whose point-size member gets stripped into the same shape!
+		let target = Type {
+			name: Some("S".into()),
+			inner: TypeInner::Struct {
+				members: vec![StructMember { name: Some("p".into()), ty: f32_ty, binding: None, offset: 0 }],
+				span: 4,
+			},
+		};
+		let mut handles = Vec::new();
+		for k in 0..2000u32 {
+			let h = m.types.insert(
+				Type {
+					name: Some(format!("Orig{}", k)),
+					inner: TypeInner::Struct {
+						members: vec![StructMember { name: Some("p".into()), ty: f32_ty, binding: Some(Binding::BuiltIn(BuiltIn::PointSize)), offset: 0 }],
+						span: 4,
+					},
+				},
+				Span::UNDEFINED,
+			);
+			handles.push(h);
+		}
+		super::drop_point_size(&mut m).unwrap();
+		// Now replace all 2,000 handles with the exact same colliding `target` type!
+		for h in &handles {
+			super::replace_type(&mut m.types, *h, target.clone());
+		}
+		assert_eq!(m.types.len(), 2001); // f32 + 2000 distinct structs
+
+		// Oversized SPIR-V rejected at translate() entry.
+		let huge = vec![0u8; super::MAX_SPIRV_BYTES + 4];
+		let opts = super::Opts::parse("stage=compute").unwrap();
+		let err = super::translate(&huge, &opts).unwrap_err();
+		assert!(err.contains("exceeds maximum"), "{}", err);
+	}
+
+	// #20543: option parser rejects control chars, duplicate keys, unknown keys, and release debug flags.
+	#[test]
+	fn opts_injection_rejected() {
+		// Control chars in entry name or values.
+		assert!(super::Opts::parse("stage=compute\nentry=main\r").is_err());
+		assert!(super::Opts::parse("stage=compute\nentry=ma\0in").is_err());
+		assert!(super::Opts::parse("stage=compute\nentry=main\x07").is_err());
+		assert!(super::Opts::parse("stage=compute\nentry=main\x7f").is_err());
+		assert!(super::Opts::parse("stage=compute\nentry=main\t").is_err());
+		// Duplicate key (as produced by injecting `\nflipY=1` into entry).
+		assert!(super::Opts::parse("stage=compute\nentry=main\nflipY=1\nflipY=0\n").is_err());
+		// Unknown key (as produced by injecting `\nevil=1` into entry).
+		assert!(super::Opts::parse("stage=compute\nentry=main\nevil=1\n").is_err());
+		// Malformed line without '='.
+		assert!(super::Opts::parse("stage=compute\nentry=main\nbare_injected_line\n").is_err());
+		// Release mode rejects debug options dump and noValidate.
+		assert!(super::Opts::parse_inner("stage=compute\ndump=1\n", false).is_err());
+		assert!(super::Opts::parse_inner("stage=compute\nnoValidate=1\n", false).is_err());
+		// Direct translate rejects entry point containing newline.
+		let mut o = super::Opts::parse("stage=compute").unwrap();
+		o.entry = "main\nnoValidate=1".into();
+		assert!(super::translate(&[0u8; 20], &o).is_err());
+	}
+
+	// #20544: apply_paddings runs in a single forward pass and emits exact padding.
+	#[test]
+	fn apply_paddings_many_structs_linear() {
+		let n = 1000usize;
+		let mut wgsl = String::new();
+		let mut pads = Vec::with_capacity(n);
+		for i in 0..n {
+			let name = format!("kwvkpad{}x", i);
+			wgsl.push_str(&format!("struct {} {{\n    a: f32,\n    b: f32,\n}}\n\n", name));
+			pads.push(super::Padding { name, front: if i % 2 == 0 { 20 } else { 0 }, sizes: vec![Some(16), None] });
+		}
+		wgsl.push_str("struct untouched {\n    x: u32,\n}\n");
+		super::apply_paddings(&mut wgsl, &pads);
+		assert!(wgsl.contains("struct kwvkpad0x {\n    _kwvk_pad: array<vec4<u32>, 1>,\n    _kwvk_pad0: u32,\n    @size(16) a: f32,\n    b: f32,\n}"));
+		assert!(wgsl.contains("struct kwvkpad1x {\n    @size(16) a: f32,\n    b: f32,\n}"));
+		assert!(wgsl.contains("struct kwvkpad999x {\n    @size(16) a: f32,\n    b: f32,\n}"));
+		assert!(wgsl.contains("struct untouched {\n    x: u32,\n}"));
+	}
+
+	// #20545: inline_compute_main rewrites many input globals in a single pass.
+	#[test]
+	fn inline_compute_main_many_inputs_linear() {
+		use naga::{AddressSpace, EntryPoint, Expression, Function, FunctionArgument, GlobalVariable, Scalar, ShaderStage, Span, Statement, Type, TypeInner};
+		let mut m = naga::Module::default();
+		let u32_ty = m.types.insert(Type { name: None, inner: TypeInner::Scalar(Scalar::U32) }, Span::UNDEFINED);
+		let mut inner = Function::default();
+		let mut wrapper = Function::default();
+		let n_vars = 500u32;
+		let mut globals = Vec::with_capacity(n_vars as usize);
+		for i in 0..n_vars {
+			let g = m.global_variables.append(
+				GlobalVariable {
+					name: Some(format!("in_{}", i)),
+					space: AddressSpace::Private,
+					binding: None,
+					ty: u32_ty,
+					init: None,
+					memory_decorations: naga::MemoryDecorations::empty(),
+				},
+				Span::UNDEFINED,
+			);
+			globals.push(g);
+			wrapper.arguments.push(FunctionArgument { name: Some(format!("a_{}", i)), ty: u32_ty, binding: None });
+			let gp = wrapper.expressions.append(Expression::GlobalVariable(g), Span::UNDEFINED);
+			let ap = wrapper.expressions.append(Expression::FunctionArgument(i), Span::UNDEFINED);
+			wrapper.body.push(Statement::Store { pointer: gp, value: ap }, Span::UNDEFINED);
+			// Multiple references in inner function.
+			for _ in 0..4 {
+				inner.expressions.append(Expression::GlobalVariable(g), Span::UNDEFINED);
+			}
+		}
+		let fh = m.functions.append(inner, Span::UNDEFINED);
+		wrapper.body.push(Statement::Call { function: fh, arguments: vec![], result: None }, Span::UNDEFINED);
+		m.entry_points.push(EntryPoint {
+			name: "main".into(),
+			stage: ShaderStage::Compute,
+			early_depth_test: None,
+			workgroup_size: [1, 1, 1],
+			workgroup_size_overrides: None,
+			function: wrapper,
+			mesh_info: None,
+			task_payload: None,
+			incoming_ray_payload: None,
+		});
+		assert!(super::inline_compute_main(&mut m));
+		let epf = &m.entry_points[0].function;
+		assert_eq!(epf.local_variables.len(), n_vars as usize);
+		// Original 4*n_vars global expressions rewritten to LocalVariable, while the n_vars gp stores stay GlobalVariable.
+		let global_count = epf.expressions.iter().filter(|(_, e)| matches!(e, Expression::GlobalVariable(_))).count();
+		let local_count = epf.expressions.iter().filter(|(_, e)| matches!(e, Expression::LocalVariable(_))).count();
+		assert_eq!(global_count, n_vars as usize);
+		assert_eq!(local_count, (n_vars * 5) as usize);
 	}
 }

@@ -12,6 +12,12 @@
 
 use crate::HashMap;
 
+const MAX_TYPE_DEPTH: u32 = 64;
+const MAX_EXPANDED_ELEMENTS: usize = 4096;
+const MAX_IO_ELEMENTS: u32 = 256;
+const MAX_STRIDE_WRAP_MEMBERS: u32 = 256;
+const MAX_DESCRIPTOR_ARRAY: u32 = 1024;
+
 const OP_NAME: u32 = 5;
 const OP_ENTRY_POINT: u32 = 15;
 const OP_TYPE_SAMPLER: u32 = 26;
@@ -494,17 +500,21 @@ pub fn wrap_strided_arrays(words: Vec<u32>) -> Result<Vec<u32>, String> {
 		let natural = if scalar32.contains(&el) {
 			4
 		} else if let Some(&(c, n)) = vec_of.get(&el) {
-			if !scalar32.contains(&c) {
+			if !scalar32.contains(&c) || !(2..=4).contains(&n) {
 				continue;
 			}
 			if n == 3 { 16 } else { 4 * n }
 		} else {
 			continue;
 		};
-		if s == natural || s % natural != 0 {
+		if s <= natural || s % natural != 0 {
 			continue;
 		}
-		wrap.insert(arr, (bound, el, natural, s / natural));
+		let cnt = s / natural;
+		if cnt > MAX_STRIDE_WRAP_MEMBERS {
+			return Err(format!("SPIR-V: strided array wrapper exceeds member limit ({})", cnt));
+		}
+		wrap.insert(arr, (bound, el, natural, cnt));
 		bound += 1;
 	}
 	if wrap.is_empty() {
@@ -1003,6 +1013,9 @@ pub fn fold_spec_ops(words: Vec<u32>) -> Vec<u32> {
 				};
 				match types.get(&ty).copied()? {
 					Ty::Vector(c, cnt) => {
+						if !(2..=4).contains(&cnt) {
+							return None;
+						}
 						let rty = *types.get(&c)?;
 						let vals = (0..cnt as usize)
 							.map(|k| scalar_op(sop, rty, &a[3..].iter().map(|&v| operand(v, Some(k))).collect::<Option<Vec<_>>>()?))
@@ -1151,7 +1164,12 @@ pub fn member_access_to_variables(words: Vec<u32>) -> Vec<u32> {
 	let mut add = Vec::new();
 	for (var, ptr) in vars {
 		let Some(mut t) = pointee.get(&ptr).copied() else { continue };
+		let mut depth = 0u32;
 		while let Some(&e) = elem.get(&t) {
+			depth += 1;
+			if depth > MAX_TYPE_DEPTH {
+				break;
+			}
 			t = e;
 		}
 		let Some(&count) = members.get(&t) else { continue };
@@ -1245,7 +1263,12 @@ pub fn mark_unwritten_buffers(words: Vec<u32>) -> Vec<u32> {
 				}
 				OP_VARIABLE if a.len() >= 3 && (a[2] == SC_STORAGE_BUFFER || a[2] == SC_UNIFORM) => {
 					let mut t = pointee.get(&a[0]).copied().unwrap_or(0);
+					let mut depth = 0u32;
 					while let Some(&e) = elem.get(&t) {
+						depth += 1;
+						if depth > MAX_TYPE_DEPTH {
+							break;
+						}
 						t = e;
 					}
 					if a[2] == SC_STORAGE_BUFFER || has.contains(&(t, DEC_BUFFER_BLOCK)) {
@@ -1333,7 +1356,7 @@ pub fn strip_debug_lines(words: Vec<u32>) -> Vec<u32> {
 //   by a fresh block label for the instructions after it.
 // - OpCopyLogical (SPIR-V 1.4+, copies between same-shaped types with
 //   different layouts): member-wise OpCompositeExtract/Construct.
-pub fn misc_fixes(words: Vec<u32>) -> Vec<u32> {
+pub fn misc_fixes(words: Vec<u32>) -> Result<Vec<u32>, String> {
 	let words = hoist_undefs(words);
 	let words = dual_source_index(words);
 	const OP_EXTENSION: u32 = 10;
@@ -1362,12 +1385,14 @@ pub fn misc_fixes(words: Vec<u32>) -> Vec<u32> {
 	let mut structs: HashMap<u32, Vec<u32>> = HashMap::default();
 	let mut arrays: HashMap<u32, (u32, u32)> = HashMap::default();
 	let mut consts: HashMap<u32, u32> = HashMap::default();
+	let mut val_ty: HashMap<u32, u32> = HashMap::default();
 	let mut any = false;
 	let mut i = 5;
 	while i < words.len() {
 		let n = (words[i] >> 16) as usize;
+		let o = words[i] & 0xffff;
 		let a = &words[i + 1..i + n];
-		match words[i] & 0xffff {
+		match o {
 			OP_EXT_INST_IMPORT if read_string(&a[1..]).starts_with("NonSemantic.") && !read_string(&a[1..]).starts_with("NonSemantic.Shader.DebugInfo") => {
 				drop_sets.push(a[0]);
 				any = true;
@@ -1376,16 +1401,16 @@ pub fn misc_fixes(words: Vec<u32>) -> Vec<u32> {
 				point_coord.push(a[0]);
 				any = true;
 			}
-			OP_TYPE_POINTER => {
+			OP_TYPE_POINTER if a.len() >= 3 => {
 				pointers.insert(a[0], a[2]);
 			}
-			OP_TYPE_VECTOR => {
+			OP_TYPE_VECTOR if a.len() >= 3 => {
 				vectors.insert(a[0], (a[1], a[2]));
 			}
-			OP_TYPE_STRUCT => {
+			OP_TYPE_STRUCT if !a.is_empty() => {
 				structs.insert(a[0], a[1..].to_vec());
 			}
-			OP_TYPE_ARRAY => {
+			OP_TYPE_ARRAY if a.len() >= 3 => {
 				arrays.insert(a[0], (a[1], a[2]));
 			}
 			OP_CONSTANT if a.len() >= 3 => {
@@ -1395,10 +1420,13 @@ pub fn misc_fixes(words: Vec<u32>) -> Vec<u32> {
 			OP_EXTENSION if matches!(read_string(a).as_str(), "SPV_EXT_demote_to_helper_invocation" | "SPV_KHR_shader_draw_parameters" | "SPV_KHR_8bit_storage" | "SPV_KHR_16bit_storage") => any = true,
 			_ => {}
 		}
+		if n >= 3 && !(19..=39).contains(&o) && !matches!(o, 5 | 6 | 7 | 10 | 11 | 15 | 16 | 17 | 71 | 72 | 331 | 332) {
+			val_ty.insert(a[1], a[0]);
+		}
 		i += n;
 	}
 	if !any {
-		return words;
+		return Ok(words);
 	}
 	let mut out: Vec<u32> = Vec::with_capacity(words.len() + 64);
 	out.extend_from_slice(&words[..5]);
@@ -1431,6 +1459,9 @@ pub fn misc_fixes(words: Vec<u32>) -> Vec<u32> {
 			OP_VARIABLE if a[2] == SC_INPUT && point_coord.contains(&a[1]) => {
 				let vec = pointers.get(&a[0]).copied().unwrap_or(0);
 				let (comp, cnt) = vectors.get(&vec).copied().unwrap_or((0, 2));
+				if !(2..=4).contains(&cnt) {
+					return Err(format!("SPIR-V: invalid vector width {}", cnt));
+				}
 				let (half, init) = (bound, bound + 1);
 				bound += 2;
 				out.extend(inst(OP_CONSTANT, &[comp, half, 0.5f32.to_bits()]));
@@ -1444,18 +1475,43 @@ pub fn misc_fixes(words: Vec<u32>) -> Vec<u32> {
 				out.extend(inst(OP_LABEL, &[bound]));
 				bound += 1;
 			}
-			OP_COPY_LOGICAL => {
-				fn copy(out: &mut Vec<u32>, bound: &mut u32, dst: u32, src_ty: u32, src: u32, res: u32, t: &(&HashMap<u32, Vec<u32>>, &HashMap<u32, (u32, u32)>, &HashMap<u32, u32>)) {
+			OP_COPY_LOGICAL if a.len() >= 3 => {
+				fn copy(
+					out: &mut Vec<u32>,
+					bound: &mut u32,
+					dst: u32,
+					src_ty: u32,
+					src: u32,
+					res: u32,
+					depth: u32,
+					budget: &mut usize,
+					t: &(&HashMap<u32, Vec<u32>>, &HashMap<u32, (u32, u32)>, &HashMap<u32, u32>),
+				) -> Result<(), String> {
+					if depth > MAX_TYPE_DEPTH {
+						return Err("SPIR-V: OpCopyLogical nesting depth exceeds limit".into());
+					}
+					if *budget == 0 {
+						return Err("SPIR-V: OpCopyLogical exceeds element limit".into());
+					}
+					*budget -= 1;
 					let (structs, arrays, consts) = *t;
 					let parts: Vec<(u32, u32)> = if let (Some(d), Some(s)) = (structs.get(&dst), structs.get(&src_ty)) {
+						let len = d.len().min(s.len());
+						if len > *budget {
+							return Err("SPIR-V: OpCopyLogical struct exceeds element limit".into());
+						}
 						d.iter().copied().zip(s.iter().copied()).collect()
 					} else if let (Some(&(de, len)), Some(&(se, _))) = (arrays.get(&dst), arrays.get(&src_ty)) {
-						(0..consts.get(&len).copied().unwrap_or(0)).map(|_| (de, se)).collect()
+						let count = consts.get(&len).copied().unwrap_or(0);
+						if count as usize > *budget {
+							return Err(format!("SPIR-V: OpCopyLogical array length {} exceeds element limit", count));
+						}
+						(0..count).map(|_| (de, se)).collect()
 					} else {
 						out.extend(inst(OP_COPY_OBJECT, &[dst, res, src]));
-						return;
+						return Ok(());
 					};
-					let mut comps = Vec::new();
+					let mut comps = Vec::with_capacity(parts.len());
 					for (k, (d, s)) in parts.into_iter().enumerate() {
 						let e = *bound;
 						*bound += 1;
@@ -1465,37 +1521,25 @@ pub fn misc_fixes(words: Vec<u32>) -> Vec<u32> {
 						} else {
 							let c = *bound;
 							*bound += 1;
-							copy(out, bound, d, s, e, c, t);
+							copy(out, bound, d, s, e, c, depth + 1, budget, t)?;
 							comps.push(c);
 						}
 					}
 					let mut ops = vec![dst, res];
 					ops.extend(comps);
 					out.extend(inst(OP_COMPOSITE_CONSTRUCT, &ops));
+					Ok(())
 				}
-				// The source's type: found from its defining instruction.
-				let src_ty = type_of(&words, a[2]).unwrap_or(a[0]);
-				copy(&mut out, &mut bound, a[0], src_ty, a[2], a[1], &(&structs, &arrays, &consts));
+				let src_ty = val_ty.get(&a[2]).copied().unwrap_or(a[0]);
+				let mut budget = MAX_EXPANDED_ELEMENTS;
+				copy(&mut out, &mut bound, a[0], src_ty, a[2], a[1], 0, &mut budget, &(&structs, &arrays, &consts))?;
 			}
 			_ => out.extend_from_slice(&words[i..i + n]),
 		}
 		i += n;
 	}
 	out[3] = bound;
-	out
-}
-
-// The result type of the instruction defining `id` (result type first).
-fn type_of(words: &[u32], id: u32) -> Option<u32> {
-	let mut i = 5;
-	while i < words.len() {
-		let n = (words[i] >> 16) as usize;
-		if n >= 3 && words[i + 2] == id && !(19..=39).contains(&(words[i] & 0xffff)) {
-			return Some(words[i + 1]);
-		}
-		i += n;
-	}
-	None
+	Ok(out)
 }
 
 // A constant-index access chain into a flattened array: an alias for the
@@ -1611,6 +1655,9 @@ pub fn flatten_descriptor_arrays(words: Vec<u32>, arrays: &[(u32, u32, u32, u32)
 		}
 		let Some(&(elem, len)) = arr_ty.get(&pointee) else { continue };
 		let n = consts.get(&len).copied().unwrap_or(0);
+		if n > MAX_DESCRIPTOR_ARRAY {
+			return Err(format!("descriptor array at set {} binding {} ({} elements) exceeds limit", s, b, n));
+		}
 		let Some(&(_, _, base, count)) = arrays.iter().find(|x| x.0 == s && x.1 == b) else {
 			return Err(format!("descriptor array at set {} binding {} ({} elements): the host must pass it in opts.arrays", s, b, n));
 		};
@@ -2017,33 +2064,34 @@ pub fn flatten_io_arrays(words: Vec<u32>) -> Result<Vec<u32>, String> {
 
 	let mut bound = words[3];
 	let mut pointers: HashMap<u32, (u32, u32)> = HashMap::default();
-	let mut composite: HashMap<u32, Vec<u32>> = HashMap::default(); // array/matrix/struct -> element types
-	let mut is_struct: Vec<u32> = Vec::new();
+	let mut structs: HashMap<u32, Vec<u32>> = HashMap::default();
+	let mut matrices: HashMap<u32, (u32, u32)> = HashMap::default();
+	let mut arrays: HashMap<u32, (u32, u32)> = HashMap::default();
 	let mut vectors: Vec<u32> = Vec::new();
 	let mut consts: HashMap<u32, u32> = HashMap::default();
 	let mut located: HashMap<u32, u32> = HashMap::default();
 	let mut member_decs: HashMap<(u32, u32), Vec<(u32, Vec<u32>)>> = HashMap::default();
 	let mut builtin_structs: Vec<u32> = Vec::new();
-	let mut array_len: Vec<(u32, u32, u32)> = Vec::new();
 	let mut entry_fns: Vec<u32> = Vec::new();
 	let mut i = 5;
 	while i < words.len() {
 		let n = (words[i] >> 16) as usize;
 		let a = &words[i + 1..i + n];
 		match words[i] & 0xffff {
-			OP_ENTRY_POINT => entry_fns.push(a[1]),
-			OP_TYPE_POINTER => {
+			OP_ENTRY_POINT if a.len() >= 2 => entry_fns.push(a[1]),
+			OP_TYPE_POINTER if a.len() >= 3 => {
 				pointers.insert(a[0], (a[1], a[2]));
 			}
-			OP_TYPE_VECTOR => vectors.push(a[0]),
-			OP_TYPE_MATRIX => {
-				composite.insert(a[0], vec![a[1]; a[2] as usize]);
+			OP_TYPE_VECTOR if !a.is_empty() => vectors.push(a[0]),
+			OP_TYPE_MATRIX if a.len() >= 3 => {
+				matrices.insert(a[0], (a[1], a[2]));
 			}
-			OP_TYPE_STRUCT => {
-				composite.insert(a[0], a[1..].to_vec());
-				is_struct.push(a[0]);
+			OP_TYPE_STRUCT if !a.is_empty() => {
+				structs.insert(a[0], a[1..].to_vec());
 			}
-			OP_TYPE_ARRAY => array_len.push((a[0], a[1], a[2])),
+			OP_TYPE_ARRAY if a.len() >= 3 => {
+				arrays.insert(a[0], (a[1], a[2]));
+			}
 			OP_CONSTANT if a.len() >= 3 => {
 				consts.insert(a[1], a[2]);
 			}
@@ -2060,12 +2108,8 @@ pub fn flatten_io_arrays(words: Vec<u32>) -> Result<Vec<u32>, String> {
 		}
 		i += n;
 	}
-	for (arr, el, len) in array_len {
-		if let Some(&n) = consts.get(&len) {
-			composite.insert(arr, vec![el; n as usize]);
-		}
-	}
-	let simple = |t: u32| vectors.contains(&t) || !composite.contains_key(&t) && !pointers.contains_key(&t);
+	let is_composite = |t: u32| structs.contains_key(&t) || matrices.contains_key(&t) || arrays.contains_key(&t);
+	let simple = |t: u32| vectors.contains(&t) || (!is_composite(t) && !pointers.contains_key(&t));
 	struct T {
 		class: u32,
 		elem_tys: Vec<u32>,
@@ -2081,32 +2125,56 @@ pub fn flatten_io_arrays(words: Vec<u32>) -> Result<Vec<u32>, String> {
 	while i < words.len() {
 		let n = (words[i] >> 16) as usize;
 		let a = &words[i + 1..i + n];
-		if words[i] & 0xffff == OP_VARIABLE && (a[2] == SC_INPUT || a[2] == SC_OUTPUT) {
+		if words[i] & 0xffff == OP_VARIABLE && a.len() >= 3 && (a[2] == SC_INPUT || a[2] == SC_OUTPUT) {
 			if let Some(&loc) = located.get(&a[1]) {
 				let comp = pointers.get(&a[0]).map(|p| p.1).unwrap_or(0);
-				if let Some(tys) = composite.get(&comp) {
-					if !builtin_structs.contains(&comp) && tys.iter().all(|&t| simple(t)) {
-						let st = is_struct.contains(&comp);
-						let mut locs = Vec::new();
-						let mut decs = Vec::new();
-						for k in 0..tys.len() as u32 {
-							let md = if st { member_decs.get(&(comp, k)).cloned().unwrap_or_default() } else { Vec::new() };
-							let own = md.iter().find(|d| d.0 == DEC_LOCATION).map(|d| d.1[0]);
-							locs.push(own.unwrap_or(loc + k));
-							decs.push(md.into_iter().filter(|d| INTERP.contains(&d.0)).collect());
+				if !builtin_structs.contains(&comp) {
+					let tys: Option<Vec<u32>> = if let Some(ms) = structs.get(&comp) {
+						if ms.len() > MAX_IO_ELEMENTS as usize {
+							return Err(format!("SPIR-V: I/O struct exceeds maximum element limit ({})", ms.len()));
 						}
-						let elem_ptrs = tys
-							.iter()
-							.map(|&t| {
-								*ptr_for.entry((a[2], t)).or_insert_with(|| {
-									bound += 1;
-									bound - 1
+						Some(ms.clone())
+					} else if let Some(&(col, cols)) = matrices.get(&comp) {
+						if !(2..=4).contains(&cols) {
+							return Err(format!("SPIR-V: invalid matrix column count {}", cols));
+						}
+						Some(vec![col; cols as usize])
+					} else if let Some(&(el, len)) = arrays.get(&comp) {
+						if let Some(&cnt) = consts.get(&len) {
+							if cnt > MAX_IO_ELEMENTS {
+								return Err(format!("SPIR-V: I/O array length {} exceeds maximum element limit", cnt));
+							}
+							Some(vec![el; cnt as usize])
+						} else {
+							None
+						}
+					} else {
+						None
+					};
+					if let Some(tys) = tys {
+						if tys.iter().all(|&t| simple(t)) {
+							let st = structs.contains_key(&comp);
+							let mut locs = Vec::new();
+							let mut decs = Vec::new();
+							for k in 0..tys.len() as u32 {
+								let md = if st { member_decs.get(&(comp, k)).cloned().unwrap_or_default() } else { Vec::new() };
+								let own = md.iter().find(|d| d.0 == DEC_LOCATION).map(|d| d.1[0]);
+								locs.push(own.unwrap_or(loc + k));
+								decs.push(md.into_iter().filter(|d| INTERP.contains(&d.0)).collect());
+							}
+							let elem_ptrs = tys
+								.iter()
+								.map(|&t| {
+									*ptr_for.entry((a[2], t)).or_insert_with(|| {
+										bound += 1;
+										bound - 1
+									})
 								})
-							})
-							.collect();
-						let elems: Vec<u32> = (0..tys.len() as u32).map(|k| bound + k).collect();
-						bound += tys.len() as u32;
-						targets.insert(a[1], T { class: a[2], elem_tys: tys.clone(), elem_ptrs, elems, locs, decs, shadow: None });
+								.collect();
+							let elems: Vec<u32> = (0..tys.len() as u32).map(|k| bound + k).collect();
+							bound += tys.len() as u32;
+							targets.insert(a[1], T { class: a[2], elem_tys: tys, elem_ptrs, elems, locs, decs, shadow: None });
+						}
 					}
 				}
 			}
@@ -2126,14 +2194,12 @@ pub fn flatten_io_arrays(words: Vec<u32>) -> Result<Vec<u32>, String> {
 		if (o == OP_ACCESS_CHAIN || o == OP_IN_BOUNDS_ACCESS_CHAIN) && n >= 5 && !consts.contains_key(&a[3]) {
 			if let Some(t) = targets.get_mut(&a[2]) {
 				if t.shadow.is_none() {
-					let comp = composite.iter().find(|(_, v)| **v == t.elem_tys).map(|(k, _)| *k);
-					let comp = pointers.values().find(|p| p.0 == t.class && Some(p.1) == comp).map(|p| p.1).or(comp).unwrap_or(0);
-					t.shadow = Some((bound, bound + 1, comp));
+					t.shadow = Some((bound, bound + 1, 0));
 					bound += 2;
 				}
 			}
 		}
-		if o == OP_TYPE_INT && a[1] == 32 && a[2] == 0 && uint_ty.is_none() {
+		if o == OP_TYPE_INT && a.len() >= 3 && a[1] == 32 && a[2] == 0 && uint_ty.is_none() {
 			uint_ty = Some(a[0]);
 		}
 		i += n;
@@ -2413,7 +2479,7 @@ pub fn split_misaligned_vectors(words: Vec<u32>) -> Vec<u32> {
 		let mut any = false;
 		for (k, &m) in ms.iter().enumerate() {
 			let split = match (vectors.get(&m), offsets.get(&(st, k as u32))) {
-				(Some(&(c, cnt)), Some(&off)) if scalar32.contains(&c) => {
+				(Some(&(c, cnt)), Some(&off)) if scalar32.contains(&c) && (2..=4).contains(&cnt) => {
 					let align = if cnt == 2 { 8 } else { 16 };
 					if off % align != 0 { Some((c, cnt)) } else { None }
 				}
@@ -2934,7 +3000,7 @@ pub fn lower_isinf_isnan(words: Vec<u32>) -> Vec<u32> {
 			return Some(1);
 		}
 		let &(c, k) = vectors.get(&t)?;
-		f32s.contains(&c).then_some(k)
+		(f32s.contains(&c) && (2..=4).contains(&k)).then_some(k)
 	};
 	let mut bound = words[3];
 	let mut id = || {
@@ -3284,7 +3350,7 @@ pub fn select_vector_logical_ops(words: Vec<u32>) -> Vec<u32> {
 		let a = &words[i + 1..i + n];
 		match words[i] & 0xffff {
 			OP_TYPE_BOOL => bools.push(a[0]),
-			OP_TYPE_VECTOR if a.len() == 3 && bools.contains(&a[1]) => {
+			OP_TYPE_VECTOR if a.len() == 3 && bools.contains(&a[1]) && (2..=4).contains(&a[2]) => {
 				bvecs.insert(a[0], (a[1], a[2]));
 			}
 			OP_LOGICAL_AND | OP_LOGICAL_OR if a.len() == 4 && bvecs.contains_key(&a[0]) && !used.contains(&a[0]) => used.push(a[0]),
@@ -3420,6 +3486,9 @@ pub fn merge_aliased_buffers(words: Vec<u32>) -> Vec<u32> {
 	for &(v, p, class) in &vars {
 		let Some(e) = elem(p) else { continue };
 		let Some(&(comp, cnt)) = vectors.get(&e) else { continue };
+		if !(2..=4).contains(&cnt) {
+			continue;
+		}
 		let slot = (set.get(&v).copied().unwrap_or(0), binding.get(&v));
 		let Some(&(s, _, _)) = vars.iter().find(|&&(w, q, _)| w != v && (set.get(&w).copied().unwrap_or(0), binding.get(&w)) == slot && elem(q) == Some(comp)) else { continue };
 		let sp = *scalar_ptr_types.entry((class, comp)).or_insert_with(|| {

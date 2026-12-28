@@ -188,6 +188,9 @@ pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, T
 				floats.insert(a[0], a[1]);
 			}
 			OP_TYPE_VECTOR if a.len() >= 3 => {
+				if !(2..=4).contains(&a[2]) {
+					return Err(format!("SPIR-V: invalid vector width {}", a[2]));
+				}
 				vecs.insert(a[0], (a[1], a[2]));
 			}
 			OP_TYPE_IMAGE if a.len() >= 8 && a[2] == DIM_BUFFER => {
@@ -507,11 +510,12 @@ pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, T
 					let r = id();
 					inst(&mut out, OP_FUNCTION_CALL, &[v4, r, tv[k].fetch, c]);
 					match vecs.get(&a[0]) {
-						Some(&(_, m)) => {
+						Some(&(_, m)) if (2..=4).contains(&m) => {
 							let mut ops = vec![a[0], a[1], r, r];
 							ops.extend(0..m);
 							inst(&mut out, OP_VECTOR_SHUFFLE, &ops);
 						}
+						Some(&(_, m)) => return Err(format!("SPIR-V: invalid vector width {}", m)),
 						None => inst(&mut out, OP_COMPOSITE_EXTRACT, &[a[0], a[1], r, 0]),
 					}
 				}
@@ -524,7 +528,7 @@ pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, T
 				let tx = a[2];
 				let texel = match val_ty.get(&tx).and_then(|t| vecs.get(t)) {
 					Some(&(_, 4)) => tx,
-					Some(&(_, m)) => {
+					Some(&(_, m)) if (2..=4).contains(&m) => {
 						let mut comps: Vec<u32> = (0..m)
 							.map(|j| {
 								let e = id();
@@ -539,6 +543,7 @@ pub fn lower_texel_buffers(words: Vec<u32>, vertex: bool) -> Result<(Vec<u32>, T
 						inst(&mut out, OP_COMPOSITE_CONSTRUCT, &ops);
 						v
 					}
+					Some(&(_, m)) => return Err(format!("SPIR-V: invalid vector width {}", m)),
 					None => {
 						let v = id();
 						inst(&mut out, OP_COMPOSITE_CONSTRUCT, &[v4, v, tx, zero, zero, zero]);
@@ -909,4 +914,23 @@ pub fn patch_wgsl(wgsl: &mut String, t: &Texel) -> Result<(), String> {
 		wgsl.push('\n');
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	// #20494: oversized or invalid vector widths in texel.rs are rejected cleanly.
+	#[test]
+	fn rejects_oversized_vector_width() {
+		for bad_width in [0u32, 1, 5, 700_000_000] {
+			let mut w = vec![0x0723_0203, 0x0001_0300, 0, 20, 0];
+			inst(&mut w, OP_TYPE_FLOAT, &[1, 32]);
+			inst(&mut w, OP_TYPE_VECTOR, &[2, 1, bad_width]);
+			// Dim = Buffer (5), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=0
+			inst(&mut w, OP_TYPE_IMAGE, &[3, 1, DIM_BUFFER, 0, 0, 0, 1, 0]);
+			let res = lower_texel_buffers(w, false);
+			assert!(res.is_err(), "expected error for vector width {}", bad_width);
+		}
+	}
 }

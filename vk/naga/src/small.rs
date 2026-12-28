@@ -18,6 +18,9 @@
 
 use crate::HashMap;
 
+const MAX_TYPE_DEPTH: u32 = 64;
+const MAX_EXPANDED_ELEMENTS: usize = 4096;
+
 fn inst(op: u32, operands: &[u32]) -> Vec<u32> {
 	let mut v = vec![((operands.len() as u32 + 1) << 16) | op];
 	v.extend_from_slice(operands);
@@ -183,21 +186,39 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 		i += n;
 	}
 	let narrow_ty = |t: u32| -> bool { matches!(ty.get(&t), Some(Ty::Int(8 | 16, _))) || (!has_f16 && matches!(ty.get(&t), Some(Ty::Float(16)))) };
-	fn contains(ty: &HashMap<u32, Ty>, t: u32, f: &dyn Fn(u32) -> bool, depth: u32) -> bool {
-		if depth > 16 {
-			return false;
+	fn contains(ty: &HashMap<u32, Ty>, t: u32, f: &dyn Fn(u32) -> bool, depth: u32, memo: &mut HashMap<u32, bool>) -> Result<bool, String> {
+		if depth > MAX_TYPE_DEPTH {
+			return Err("SPIR-V: type nesting depth exceeds limit".into());
 		}
-		if f(t) {
-			return true;
+		if let Some(&v) = memo.get(&t) {
+			return Ok(v);
 		}
-		match ty.get(&t) {
-			Some(Ty::Vec(c, _)) | Some(Ty::Mat(c, _)) => contains(ty, *c, f, depth + 1),
-			Some(Ty::Arr(e, _)) | Some(Ty::RArr(e)) => contains(ty, *e, f, depth + 1),
-			Some(Ty::Struct(ms)) => ms.iter().any(|m| contains(ty, *m, f, depth + 1)),
-			_ => false,
-		}
+		let v = if f(t) {
+			true
+		} else {
+			match ty.get(&t) {
+				Some(Ty::Vec(c, _)) | Some(Ty::Mat(c, _)) => contains(ty, *c, f, depth + 1, memo)?,
+				Some(Ty::Arr(e, _)) | Some(Ty::RArr(e)) => contains(ty, *e, f, depth + 1, memo)?,
+				Some(Ty::Struct(ms)) => {
+					let mut hit = false;
+					for m in ms {
+						if contains(ty, *m, f, depth + 1, memo)? {
+							hit = true;
+							break;
+						}
+					}
+					hit
+				}
+				_ => false,
+			}
+		};
+		memo.insert(t, v);
+		Ok(v)
 	}
 	let small = |t: u32| matches!(ty.get(&t), Some(Ty::Int(8 | 16, _)) | Some(Ty::Float(16)));
+	let mut memo_needs_small: HashMap<u32, bool> = HashMap::default();
+	let mut memo_small: HashMap<u32, bool> = HashMap::default();
+	let mut memo_narrow: HashMap<u32, bool> = HashMap::default();
 	let any_narrow = ty.keys().any(|&t| narrow_ty(t));
 	// Groups by binding.
 	let slot = |v: u32| (set.get(&v).copied().unwrap_or(0), binding.get(&v).copied().unwrap_or(u32::MAX));
@@ -225,7 +246,13 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 	slots.sort();
 	for k in &slots {
 		let g = &groups[k];
-		let needs_small = g.iter().any(|&(_, p)| contains(&ty, p, &|t| small(t) && (narrow_ty(t) || matches!(ty.get(&t), Some(Ty::Int(..))) || !has_f16), 0));
+		let mut needs_small = false;
+		for &(_, p) in g {
+			if contains(&ty, p, &|t| small(t) && (narrow_ty(t) || matches!(ty.get(&t), Some(Ty::Int(..))) || !has_f16), 0, &mut memo_needs_small)? {
+				needs_small = true;
+				break;
+			}
+		}
 		let distinct: Vec<u32> = {
 			let mut d: Vec<u32> = g.iter().map(|x| x.1).collect();
 			d.sort();
@@ -259,10 +286,18 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 			_ => true,
 		}
 	};
-	let atomic_groups: Vec<bool> = group_list
-		.iter()
-		.map(|(_, vs)| vs.iter().any(|&v| { let p = vars.iter().find(|x| x.0 == v).unwrap().1; writable(v, p) && contains(&ty, p, &|t| small(t), 0) }))
-		.collect();
+	let mut atomic_groups: Vec<bool> = Vec::with_capacity(group_list.len());
+	for (_, vs) in &group_list {
+		let mut is_atomic = false;
+		for &v in vs {
+			let p = vars.iter().find(|x| x.0 == v).unwrap().1;
+			if writable(v, p) && contains(&ty, p, &|t| small(t), 0, &mut memo_small)? {
+				is_atomic = true;
+				break;
+			}
+		}
+		atomic_groups.push(is_atomic);
+	}
 	let pointee_of = |v: u32| vars.iter().find(|x| x.0 == v).map(|x| x.1).unwrap();
 
 	let mut bound = words[3];
@@ -352,8 +387,8 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 			}
 			// Layout decorations of types holding narrow members (only values
 			// now) would overlap once those members are 32-bit.
-			OP_MEMBER_DECORATE if a.len() >= 4 && a[2] == DEC_OFFSET && contains(&ty, a[0], &|t| narrow_ty(t), 0) => {}
-			OP_DECORATE if a.len() >= 3 && a[1] == DEC_ARRAY_STRIDE && contains(&ty, a[0], &|t| narrow_ty(t), 0) => {}
+			OP_MEMBER_DECORATE if a.len() >= 4 && a[2] == DEC_OFFSET && contains(&ty, a[0], &|t| narrow_ty(t), 0, &mut memo_narrow)? => {}
+			OP_DECORATE if a.len() >= 3 && a[1] == DEC_ARRAY_STRIDE && contains(&ty, a[0], &|t| narrow_ty(t), 0, &mut memo_narrow)? => {}
 			OP_NAME if lowered.contains_key(&a[0]) => {}
 			OP_DECORATE if lowered.contains_key(&a[0]) => {
 				// Binding/set go to the words variable (once, from the group's first view).
@@ -379,7 +414,7 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 						Some(Ty::Struct(ms)) => {
 							let k = *consts.get(&ix).ok_or("non-constant struct index")? as usize;
 							off = add_c!(off, offset.get(&(cur, k as u32)).copied().unwrap_or(0));
-							cur = ms[k];
+							cur = *ms.get(k).ok_or("struct member index out of bounds")?;
 						}
 						Some(Ty::Arr(e, _)) | Some(Ty::RArr(e)) => {
 							let s = stride.get(&cur).copied().ok_or("array without ArrayStride in a lowered buffer")?;
@@ -419,11 +454,18 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 				let (w, off, cur) = vptr[&a[2]];
 				// Recursive typed load; the outermost value gets a[1].
 				fn load(
-					t: u32, off: u32, res: u32, w: u32, ctx: &mut (
+					t: u32, off: u32, res: u32, w: u32, depth: u32, budget: &mut usize, ctx: &mut (
 						&HashMap<u32, Ty>, &HashMap<u32, u32>, &HashMap<(u32, u32), u32>, &HashMap<u32, u32>,
 						&mut Vec<u32>, &mut dyn FnMut() -> u32, &mut HashMap<u32, u32>, [u32; 6], bool,
 					),
 				) -> Result<(), String> {
+					if depth > MAX_TYPE_DEPTH {
+						return Err("SPIR-V: lowered buffer load nesting depth exceeds limit".into());
+					}
+					if *budget == 0 {
+						return Err("SPIR-V: lowered buffer load exceeds element limit".into());
+					}
+					*budget -= 1;
 					let (ty, consts, offset, stride, _, _, _, ids, has_f16) = (ctx.0, ctx.1, ctx.2, ctx.3, (), (), (), ctx.7, ctx.8);
 					let [u32t, f32t, v2f, pu, glsl, _] = ids;
 					macro_rules! nid {
@@ -485,15 +527,19 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 							}
 						}
 						Some(Ty::Vec(c, n)) => {
+							if !(2..=4).contains(&n) {
+								return Err(format!("SPIR-V: invalid vector width {}", n));
+							}
 							let wdt = match ty.get(&c) {
 								Some(Ty::Int(w, _)) | Some(Ty::Float(w)) => *w / 8,
 								_ => 4,
 							};
-							let mut parts = Vec::new();
+							let mut parts = Vec::with_capacity(n as usize);
 							for k in 0..n {
-								let o2 = if k == 0 { off } else { let c2 = cst!(k * wdt); let r = nid!(); emit!(OP_IADD, &[u32t, r, off, c2]); r };
+								let delta = k.checked_mul(wdt).ok_or("vector offset overflow")?;
+								let o2 = if k == 0 { off } else { let c2 = cst!(delta); let r = nid!(); emit!(OP_IADD, &[u32t, r, off, c2]); r };
 								let r = nid!();
-								load(c, o2, r, w, ctx)?;
+								load(c, o2, r, w, depth + 1, budget, ctx)?;
 								parts.push(r);
 							}
 							let mut ops = vec![t, res];
@@ -501,15 +547,19 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 							ctx.4.extend(inst(OP_COMPOSITE_CONSTRUCT, &ops));
 						}
 						Some(Ty::Mat(col, ncols)) => {
+							if !(2..=4).contains(&ncols) {
+								return Err(format!("SPIR-V: invalid matrix column count {}", ncols));
+							}
 							let csz = match ty.get(&col) {
 								Some(Ty::Vec(c, n)) => match ty.get(c) { Some(Ty::Int(w, _)) | Some(Ty::Float(w)) => (w / 8) * if *n == 3 { 4 } else { *n }, _ => 16 },
 								_ => 16,
 							};
-							let mut parts = Vec::new();
+							let mut parts = Vec::with_capacity(ncols as usize);
 							for k in 0..ncols {
-								let o2 = if k == 0 { off } else { let c2 = cst!(k * csz); let r = nid!(); emit!(OP_IADD, &[u32t, r, off, c2]); r };
+								let delta = k.checked_mul(csz).ok_or("matrix offset overflow")?;
+								let o2 = if k == 0 { off } else { let c2 = cst!(delta); let r = nid!(); emit!(OP_IADD, &[u32t, r, off, c2]); r };
 								let r = nid!();
-								load(col, o2, r, w, ctx)?;
+								load(col, o2, r, w, depth + 1, budget, ctx)?;
 								parts.push(r);
 							}
 							let mut ops = vec![t, res];
@@ -519,11 +569,15 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 						Some(Ty::Arr(e, len)) => {
 							let s = *stride.get(&t).ok_or("array without ArrayStride")?;
 							let n = *consts.get(&len).ok_or("array length")?;
-							let mut parts = Vec::new();
+							if n as usize > *budget {
+								return Err("SPIR-V: lowered buffer load array exceeds element limit".into());
+							}
+							let mut parts = Vec::with_capacity(n as usize);
 							for k in 0..n {
-								let o2 = if k == 0 { off } else { let c2 = cst!(k * s); let r = nid!(); emit!(OP_IADD, &[u32t, r, off, c2]); r };
+								let delta = k.checked_mul(s).ok_or("array offset overflow")?;
+								let o2 = if k == 0 { off } else { let c2 = cst!(delta); let r = nid!(); emit!(OP_IADD, &[u32t, r, off, c2]); r };
 								let r = nid!();
-								load(e, o2, r, w, ctx)?;
+								load(e, o2, r, w, depth + 1, budget, ctx)?;
 								parts.push(r);
 							}
 							let mut ops = vec![t, res];
@@ -531,12 +585,15 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 							ctx.4.extend(inst(OP_COMPOSITE_CONSTRUCT, &ops));
 						}
 						Some(Ty::Struct(ms)) => {
-							let mut parts = Vec::new();
+							if ms.len() > *budget {
+								return Err("SPIR-V: lowered buffer load struct exceeds element limit".into());
+							}
+							let mut parts = Vec::with_capacity(ms.len());
 							for (k, &m) in ms.iter().enumerate() {
 								let d = offset.get(&(t, k as u32)).copied().unwrap_or(0);
 								let o2 = if d == 0 { off } else { let c2 = cst!(d); let r = nid!(); emit!(OP_IADD, &[u32t, r, off, c2]); r };
 								let r = nid!();
-								load(m, o2, r, w, ctx)?;
+								load(m, o2, r, w, depth + 1, budget, ctx)?;
 								parts.push(r);
 							}
 							let mut ops = vec![t, res];
@@ -548,26 +605,47 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 					Ok(())
 				}
 				let atomic = atomic_groups[wvars.iter().position(|&x| x == w).unwrap()] as u32;
+				let mut budget = MAX_EXPANDED_ELEMENTS;
 				let mut ctx = (&ty, &consts, &offset, &stride, &mut body, &mut new_id as &mut dyn FnMut() -> u32, &mut uconst, [u32t, f32t, v2f, pu, glsl_id, atomic], has_f16);
-				load(cur, off, a[1], w, &mut ctx)?;
+				load(cur, off, a[1], w, 0, &mut budget, &mut ctx)?;
 			}
 			OP_STORE if vptr.contains_key(&a[0]) => {
 				let (w, off, cur) = vptr[&a[0]];
 				let atomic = atomic_groups[wvars.iter().position(|&x| x == w).unwrap()];
 				// Flatten the stored value into (scalar type, byte offset, value id).
 				let mut leaves: Vec<(u32, u32, u32)> = Vec::new();
-				let mut stack: Vec<(u32, u32, u32)> = vec![(cur, off, a[1])];
-				while let Some((t, o2, v)) = stack.pop() {
+				let mut stack: Vec<(u32, u32, u32, u32)> = vec![(cur, off, a[1], 0)];
+				let mut budget = MAX_EXPANDED_ELEMENTS;
+				while let Some((t, o2, v, depth)) = stack.pop() {
+					if depth > MAX_TYPE_DEPTH {
+						return Err("SPIR-V: lowered buffer store nesting depth exceeds limit".into());
+					}
+					if budget == 0 {
+						return Err("SPIR-V: lowered buffer store exceeds element limit".into());
+					}
+					budget -= 1;
 					let kids: Vec<(u32, u32)> = match ty.get(&t).cloned() {
 						Some(Ty::Vec(c, n)) => {
+							if !(2..=4).contains(&n) {
+								return Err(format!("SPIR-V: invalid vector width {}", n));
+							}
 							let wd = match ty.get(&c) { Some(Ty::Int(w, _)) | Some(Ty::Float(w)) => *w / 8, _ => 4 };
-							(0..n).map(|k| (c, k * wd)).collect()
+							(0..n).map(|k| Ok((c, k.checked_mul(wd).ok_or("vector offset overflow")?))).collect::<Result<Vec<_>, String>>()?
 						}
 						Some(Ty::Arr(e, len)) => {
 							let s2 = stride.get(&t).copied().ok_or("array without ArrayStride")?;
-							(0..*consts.get(&len).ok_or("array length")?).map(|k| (e, k * s2)).collect()
+							let n = *consts.get(&len).ok_or("array length")?;
+							if n as usize > budget {
+								return Err("SPIR-V: lowered buffer store array exceeds element limit".into());
+							}
+							(0..n).map(|k| Ok((e, k.checked_mul(s2).ok_or("array offset overflow")?))).collect::<Result<Vec<_>, String>>()?
 						}
-						Some(Ty::Struct(ms)) => ms.iter().enumerate().map(|(k, &m)| (m, offset.get(&(t, k as u32)).copied().unwrap_or(0))).collect(),
+						Some(Ty::Struct(ms)) => {
+							if ms.len() > budget {
+								return Err("SPIR-V: lowered buffer store struct exceeds element limit".into());
+							}
+							ms.iter().enumerate().map(|(k, &m)| (m, offset.get(&(t, k as u32)).copied().unwrap_or(0))).collect()
+						}
 						_ => {
 							leaves.push((t, o2, v));
 							continue;
@@ -577,7 +655,7 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 						let e = new_id();
 						body.extend(inst(OP_COMPOSITE_EXTRACT, &[kt, e, v, k as u32]));
 						let o3 = add_c!(o2, d);
-						stack.push((kt, o3, e));
+						stack.push((kt, o3, e, depth + 1));
 					}
 				}
 				let two = uc(2, &mut uconst, &mut new_id);
@@ -634,7 +712,7 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 			OP_ARRAY_LENGTH if vptr.contains_key(&a[2]) => {
 				let (w, _, cur) = vptr[&a[2]];
 				let Some(Ty::Struct(ms)) = ty.get(&cur).cloned() else { return Err("OpArrayLength".into()) };
-				let m = ms[a[3] as usize];
+				let m = *ms.get(a[3] as usize).ok_or("OpArrayLength member out of bounds")?;
 				let s = stride.get(&m).copied().unwrap_or(4);
 				let d = offset.get(&(cur, a[3])).copied().unwrap_or(0);
 				let l = new_id();
@@ -652,6 +730,11 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 				let scalar = match ty.get(&a[0]) { Some(Ty::Vec(c, _)) => *c, _ => a[0] };
 				let Some(Ty::Int(bits, _)) = ty.get(&scalar).cloned() else { unreachable!() };
 				let vec_n = match ty.get(&a[0]) { Some(Ty::Vec(_, n)) => Some(*n), _ => None };
+				if let Some(n) = vec_n {
+					if !(2..=4).contains(&n) {
+						return Err(format!("SPIR-V: invalid vector width {}", n));
+					}
+				}
 				let tc = |v: u32, typed_const: &mut HashMap<(u32, u32), u32>, new_id: &mut dyn FnMut() -> u32| -> u32 { *typed_const.entry((scalar, v)).or_insert_with(|| new_id()) };
 				let mk = |v: u32, body: &mut Vec<u32>, typed_const: &mut HashMap<(u32, u32), u32>, new_id: &mut dyn FnMut() -> u32| -> u32 {
 					let c = tc(v, typed_const, new_id);
@@ -685,7 +768,7 @@ pub fn lower_small_storage(words: Vec<u32>, has_f16: bool) -> Result<Vec<u32>, S
 				// unpack8/pack8, unpack16/pack16: a 32-bit word <-> 4 bytes / 2 halves,
 				// the small components now being 32-bit.
 				let src_t = val_ty.get(&a[2]).copied().unwrap_or(0);
-				let vec_of = |t: u32| match ty.get(&t) { Some(Ty::Vec(c, n)) => match ty.get(c) { Some(Ty::Int(w, sg)) => Some((*c, *n, *w, *sg)), _ => None }, _ => None };
+				let vec_of = |t: u32| match ty.get(&t) { Some(Ty::Vec(c, n)) if (2..=4).contains(n) => match ty.get(c) { Some(Ty::Int(w, sg)) => Some((*c, *n, *w, *sg)), _ => None }, _ => None };
 				if let Some((c, n, w, sg)) = vec_of(a[0]) {
 					let u = new_id();
 					body.extend(inst(OP_BITCAST, &[u32t, u, a[2]]));
