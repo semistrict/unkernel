@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Mon, 28 Dec 2026 05:30:00 +0200
+Subject: [PATCH] kwtcp: the CPU of a server that is one thread waits itself
+
+One idle CPU waits in the host for events of the connections, any of them. For a
+server that is one thread that was another CPU than its own nearly always. Then
+the host woke that one for each request, and that one woke the server's: two
+threads one after the other. And the two CPUs shared what they know of the
+connections, so that the server had to ask the host whether an event was news.
+
+If the last 64 events were for programs of one CPU, only that CPU waits, until
+there is one for another CPU, or until it has not waited for a while though there
+were events. That may be CPU 0 too while it has console input to look for: it
+looks every 5 ms, as it does in a machine of one CPU, and when it has nothing to
+do at all.
+
+While all CPUs are idle the host does not look for events that nobody waits for.
+So who waited while another was chosen wakes that one when it no longer does.
+---
+ arch/wasm/include/asm/irq.h |   5 +-
+ arch/wasm/kernel/irq.c      |   4 +-
+ include/net/kwtcp.h         |   2 +-
+ net/ipv4/kwtcp.c            | 139 +++++++++++++++++++++++++++++-------
+ 4 files changed, 120 insertions(+), 30 deletions(-)
+
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -54,8 +54,9 @@ long long wasm_timer_timeout(void);
+  */
+ void wasm_power_ready(void);
+ /*
+- * Whether @cpu, when it is idle, waits in the host for connections: not CPU 0
+- * while it has to wait for console input, unless there is no other.
++ * Whether @cpu, when it is idle, waits in the host for connections, if they are
++ * not all for one CPU: not CPU 0 while it has to wait for console input, unless
++ * there is no other.
+  */
+ bool kwtcp_may_idle(int cpu);
+ /* Periodic yield to the host event loop (irq.c, traps.c). */
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -362,7 +362,7 @@ bool kwtcp_may_idle(int cpu)
+ 	return cpu || wasm_stdin_gone() || num_online_cpus() == 1;
+ }
+ 
+-/* How late a machine of one CPU sees console input that it does not wait for. */
++/* How late CPU 0 sees console input while it waits for connections. */
+ #define KW_STDIN_POLL_NS	(5 * NSEC_PER_MSEC)
+ 
+ /* CPU 0 has nothing to run: true if it has waited for connections. */
+@@ -370,8 +370,6 @@ static bool kw_idle_tcp(long long timeout)
+ {
+ 	bool input = !wasm_stdin_gone();
+ 
+-	if (!kwtcp_may_idle(0))
+-		return false;
+ 	if (input && (timeout < 0 || timeout > KW_STDIN_POLL_NS))
+ 		timeout = KW_STDIN_POLL_NS;
+ 	if (!kwtcp_idle(timeout))
+diff --git a/include/net/kwtcp.h b/include/net/kwtcp.h
+--- a/include/net/kwtcp.h
++++ b/include/net/kwtcp.h
+@@ -22,7 +22,7 @@ void kwtcp_listening(struct sock *sk);
+ /*
+  * This CPU has nothing to do: wait in the host for events of the connections,
+  * for @timeout ns (-1: any time), or until the CPU has an interrupt. False:
+- * another CPU does so already, or there are none. Interrupts are off.
++ * another CPU does so already, or shall, or there are none. Interrupts are off.
+  */
+ bool kwtcp_idle(long long timeout);
+ /* WASM_IRQ_TCP: kwtcp_idle() has got events, or the host has some and no CPU waits. */
+diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
+--- a/net/ipv4/kwtcp.c
++++ b/net/ipv4/kwtcp.c
+@@ -12,8 +12,9 @@
+  *
+  * The host says when something happens to a connection: that something came,
+  * or that there is room again, once for each time. A CPU waits for these
+- * events when it has nothing to do (kwtcp_idle()), one CPU at a time; while
+- * none does, the host interrupts CPU 0 when there are some. Those that a
++ * events when it has nothing to do (kwtcp_idle()), one CPU at a time: any, but
++ * while all events are for programs of one CPU, that one (kwtcp_chosen). While
++ * none waits, the host interrupts CPU 0 when there are some. Those that a
+  * socket is ready for are kept in its kwtcp.ready until the host has no more
+  * data, or no more room, and no event came meanwhile.
+  *
+@@ -55,6 +56,7 @@ struct kwtcp {
+ 	int handle;		/* what it calls the host's socket */
+ 	atomic_t ready;
+ 	u32 received_in;	/* kwtcp_round, when it last received */
++	int cpu;		/* where a program last waited for it, or -1 */
+ 	struct rcu_head rcu;
+ };
+ 
+@@ -109,6 +111,7 @@ static struct kwtcp *kwtcp_alloc(gfp_t gfp)
+ 	if (!k)
+ 		return NULL;
+ 	k->handle = -1;
++	k->cpu = -1;
+ 	if (xa_alloc_cyclic_bh(&kwtcp_all, &k->id, k, XA_LIMIT(0, INT_MAX),
+ 			       &kwtcp_next_id, gfp) < 0) {
+ 		kfree(k);
+@@ -161,6 +164,78 @@ static void kwtcp_detach(struct sock *sk, bool abort)
+ 	kwtcp_free(k, abort);
+ }
+ 
++/* ---- Who waits for events ---- */
++
++/*
++ * The CPU whose programs all events are for, if there is one: it waits itself,
++ * and no other. If another did, the host would wake that one for an event, and
++ * then this one, and the two would share what they know of the connections. For
++ * a server that is one thread that costs more than the second CPU does for it.
++ * -1: any CPU that is idle.
++ */
++static int kwtcp_chosen = -1;
++/* When a CPU that waited last had events, in jiffies. */
++static unsigned long kwtcp_waited;
++/* The CPU that the last events were for, and how many of them. */
++static int kwtcp_wanted = -1;
++static unsigned int kwtcp_wanted_times;
++
++/* So many in a row, and it is chosen: more than chance makes of two. */
++#define KWTCP_WANTED_TIMES	64
++
++static bool kwtcp_shall_wait(int cpu)
++{
++	int chosen = READ_ONCE(kwtcp_chosen);
++
++	return chosen < 0 ? kwtcp_may_idle(cpu) : cpu == chosen;
++}
++
++/* A CPU that has nothing else to do shall wait from now on. */
++static void kwtcp_wake_waiter(void)
++{
++	int cpu;
++
++	for_each_online_cpu(cpu) {
++		if (kwtcp_shall_wait(cpu) && idle_cpu(cpu)) {
++			kw_irq_raise(cpu, BIT(KW_IPI_KICK));
++			break;
++		}
++	}
++}
++
++static void kwtcp_choose(int cpu)
++{
++	WRITE_ONCE(kwtcp_wanted, -1);
++	WRITE_ONCE(kwtcp_chosen, cpu);
++	kwtcp_wake_waiter();
++}
++
++/*
++ * There is an event that a program of @cpu waited for (-1: nobody has yet).
++ * Other CPUs may say so of others now: what comes of that is a choice that is
++ * not the best.
++ */
++static void kwtcp_event_for(int cpu)
++{
++	int chosen = READ_ONCE(kwtcp_chosen);
++	unsigned int times = 1;
++
++	if (cpu < 0 || cpu == chosen)
++		return;
++	if (chosen >= 0) {
++		kwtcp_choose(-1);
++		return;
++	}
++	if (READ_ONCE(kwtcp_wanted) == cpu)
++		times += READ_ONCE(kwtcp_wanted_times);
++	if (times >= KWTCP_WANTED_TIMES) {
++		kwtcp_choose(cpu);
++		return;
++	}
++	WRITE_ONCE(kwtcp_wanted, cpu);
++	WRITE_ONCE(kwtcp_wanted_times, times);
++}
++
+ /* ---- What it is ready for ---- */
+ 
+ /* Set @bits. What they were before. */
+@@ -344,6 +419,8 @@ static void kwtcp_event(const struct wasm_tcp_event *event, u32 round)
+ 		/* Or else kwtcp_release_cb() does it. */
+ 		if (!sock_owned_by_user(sk))
+ 			kwtcp_update(sk, k);
++		if (what & (WASM_TCP_READABLE | (~before & WASM_TCP_WRITABLE)))
++			kwtcp_event_for(READ_ONCE(k->cpu));
+ 		if (what & WASM_TCP_READABLE)
+ 			sk->sk_data_ready(sk);
+ 		if (what & ~before & WASM_TCP_WRITABLE)
+@@ -387,6 +464,7 @@ static ssize_t kwtcp_receive(struct sock *sk, struct kwtcp *k,
+ 	/* A round that begins later sees that this is gone. */
+ 	smp_mb();
+ 	WRITE_ONCE(k->received_in, READ_ONCE(kwtcp_round));
++	WRITE_ONCE(k->cpu, raw_smp_processor_id());
+ 	if (n > 0) {
+ 		if (flags & MSG_PEEK)
+ 			;
+@@ -511,6 +589,7 @@ static ssize_t kwtcp_send(struct sock *sk, struct kwtcp *k, struct msghdr *msg)
+ 	if (n < (ssize_t)len) {
+ 		iov_iter_revert(&msg->msg_iter, len - max_t(ssize_t, n, 0));
+ 		if (n >= 0 || n == -EAGAIN) {
++			WRITE_ONCE(k->cpu, raw_smp_processor_id());
+ 			kwtcp_clear_ready(k, seen, WASM_TCP_WRITABLE);
+ 		} else {
+ 			local_bh_disable();
+@@ -750,6 +829,7 @@ bool kwtcp_connect(struct sock *sk, int *err)
+ 		*err = -ENOBUFS;
+ 		return true;
+ 	}
++	k->cpu = raw_smp_processor_id();
+ 	kwtcp_attach(sk, k);
+ 	*err = wasm_tcp_connect(k->id, inet->inet_daddr, ntohs(inet->inet_dport));
+ 	if (*err < 0) {
+@@ -947,26 +1027,24 @@ void kwtcp_listening(struct sock *sk)
+ void kwtcp_accepted(struct socket *newsock, struct sock *newsk)
+ {
+ 	if (static_branch_unlikely(&kwtcp_on) &&
+-	    newsk->sk_prot == &kwtcp_prot)
++	    newsk->sk_prot == &kwtcp_prot) {
+ 		WRITE_ONCE(newsock->ops, &kwtcp_ops);
++		kwtcp_event_for(raw_smp_processor_id());
++	}
+ }
+ 
+ /* ---- Events ---- */
+ 
+ /*
+  * Have the host wait for events, for this CPU, which does not leave the idle
+- * loop or its bottom half meanwhile. False: another CPU does, or there is
+- * nothing to wait for. (But the host may have some for a connection that is
+- * gone, and interrupts until it could tell them.)
++ * loop or its bottom half meanwhile. False: another CPU does.
+  */
+ static bool kwtcp_wait_events(struct kwtcp_cpu *cpu, long long timeout)
+ {
+ 	int id = smp_processor_id();
+ 	int n;
+ 
+-	if (!static_branch_unlikely(&kwtcp_on) ||
+-	    (timeout && !kwtcp_num_ports && xa_empty(&kwtcp_all)) ||
+-	    cpu->count || READ_ONCE(kwtcp_waiter) >= 0 ||
++	if (cpu->count || READ_ONCE(kwtcp_waiter) >= 0 ||
+ 	    cmpxchg(&kwtcp_waiter, -1, id) >= 0)
+ 		return false;
+ 	cpu->round = kwtcp_round + 1;
+@@ -979,27 +1057,26 @@ static bool kwtcp_wait_events(struct kwtcp_cpu *cpu, long long timeout)
+ 	return true;
+ }
+ 
+-/* A CPU that has nothing else to do shall wait from now on. */
+-static void kwtcp_wake_waiter(void)
+-{
+-	int cpu;
+-
+-	for_each_online_cpu(cpu) {
+-		if (idle_cpu(cpu) && kwtcp_may_idle(cpu)) {
+-			kw_irq_raise(cpu, BIT(KW_IPI_KICK));
+-			break;
+-		}
+-	}
+-}
+-
+ /* What kwtcp_idle() has got, or what the host has now. */
+ static void kwtcp_cpu_work(struct work_struct *work)
+ {
+ 	struct kwtcp_cpu *cpu = container_of(work, struct kwtcp_cpu, work);
+ 	unsigned int i;
+ 
+-	if (!cpu->count && kwtcp_wait_events(cpu, 0))
+-		kwtcp_wake_waiter();
++	/*
++	 * Also if there are no connections: the host may have some for one that
++	 * is gone, and interrupts until it could tell them.
++	 */
++	if (cpu->count) {
++		WRITE_ONCE(kwtcp_waited, jiffies);
++	} else if (kwtcp_wait_events(cpu, 0)) {
++		/* Nobody waited. Has the one that is chosen other things to do? */
++		if (READ_ONCE(kwtcp_chosen) >= 0 &&
++		    time_after(jiffies, READ_ONCE(kwtcp_waited) + 1))
++			kwtcp_choose(-1);
++		else
++			kwtcp_wake_waiter();
++	}
+ 	for (i = 0; i < cpu->count; i++) {
+ 		const struct wasm_tcp_event *event = &cpu->events[i];
+ 		u32 port = event->id & ~WASM_TCP_PORT;
+@@ -1022,6 +1099,20 @@ bool kwtcp_idle(long long timeout)
+ {
+ 	struct kwtcp_cpu *cpu = this_cpu_ptr(&kwtcp_cpus);
+ 
++	if (!static_branch_unlikely(&kwtcp_on) ||
++	    (!kwtcp_num_ports && xa_empty(&kwtcp_all)))
++		return false;
++	if (!kwtcp_shall_wait(smp_processor_id())) {
++		/*
++		 * The one that is chosen sleeps, if this CPU still waited when
++		 * it would have. While all are idle, the host does not look for
++		 * events that nobody waits for.
++		 */
++		if (READ_ONCE(kwtcp_chosen) >= 0 &&
++		    READ_ONCE(kwtcp_waiter) < 0)
++			kwtcp_wake_waiter();
++		return false;
++	}
+ 	if (!kwtcp_wait_events(cpu, timeout))
+ 		return false;
+ 	/* Not here: the idle loop is not in an interrupt yet. */

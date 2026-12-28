@@ -131,3 +131,4 @@ wasm-unikernel-shared-memory-has-folios-of-up-to-2-M.patch
 wasm-unikernel-no-fork-by-a-process-of-the-host-nor-.patch
 workqueue-a-worker-can-be-moved-before-it-has-first-.patch
 wasm-unikernel-every-program-from-a-file-has-an-addr.patch
+kwtcp-the-CPU-of-a-server-that-is-one-thread-waits-.patch
