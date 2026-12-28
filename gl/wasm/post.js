@@ -38,6 +38,7 @@ Module['virgl'] = (() => {
     if (r < 0) throw new Error(`${what}: error ${-r}`);
     return r;
   };
+  const MAX_HEAP_RESERVE = 128 << 20; // 128 MiB hard cap against 32-bit wrap / OOM
   const v = {
     OK: 0,
     PARKED: 1,
@@ -61,11 +62,14 @@ Module['virgl'] = (() => {
     open: (flags = 0) => check(_kw_virgl_open(flags), 'kw_virgl_open'),
     close: (client) => _kw_virgl_close(client),
     feed(client, bytes) {
+      if (!(bytes instanceof Uint8Array) || bytes.length > MAX_HEAP_RESERVE)
+        throw new RangeError(`virgl feed: invalid size ${bytes?.length}`);
       if (bytes.length > scratchSize) {
         if (scratch) _free(scratch);
-        scratchSize = Math.max(bytes.length, 65536);
-        scratch = _malloc(scratchSize);
+        const next = Math.max(bytes.length, 65536);
+        scratch = _malloc(next);
         if (!scratch) { scratchSize = 0; throw new Error('out of memory'); }
+        scratchSize = next;
       }
       HEAPU8.set(bytes, scratch);
       return _kw_virgl_feed(client, scratch, bytes.length);
@@ -98,7 +102,9 @@ Module['virgl'] = (() => {
       // transfer's packed data (a Uint8Array; for TRANSFER_FROM_HOST_3D
       // filled on return): 0, or the virtio-gpu response type of the error.
       command(cmd, data) {
+        if (!(cmd instanceof Uint8Array) || cmd.length > MAX_HEAP_RESERVE) return 0x1205; // ERR_INVALID_PARAMETER
         const n = data ? data.length : 0;
+        if (n > MAX_HEAP_RESERVE) return 0x1205;
         const inHeap = n && data.buffer === HEAPU8.buffer && data.byteOffset === gbuf;
         if (!inHeap) heapReserve(n);
         const c = _malloc(cmd.length);
@@ -144,6 +150,8 @@ Module['virgl'] = (() => {
       present: (res, x, y, w, h) => _kw_vgpu_present(res, x, y, w, h),
       // Read (x, y, w, h) back, rows from the top: a Uint8Array, or null.
       read(res, x, y, w, h, bpp = 4) {
+        if (!Number.isInteger(w) || !Number.isInteger(h) || !Number.isInteger(bpp) || w <= 0 || h <= 0 || bpp <= 0 || bpp > 16)
+          throw new RangeError(`virgl read: invalid dimensions ${w}x${h}x${bpp}`);
         const n = w * h * bpp;
         heapReserve(n);
         return _kw_vgpu_read(res, x, y, w, h, bpp, gbuf) < 0 ? null : HEAPU8.slice(gbuf, gbuf + n);
@@ -152,11 +160,19 @@ Module['virgl'] = (() => {
   };
   let gbuf = 0, gbufSize = 0;
   function heapReserve(n) {
+    if (!Number.isInteger(n) || n < 0 || n > MAX_HEAP_RESERVE)
+      throw new RangeError(`virgl heapReserve: invalid size ${n}`);
     if (n <= gbufSize) return;
     if (gbuf) _free(gbuf);
-    gbufSize = Math.max(n, 1 << 20);
-    gbuf = _malloc(gbufSize);
-    if (!gbuf) { gbufSize = 0; throw new Error('out of memory'); }
+    const next = Math.max(n, 1 << 20);
+    gbuf = _malloc(next);
+    if (!gbuf || gbuf + next > HEAPU8.byteLength) {
+      if (gbuf) _free(gbuf);
+      gbuf = 0;
+      gbufSize = 0;
+      throw new Error('out of memory');
+    }
+    gbufSize = next;
   }
 
   v.Renderer = class {

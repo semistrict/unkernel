@@ -52,6 +52,8 @@
 
 #define KW_MAX_CLIENTS 64
 #define KW_MAX_COMMAND (256u << 20) // bytes; a longer command breaks the stream
+#define KW_MAX_INLINE_TRANSFER (128u << 20) // bytes; cap inline PUT2/GET2 & vgpu transfers
+#define KW_MAX_BUFFER (256u << 20) // bytes; cap per-client in/out buffers
 
 struct kw_bytes {
 	uint8_t *data;
@@ -89,16 +91,17 @@ static void stat_time(int count, int ms, double since)
 
 static int bytes_reserve(struct kw_bytes *b, uint32_t more)
 {
-	uint32_t need = b->len + more, cap;
+	uint64_t need = (uint64_t)b->len + more;
+	uint32_t cap;
 	uint8_t *p;
 
-	if (need < b->len)
+	if (need > KW_MAX_BUFFER)
 		return -ENOMEM;
 	if (need <= b->cap)
 		return 0;
 	cap = b->cap ? b->cap : 4096;
-	while (cap < need)
-		cap = cap > UINT32_MAX / 2 ? need : cap * 2;
+	while ((uint64_t)cap < need)
+		cap = cap > KW_MAX_BUFFER / 2 ? (uint32_t)need : cap * 2;
 	p = realloc(b->data, cap);
 	if (!p)
 		return -ENOMEM;
@@ -237,27 +240,39 @@ static int64_t command_size(const uint32_t *hdr, uint32_t avail)
 // data_size bytes at offset, of which *avail are in the backing. The native
 // server does not bound data_size by the backing either (Mesa asks for whole
 // strides past the end of a resource's last row); vtest-bridge clamps the
-// same way.
+// same way. Sizes and word-rounding are checked in uint64_t against both
+// the resource backing and KW_MAX_INLINE_TRANSFER to prevent 32-bit wrap.
 static uint8_t *inline_range(struct kw_client *c, const uint32_t *hdr, uint32_t size,
 		uint32_t *len, uint32_t *avail)
 {
 	const uint32_t *a = hdr + VTEST_CMD_DATA_START;
 	struct iovec *iov;
-	uint32_t n, off;
+	uint64_t n, off, padded, max_n, rem;
 
 	if (size < 8 + 4 * VCMD_TRANSFER2_HDR_SIZE)
 		return NULL;
 	n = a[VCMD_TRANSFER2_DATA_SIZE];
 	off = a[VCMD_TRANSFER2_OFFSET];
+	padded = (n + 3u) & ~UINT64_C(3);
 	iov = vtest_resource_backing(c->context, a[VCMD_TRANSFER2_RES_HANDLE]);
-	if (!iov || off > iov->iov_len) {
-		fprintf(stderr, "kw_virgl: %s of resource %u: offset %u is outside its backing (%zu bytes)\n",
+	if (!iov || off > (uint64_t)iov->iov_len) {
+		fprintf(stderr, "kw_virgl: %s of resource %u: offset %llu is outside its backing (%zu bytes)\n",
 			hdr[VTEST_CMD_ID] == VCMD_TRANSFER_PUT2 ? "TRANSFER_PUT2" : "TRANSFER_GET2",
-			a[VCMD_TRANSFER2_RES_HANDLE], off, iov ? iov->iov_len : 0);
+			a[VCMD_TRANSFER2_RES_HANDLE], (unsigned long long)off, iov ? iov->iov_len : 0);
 		return NULL;
 	}
-	*len = n;
-	*avail = n < iov->iov_len - off ? n : iov->iov_len - off;
+	max_n = (uint64_t)iov->iov_len + (1u << 20);
+	if (max_n > KW_MAX_INLINE_TRANSFER)
+		max_n = KW_MAX_INLINE_TRANSFER;
+	if (n > max_n || padded > KW_MAX_INLINE_TRANSFER) {
+		fprintf(stderr, "kw_virgl: %s of resource %u: data_size %llu exceeds limit (%llu)\n",
+			hdr[VTEST_CMD_ID] == VCMD_TRANSFER_PUT2 ? "TRANSFER_PUT2" : "TRANSFER_GET2",
+			a[VCMD_TRANSFER2_RES_HANDLE], (unsigned long long)n, (unsigned long long)max_n);
+		return NULL;
+	}
+	rem = (uint64_t)iov->iov_len - off;
+	*len = (uint32_t)n;
+	*avail = (uint32_t)(n < rem ? n : rem);
 	return (uint8_t *)iov->iov_base + off;
 }
 
@@ -278,19 +293,28 @@ static int inline_put2(struct kw_client *c, const uint32_t *hdr, uint32_t size)
 static int inline_get2_reply(int id, struct kw_client *c, const uint32_t *hdr, uint32_t size)
 {
 	uint32_t n, avail, reply[2];
+	uint64_t words, padded, total;
 	uint8_t *p = inline_range(c, hdr, size, &n, &avail), *q;
 
+	(void)id;
 	if (!p)
 		return -EINVAL;
-	reply[VTEST_CMD_LEN] = (n + 3) / 4;
-	reply[VTEST_CMD_ID] = VCMD_TRANSFER_GET2;
-	if (vtest_block_write(id, reply, sizeof(reply)) < 0 ||
-	    bytes_reserve(&c->out, 4 * reply[VTEST_CMD_LEN]))
+	words = ((uint64_t)n + 3u) / 4u;
+	padded = words * 4u;
+	total = sizeof(reply) + padded;
+	if (padded > KW_MAX_INLINE_TRANSFER || (uint64_t)avail > padded ||
+	    words > UINT32_MAX || total > KW_MAX_BUFFER)
+		return -EINVAL;
+	if (bytes_reserve(&c->out, (uint32_t)total))
 		return -ENOMEM;
+	reply[VTEST_CMD_LEN] = (uint32_t)words;
+	reply[VTEST_CMD_ID] = VCMD_TRANSFER_GET2;
 	q = c->out.data + c->out.len;
+	memcpy(q, reply, sizeof(reply));
+	q += sizeof(reply);
 	memcpy(q, p, avail);
-	memset(q + avail, 0, 4 * reply[VTEST_CMD_LEN] - avail);
-	c->out.len += 4 * reply[VTEST_CMD_LEN];
+	memset(q + avail, 0, (size_t)(padded - avail));
+	c->out.len += (uint32_t)total;
 	return 0;
 }
 
@@ -843,6 +867,8 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_command(const uint8_t *cmd, uint32_t len, uint8
 		uint32_t res;
 
 		NEED(24 + 8 + 16);
+		if (data_len > KW_MAX_INLINE_TRANSFER || (data_len && !data))
+			return VGPU_ERR_INVALID_PARAMETER;
 		memcpy(&box, a, sizeof(box));
 		res = rd32(a + 32);
 		if (hdr.type == VGPU_TRANSFER_TO_HOST_3D) {
@@ -1073,11 +1099,18 @@ EMSCRIPTEN_KEEPALIVE int kw_vgpu_present(uint32_t res, uint32_t x, uint32_t y, u
 EMSCRIPTEN_KEEPALIVE int kw_vgpu_read(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
 		uint32_t bpp, uint8_t *out)
 {
+	uint64_t stride64 = (uint64_t)w * bpp;
+	uint64_t total64 = stride64 * h;
 	struct virgl_box box = { x, y, 0, w, h, 1 };
-	struct iovec iov = { out, (size_t)w * h * bpp };
+	struct iovec iov;
 
 	if (!initialized)
 		return -ENODEV;
+	if (!w || !h || !bpp || bpp > 16 || !out ||
+	    stride64 > UINT32_MAX || total64 > KW_MAX_INLINE_TRANSFER)
+		return -EINVAL;
+	iov.iov_base = out;
+	iov.iov_len = (size_t)total64;
 	vgpu_make_current();
-	return virgl_renderer_transfer_read_iov(res, 0, 0, w * bpp, w * h * bpp, &box, 0, &iov, 1) ? -EIO : 0;
+	return virgl_renderer_transfer_read_iov(res, 0, 0, (uint32_t)stride64, (uint32_t)total64, &box, 0, &iov, 1) ? -EIO : 0;
 }

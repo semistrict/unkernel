@@ -15,8 +15,25 @@
 //   node --test test/gl-gpu.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GpuRenderer, VIRGL_CAPSETS, VirglGpuBackend, type GpuLink, type GpuRendererCore, type GpuRequest } from "../js/core/gl-gpu.ts";
-import { GPU_CMD, GPU_RESP, type GpuBackendContext } from "../js/core/virtio-gpu.ts";
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+import {
+	GPU_MAX_CONTEXTS_3D,
+	GPU_MAX_QUEUE_LEN,
+	GPU_MAX_RESOURCES_3D,
+	GPU_MAX_TRANSFER_BYTES,
+	GpuRenderer,
+	VIRGL_CAPSETS,
+	VirglGpuBackend,
+	type GpuLink,
+	type GpuRendererCore,
+	type GpuRequest,
+} from "../js/core/gl-gpu.ts";
+import { Deframer, frame as muxFrame, GL_MAX_CLIENTS, GL_MAX_FRAME_BYTES, GL_MAX_QUEUED_MESSAGES, MUX, StreamHost, type VtestRenderer } from "../js/core/gl-stream.ts";
+import { GPU_CMD, GPU_RESP, GPU_MAX_BACKING_BYTES, GPU_MAX_HOST_BYTES, GPU_MAX_RESOURCES, VirtioGpu, type GpuBackendContext } from "../js/core/virtio-gpu.ts";
+import type { Virtqueue } from "../js/core/virtio.ts";
 
 function fakeLink() {
 	const sent: GpuRequest[] = [];
@@ -327,4 +344,215 @@ test("video(): a frame drawn into a resource's texture with the context's state 
 	throws = Object.assign(new TypeError("Overload resolution failed."), { name: "TypeError" });
 	assert.match(r.video(5, frame, 64, 48)!, /texSubImage2D: TypeError/);
 	assert.deepEqual(state, before);
+});
+
+const respCode = (r: Uint8Array | null) => (r ? new DataView(r.buffer, r.byteOffset).getUint32(0, true) : 0);
+
+test("security #20428: VirglGpuBackend rejects out-of-bounds/wrapping 3D transfers and bad levels", async () => {
+	const formats = new Uint32Array(512);
+	formats[2] = 1 | (1 << 8) | (4 << 16); // B8G8R8X8: 1x1x4
+	const sent: GpuRequest[] = [];
+	const link: GpuLink = {
+		init: Promise.resolve({ capsets: [], formats }),
+		start() {},
+		call(req) {
+			sent.push(req);
+			return { code: 0 };
+		},
+		post(req) {
+			sent.push(req);
+		},
+		reset() {},
+	};
+	const b = new VirglGpuBackend(link);
+	await link.init;
+
+	// Create 64x64 2D texture with last_level = 0 (only level 0 valid)
+	assert.equal(respCode(await b.command(create3d(1), ctx)), GPU_RESP.OK_NODATA);
+	// Out-of-bounds box width (65 > 64) rejected
+	assert.equal(respCode(await b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 0, [0, 0, 0, 65, 1, 1, 0, 0, 1, 0, 0, 0]), ctx)), GPU_RESP.ERR_INVALID_PARAMETER);
+	// Huge level (wraps bit shift in JS if unchecked) rejected
+	assert.equal(respCode(await b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 0, [0, 0, 0, 1, 1, 1, 0, 0, 1, 32, 0, 0]), ctx)), GPU_RESP.ERR_INVALID_PARAMETER);
+	// 32-bit length wrap attempt (w=65536, h=16384, d=1 -> 4 GiB) rejected
+	assert.equal(respCode(await b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 0, [0, 0, 0, 65536, 16384, 1, 0, 0, 1, 0, 0, 0]), ctx)), GPU_RESP.ERR_INVALID_PARAMETER);
+	// Valid box succeeds
+	assert.equal(respCode(await b.command(cmd(GPU_CMD.TRANSFER_TO_HOST_3D, 0, [0, 0, 0, 4, 4, 1, 0, 0, 1, 0, 0, 0]), ctx)), GPU_RESP.OK_NODATA);
+	// Buffer transfer past buffer width rejected
+	assert.equal(respCode(await b.command(cmd(GPU_CMD.RESOURCE_CREATE_3D, 0, [2, 0, 0, 0, 256, 1, 1, 1, 0, 0, 0]), ctx)), GPU_RESP.OK_NODATA);
+	assert.equal(respCode(await b.command(cmd(GPU_CMD.TRANSFER_FROM_HOST_3D, 0, [128, 0, 0, 256, 1, 1, 0, 0, 2, 0, 0, 0]), ctx)), GPU_RESP.ERR_INVALID_PARAMETER);
+	// Huge 3D resource rejected at create time
+	assert.equal(respCode(await b.command(cmd(GPU_CMD.RESOURCE_CREATE_3D, 0, [3, 2, 2, 0, 16384, 16384, 1, 1, 0, 0, 0]), ctx)), GPU_RESP.ERR_OUT_OF_MEMORY);
+});
+
+test("security #20428: gl/wasm/post.js heapReserve rejects negative, non-integer, and wrapping sizes", () => {
+	const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+	const src = readFileSync(join(root, "gl/wasm/post.js"), "utf8");
+	const heap = new Uint8Array(4 << 20);
+	let nextPtr = 4096;
+	const sandbox: Record<string, unknown> = {
+		Module: {},
+		HEAPU8: heap,
+		HEAPU32: new Uint32Array(heap.buffer),
+		GL: { registerContext: () => 1, textures: {} },
+		_malloc: (n: number) => {
+			if (n <= 0 || nextPtr + n > heap.byteLength) return 0;
+			const p = nextPtr;
+			nextPtr += n;
+			return p;
+		},
+		_free: () => {},
+		_kw_virgl_init: () => 0,
+		_kw_virgl_open: () => 1,
+		_kw_virgl_close: () => {},
+		_kw_virgl_feed: () => 0,
+		_kw_virgl_reply_len: () => 0,
+		_kw_virgl_reply_ptr: () => 0,
+		_kw_virgl_consume: () => {},
+		_kw_virgl_poll: () => 0,
+		_kw_virgl_state: () => 0,
+		_kw_virgl_stats: () => 0,
+		_kw_vgpu_command: () => 0,
+		_kw_vgpu_capset: () => 0,
+		_kw_vgpu_format: () => 0,
+		_kw_vgpu_fence: () => 0,
+		_kw_vgpu_fences_done: () => 0,
+		_kw_vgpu_gl_errors: () => 0,
+		_kw_vgpu_info: () => -1,
+		_kw_vgpu_blit: () => 0,
+		_kw_vgpu_present: () => 0,
+		_kw_vgpu_read: () => 0,
+	};
+	vm.runInNewContext(src, sandbox);
+	const virgl = (sandbox.Module as { virgl: any }).virgl;
+	assert.throws(() => virgl.gpu.buffer(-1), { name: "RangeError", message: /invalid size/ });
+	assert.throws(() => virgl.gpu.buffer(1.5), { name: "RangeError", message: /invalid size/ });
+	assert.throws(() => virgl.gpu.buffer(0x100000000), { name: "RangeError", message: /invalid size/ });
+	assert.throws(() => virgl.gpu.buffer((128 << 20) + 1), { name: "RangeError", message: /invalid size/ });
+	assert.throws(() => virgl.gpu.read(1, 0, 0, 65536, 65536, 4), { name: "RangeError", message: /invalid size/ });
+	const ok = virgl.gpu.buffer(1024);
+	assert.equal(ok.byteLength, 1024);
+});
+
+test("security #20154/#20176: gl-gpu resource, context, and pending queue caps", async () => {
+	// Resource and context caps on VirglGpuBackend
+	const { b } = await backend();
+	for (let i = 1; i <= GPU_MAX_CONTEXTS_3D; i++) {
+		assert.equal(respCode(await b.command(cmd(GPU_CMD.CTX_CREATE, i), ctx)), GPU_RESP.OK_NODATA);
+	}
+	assert.equal(respCode(await b.command(cmd(GPU_CMD.CTX_CREATE, GPU_MAX_CONTEXTS_3D + 1), ctx)), GPU_RESP.ERR_OUT_OF_MEMORY);
+
+	for (let i = 1; i <= GPU_MAX_RESOURCES_3D; i++) {
+		assert.equal(respCode(await b.command(cmd(GPU_CMD.RESOURCE_CREATE_3D, 0, [i, 0, 0, 0, 16, 1, 1, 1, 0, 0, 0]), ctx)), GPU_RESP.OK_NODATA);
+	}
+	assert.equal(respCode(await b.command(cmd(GPU_CMD.RESOURCE_CREATE_3D, 0, [GPU_MAX_RESOURCES_3D + 1, 0, 0, 0, 16, 1, 1, 1, 0, 0, 0]), ctx)), GPU_RESP.ERR_OUT_OF_MEMORY);
+
+	// GpuRenderer pending queue cap while loading
+	const r = new GpuRenderer(() => new Promise(() => {}));
+	for (let i = 0; i < GPU_MAX_QUEUE_LEN; i++) r.post({ cmd: cmd(GPU_CMD.CTX_CREATE, i + 1) });
+	const overflow = await r.call({ cmd: cmd(GPU_CMD.CTX_CREATE, GPU_MAX_QUEUE_LEN + 2) });
+	assert.equal(overflow.code, GPU_RESP.ERR_OUT_OF_MEMORY);
+	assert.throws(() => r.buffer(GPU_MAX_TRANSFER_BYTES + 1), RangeError);
+});
+
+test("security #20154/#20176: StreamHost and Deframer cap frame size, clients, and outbound reply queue", async () => {
+	const d = new Deframer();
+	const hdr = new Uint8Array(4);
+	new DataView(hdr.buffer).setUint32(0, GL_MAX_FRAME_BYTES + 1, true);
+	d.push(hdr);
+	assert.throws(() => d.next(), /stream frame/);
+
+	// Client count cap + stalled outbound reply queue cap
+	const opened: number[] = [];
+	const renderer: VtestRenderer = {
+		init: async () => "fake",
+		open: (id) => void opened.push(id),
+		feed: (id) => {
+			// Emit many replies to trigger outbound queue cap on a stalled writable
+			for (let i = 0; i <= GL_MAX_QUEUED_MESSAGES; i++) renderer.onreply(id, new Uint8Array(64));
+		},
+		close() {},
+		onreply() {},
+		onclose() {},
+	};
+	const host = new StreamHost(renderer);
+	let ctl!: ReadableStreamDefaultController<Uint8Array>;
+	const readable = new ReadableStream<Uint8Array>({ start: (c) => void (ctl = c) });
+	const written: Uint8Array[] = [];
+	const writable = new WritableStream<Uint8Array>({ write: (b) => void written.push(b) });
+	const done = host.serve(readable, writable);
+	for (let i = 1; i <= GL_MAX_CLIENTS + 5; i++) ctl.enqueue(muxFrame(MUX.OPEN, i));
+	ctl.close();
+	await done;
+	assert.equal(opened.length, GL_MAX_CLIENTS, "clients above GL_MAX_CLIENTS must not be opened");
+
+	// Stalled outbound reply queue aborts serve()
+	let ctl2!: ReadableStreamDefaultController<Uint8Array>;
+	const r2 = new ReadableStream<Uint8Array>({ start: (c) => void (ctl2 = c) });
+	const w2 = new WritableStream<Uint8Array>({ write: () => new Promise(() => {}) });
+	const p2 = host.serve(r2, w2);
+	ctl2.enqueue(muxFrame(MUX.OPEN, 1));
+	ctl2.enqueue(muxFrame(MUX.DATA, 1, new Uint8Array([1, 2, 3, 4])));
+	await assert.rejects(p2, /reply queue limit/);
+});
+
+test("security #20154/#20176: VirtioGpu caps 2D resource count, host scanout bytes, and backing memory", () => {
+	const mem = new WebAssembly.Memory({ initial: 256 }); // 16 MiB
+	const gpu = new VirtioGpu({
+		memory: () => mem,
+		display: { wantedSize: () => ({ width: 640, height: 480 }), setScanout() {} },
+	});
+	const send2d = (req: Uint8Array): number => {
+		let reply: Uint8Array = new Uint8Array(24);
+		let popped = false;
+		const q = {
+			index: 0,
+			pop: () => (popped ? null : ((popped = true), {})),
+			read: () => req,
+			write: (_c: unknown, out: Uint8Array) => ((reply = out), out.length),
+			push() {},
+		} as unknown as Virtqueue;
+		gpu.notify(q);
+		return new DataView(reply.buffer, reply.byteOffset).getUint32(0, true);
+	};
+
+	// Oversized single 2D resource (> GPU_MAX_HOST_BYTES = 256 MiB: 16384x16384x4 = 1 GiB) rejected
+	assert.equal(send2d(cmd(GPU_CMD.RESOURCE_CREATE_2D, 0, [1, 2, 16384, 16384])), GPU_RESP.ERR_OUT_OF_MEMORY);
+
+	// Cumulative host scanout memory cap (5 x 4096x4096x4 = 320 MiB > 256 MiB)
+	const perImg = 4096 * 4096 * 4; // 64 MiB
+	const maxImgs = Math.floor(GPU_MAX_HOST_BYTES / perImg);
+	for (let i = 1; i <= maxImgs; i++) {
+		assert.equal(send2d(cmd(GPU_CMD.RESOURCE_CREATE_2D, 0, [i, 2, 4096, 4096])), GPU_RESP.OK_NODATA);
+		assert.equal(send2d(cmd(GPU_CMD.SET_SCANOUT, 0, [0, 0, 4096, 4096, 0, i])), GPU_RESP.OK_NODATA);
+	}
+	assert.equal(send2d(cmd(GPU_CMD.RESOURCE_CREATE_2D, 0, [maxImgs + 1, 2, 4096, 4096])), GPU_RESP.OK_NODATA);
+	assert.equal(send2d(cmd(GPU_CMD.SET_SCANOUT, 0, [0, 0, 4096, 4096, 0, maxImgs + 1])), GPU_RESP.ERR_OUT_OF_MEMORY);
+	gpu.reset();
+
+	// Backing memory cap (> GPU_MAX_BACKING_BYTES = 512 MiB)
+	const chunk = 16 << 20; // 16 MiB (full guest mem)
+	const maxAttach = Math.floor(GPU_MAX_BACKING_BYTES / chunk);
+	const attachReq = (id: number, len: number) => {
+		const b = new Uint8Array(24 + 8 + 16);
+		const dv = new DataView(b.buffer);
+		dv.setUint32(0, GPU_CMD.RESOURCE_ATTACH_BACKING, true);
+		dv.setUint32(24, id, true);
+		dv.setUint32(28, 1, true);
+		dv.setBigUint64(32, 0n, true);
+		dv.setUint32(40, len, true);
+		return b;
+	};
+	for (let i = 1; i <= maxAttach; i++) {
+		assert.equal(send2d(cmd(GPU_CMD.RESOURCE_CREATE_2D, 0, [i, 2, 16, 16])), GPU_RESP.OK_NODATA);
+		assert.equal(send2d(attachReq(i, chunk)), GPU_RESP.OK_NODATA);
+	}
+	assert.equal(send2d(cmd(GPU_CMD.RESOURCE_CREATE_2D, 0, [maxAttach + 1, 2, 16, 16])), GPU_RESP.OK_NODATA);
+	assert.equal(send2d(attachReq(maxAttach + 1, chunk)), GPU_RESP.ERR_OUT_OF_MEMORY);
+	gpu.reset();
+
+	// Resource count cap (GPU_MAX_RESOURCES = 4096)
+	for (let i = 1; i <= GPU_MAX_RESOURCES; i++) {
+		assert.equal(send2d(cmd(GPU_CMD.RESOURCE_CREATE_2D, 0, [i, 2, 1, 1])), GPU_RESP.OK_NODATA);
+	}
+	assert.equal(send2d(cmd(GPU_CMD.RESOURCE_CREATE_2D, 0, [GPU_MAX_RESOURCES + 1, 2, 1, 1])), GPU_RESP.ERR_OUT_OF_MEMORY);
 });

@@ -63,6 +63,25 @@ const HDR = 24;
 const FLAG_FENCE = 1;
 /** PIPE_BUFFER, gallium's target of buffers. */
 const TARGET_BUFFER = 0;
+/** PIPE_TEXTURE_3D. */
+const TARGET_3D = 3;
+/** PIPE_MAX_TEXTURE_TYPES (0..8: buffer, 1d, 2d, 3d, cube, rect, 1d_array, 2d_array, cube_array). */
+const MAX_TARGET = 8;
+
+/** Per-VM caps on 3D resources, contexts, transfers, and renderer queues. */
+export const GPU_MAX_RESOURCES_3D = 4096;
+export const GPU_MAX_CONTEXTS_3D = 256;
+export const GPU_MAX_MEMORY_3D = 512 << 20;
+export const GPU_MAX_TRANSFER_BYTES = 64 << 20;
+export const GPU_MAX_TRANSFER_ROWS = 262144;
+export const GPU_MAX_QUEUE_LEN = 1024;
+export const GPU_MAX_QUEUE_BYTES = 64 << 20;
+export const GPU_MAX_WAITS = 1024;
+export const GPU_MAX_BACKING_ENTRIES_3D = 65536;
+export const GPU_MAX_TEXTURE_DIM = 16384;
+export const GPU_MAX_TEXTURE_DEPTH = 2048;
+export const GPU_MAX_ARRAY_LAYERS = 2048;
+export const GPU_MAX_MIP_LEVEL = 15;
 
 /**
  * The capsets the device offers (num_capsets, GET_CAPSET_INFO), known
@@ -125,6 +144,11 @@ interface Resource3d {
 	format: number;
 	width: number;
 	height: number;
+	depth: number;
+	arraySize: number;
+	lastLevel: number;
+	nrSamples: number;
+	bytes: number;
 	/** The guest pages behind it (ATTACH_BACKING), with each entry's start offset. */
 	backing: VirtqBuffer[] | null;
 	starts: number[];
@@ -204,6 +228,7 @@ export class VirglGpuBackend implements GpuBackend {
 	/** The last command sent to the renderer that had to wait for its init: later sends go after it. */
 	#tail: Promise<unknown> | null = null;
 	#resources = new Map<number, Resource3d>();
+	#resourceBytes = 0;
 	/** Contexts made in the renderer. */
 	#contexts = new Set<number>();
 	/**
@@ -232,6 +257,7 @@ export class VirglGpuBackend implements GpuBackend {
 
 	reset(): void {
 		this.#resources.clear();
+		this.#resourceBytes = 0;
 		this.#contexts.clear();
 		this.#pending.clear();
 		this.#submitted.clear();
@@ -323,16 +349,52 @@ export class VirglGpuBackend implements GpuBackend {
 				need(44);
 				const id = dv.getUint32(HDR, true);
 				if (!id || this.#resources.has(id)) return resp(GPU_RESP.ERR_INVALID_RESOURCE_ID);
+				if (this.#resources.size >= GPU_MAX_RESOURCES_3D) return resp(GPU_RESP.ERR_OUT_OF_MEMORY);
+				const target = dv.getUint32(HDR + 4, true);
+				const format = dv.getUint32(HDR + 8, true);
+				const width = dv.getUint32(HDR + 16, true);
+				const height = dv.getUint32(HDR + 20, true);
+				const depth = dv.getUint32(HDR + 24, true);
+				const arraySize = dv.getUint32(HDR + 28, true);
+				const lastLevel = dv.getUint32(HDR + 32, true);
+				const nrSamples = dv.getUint32(HDR + 36, true);
+				if (target > MAX_TARGET || !width) return resp(GPU_RESP.ERR_INVALID_PARAMETER);
+				let estBytes = 0;
+				if (target === TARGET_BUFFER) {
+					if (width > GPU_MAX_MEMORY_3D || height > 1 || depth > 1 || arraySize > 1 || lastLevel !== 0 || nrSamples > 1)
+						return resp(GPU_RESP.ERR_INVALID_PARAMETER);
+					estBytes = width;
+				} else {
+					if (!height || !depth || !arraySize ||
+						width > GPU_MAX_TEXTURE_DIM || height > GPU_MAX_TEXTURE_DIM ||
+						depth > GPU_MAX_TEXTURE_DEPTH || arraySize > GPU_MAX_ARRAY_LAYERS ||
+						lastLevel > GPU_MAX_MIP_LEVEL || nrSamples > 16)
+						return resp(GPU_RESP.ERR_INVALID_PARAMETER);
+					const maxDim = Math.max(width, height, depth);
+					if (lastLevel > Math.floor(Math.log2(maxDim)))
+						return resp(GPU_RESP.ERR_INVALID_PARAMETER);
+					const f = this.#init?.formats[format] ?? 0;
+					const bw = (f & 0xff) || 1, bh = ((f >> 8) & 0xff) || 1, bs = (f >>> 16) || 4;
+					const base = Math.ceil(width / bw) * Math.ceil(height / bh) * bs * depth * arraySize * Math.max(1, nrSamples);
+					estBytes = Math.ceil(base * (lastLevel > 0 ? 1.5 : 1));
+				}
+				if (!Number.isFinite(estBytes) || estBytes > GPU_MAX_MEMORY_3D || this.#resourceBytes + estBytes > GPU_MAX_MEMORY_3D)
+					return resp(GPU_RESP.ERR_OUT_OF_MEMORY);
 				this.#resources.set(id, {
-					target: dv.getUint32(HDR + 4, true), format: dv.getUint32(HDR + 8, true),
-					width: dv.getUint32(HDR + 16, true), height: dv.getUint32(HDR + 20, true), backing: null, starts: [],
+					target, format, width, height, depth, arraySize, lastLevel, nrSamples, bytes: estBytes,
+					backing: null, starts: [],
 				});
+				this.#resourceBytes += estBytes;
 				this.#start();
 				return this.#send({ cmd }, fenced);
 			}
 			case GPU_CMD.RESOURCE_UNREF: {
 				need(8);
-				if (!this.#resources.delete(dv.getUint32(HDR, true))) return resp(GPU_RESP.ERR_INVALID_RESOURCE_ID);
+				const id = dv.getUint32(HDR, true);
+				const res = this.#resources.get(id);
+				if (!res) return resp(GPU_RESP.ERR_INVALID_RESOURCE_ID);
+				this.#resourceBytes -= res.bytes;
+				this.#resources.delete(id);
 				return this.#send({ cmd }, fenced);
 			}
 			case GPU_CMD.RESOURCE_ATTACH_BACKING: {
@@ -340,15 +402,16 @@ export class VirglGpuBackend implements GpuBackend {
 				const res = this.#resources.get(dv.getUint32(HDR, true));
 				if (!res) return resp(GPU_RESP.ERR_INVALID_RESOURCE_ID);
 				const n = dv.getUint32(HDR + 4, true);
+				if (n > GPU_MAX_BACKING_ENTRIES_3D) return resp(GPU_RESP.ERR_INVALID_PARAMETER);
 				need(8 + 16 * n);
-				const size = ctx.memory().buffer.byteLength;
+				const size = BigInt(ctx.memory().buffer.byteLength);
 				const backing: VirtqBuffer[] = [], starts: number[] = [];
 				let total = 0;
 				for (let i = 0; i < n; i++) {
 					const at = HDR + 8 + 16 * i;
-					const addr = Number(dv.getBigUint64(at, true)), len = dv.getUint32(at + 8, true);
-					if (addr + len > size) return resp(GPU_RESP.ERR_INVALID_PARAMETER);
-					backing.push({ addr, len });
+					const addrBig = dv.getBigUint64(at, true), len = dv.getUint32(at + 8, true);
+					if (addrBig > size || BigInt(len) > size - addrBig) return resp(GPU_RESP.ERR_INVALID_PARAMETER);
+					backing.push({ addr: Number(addrBig), len });
 					starts.push(total);
 					total += len;
 				}
@@ -378,6 +441,8 @@ export class VirglGpuBackend implements GpuBackend {
 			case GPU_CMD.CTX_CREATE: {
 				need(8);
 				const id = dv.getUint32(16, true);
+				if (!this.#contexts.has(id) && !this.#pending.has(id) && this.#contexts.size + this.#pending.size >= GPU_MAX_CONTEXTS_3D)
+					return resp(GPU_RESP.ERR_OUT_OF_MEMORY);
 				// Before the renderer is loaded, held (#pending; a 2D client's never needs it).
 				if (!this.#started && !this.#contexts.has(id)) {
 					this.#pending.set(id, cmd.slice());
@@ -455,21 +520,42 @@ export class VirglGpuBackend implements GpuBackend {
 		return r instanceof Promise ? r.then((x) => resp(x.code || GPU_RESP.OK_NODATA)) : resp(r.code || GPU_RESP.OK_NODATA);
 	}
 
-	/** Where a transfer's packed rows come from (null: a format the renderer cannot pack, or no such resource). */
+	/** Where a transfer's packed rows come from (null: invalid box/level, unsupported format, or oversized transfer). */
 	#packing(res: Resource3d, dv: DataView): Packing | null {
-		const w = dv.getUint32(HDR + 12, true), h = dv.getUint32(HDR + 16, true), d = Math.max(1, dv.getUint32(HDR + 20, true));
-		const offset = Number(dv.getBigUint64(HDR + 24, true));
+		const x = dv.getUint32(HDR, true), y = dv.getUint32(HDR + 4, true), z = dv.getUint32(HDR + 8, true);
+		const w = dv.getUint32(HDR + 12, true), h = dv.getUint32(HDR + 16, true), d = dv.getUint32(HDR + 20, true);
+		const offsetBig = dv.getBigUint64(HDR + 24, true);
+		if (offsetBig > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+		const offset = Number(offsetBig);
 		const level = dv.getUint32(HDR + 36, true), stride = dv.getUint32(HDR + 40, true), layerStride = dv.getUint32(HDR + 44, true);
-		if (res.target === TARGET_BUFFER) return { row: w, rows: 1, layers: 1, srcStride: 0, srcLayer: 0, offset, len: w };
+		if (res.target === TARGET_BUFFER) {
+			if (level !== 0 || y !== 0 || z !== 0 || h > 1 || d > 1 || w === 0 || x + w > res.width || w > GPU_MAX_TRANSFER_BYTES)
+				return null;
+			return { row: w, rows: 1, layers: 1, srcStride: 0, srcLayer: 0, offset, len: w };
+		}
+		if (level > res.lastLevel || level > GPU_MAX_MIP_LEVEL) return null;
+		const mw = minify(res.width, level);
+		const mh = minify(res.height, level);
+		const md = res.target === TARGET_3D ? minify(res.depth, level) : Math.max(1, res.arraySize);
+		if (!w || !h || !d || x + w > mw || y + h > mh || z + d > md) return null;
 		const f = this.#init?.formats[res.format] ?? 0;
 		const bw = f & 0xff, bh = (f >> 8) & 0xff, bs = f >>> 16;
 		if (!bw || !bh || !bs) return null;
-		const nbx = Math.ceil(Math.max(1, w) / bw), nby = Math.ceil(Math.max(1, h) / bh);
+		const nbx = Math.ceil(w / bw), nby = Math.ceil(h / bh);
+		if (nby * d > GPU_MAX_TRANSFER_ROWS) return null;
 		// vrend's defaults for a stride of 0 (check_iov_bounds): the level's.
-		const srcStride = stride || Math.ceil(minify(res.width, level) / bw) * bs;
-		const srcLayer = layerStride || Math.ceil(minify(res.height, level) / bh) * srcStride;
+		const srcStride = stride || Math.ceil(mw / bw) * bs;
+		const srcLayer = layerStride || Math.ceil(mh / bh) * srcStride;
 		const row = nbx * bs;
-		return { row, rows: nby, layers: d, srcStride, srcLayer, offset, len: row * nby * d };
+		const layerBytes = row * nby;
+		const len = layerBytes * d;
+		if (!Number.isSafeInteger(row) || !Number.isSafeInteger(layerBytes) || !Number.isSafeInteger(len) ||
+			row > GPU_MAX_TRANSFER_BYTES || layerBytes > GPU_MAX_TRANSFER_BYTES || len > GPU_MAX_TRANSFER_BYTES ||
+			srcStride > GPU_MAX_MEMORY_3D || srcLayer > GPU_MAX_MEMORY_3D)
+			return null;
+		const maxOff = offset + (d - 1) * srcLayer + (nby - 1) * srcStride + row;
+		if (!Number.isSafeInteger(maxOff)) return null;
+		return { row, rows: nby, layers: d, srcStride, srcLayer, offset, len };
 	}
 
 	#transferNow(cmd: Uint8Array, dv: DataView, res: Resource3d, ctx: GpuBackendContext, toHost: boolean, fenced: boolean): Uint8Array | Promise<Uint8Array> {
@@ -758,6 +844,7 @@ export class GpuRenderer {
 	#settle!: { resolve: (c: GpuRendererCore) => void; reject: (e: unknown) => void };
 	#core: GpuRendererCore | null = null;
 	#queue: Array<{ req: GpuRequest; done?: (r: GpuReply | Promise<GpuReply>) => void }> | null = [];
+	#queueBytes = 0;
 	#strict: boolean;
 	#log: (msg: string) => void;
 	#contexts = new Set<number>();
@@ -802,6 +889,7 @@ export class GpuRenderer {
 			this.#attach(c);
 			const q = this.#queue ?? [];
 			this.#queue = null;
+			this.#queueBytes = 0;
 			for (const { req, done } of q) {
 				const r = this.#run(req);
 				done?.(r);
@@ -812,6 +900,7 @@ export class GpuRenderer {
 			this.#failed = true;
 			const q = this.#queue ?? [];
 			this.#queue = null;
+			this.#queueBytes = 0;
 			for (const { done } of q) done?.({ code: GPU_RESP.ERR_UNSPEC });
 			this.stats.lastError = `no renderer, every 3D command fails: ${(e as Error)?.message ?? e}`;
 			this.#log(`[gl] virtio-gpu: no renderer: ${(e as Error)?.message ?? e}`);
@@ -842,6 +931,12 @@ export class GpuRenderer {
 		this.#maybeRenew(req);
 		if (this.#queue) {
 			const q = this.#queue;
+			const reqBytes = req.cmd.byteLength + (req.data?.byteLength ?? 0);
+			if (q.length >= GPU_MAX_QUEUE_LEN || this.#queueBytes + reqBytes > GPU_MAX_QUEUE_BYTES) {
+				this.stats.errors++;
+				return { code: GPU_RESP.ERR_OUT_OF_MEMORY };
+			}
+			this.#queueBytes += reqBytes;
 			return new Promise((resolve) => q.push({ req, done: (r) => void Promise.resolve(r).then(resolve) }));
 		}
 		if (!this.#core) return { code: GPU_RESP.ERR_UNSPEC };
@@ -852,12 +947,22 @@ export class GpuRenderer {
 	post(req: GpuRequest): void {
 		this.start();
 		this.#maybeRenew(req);
-		if (this.#queue) this.#queue.push({ req });
+		if (this.#queue) {
+			const reqBytes = req.cmd.byteLength + (req.data?.byteLength ?? 0);
+			if (this.#queue.length >= GPU_MAX_QUEUE_LEN || this.#queueBytes + reqBytes > GPU_MAX_QUEUE_BYTES) {
+				this.stats.errors++;
+				return;
+			}
+			this.#queueBytes += reqBytes;
+			this.#queue.push({ req });
+		}
 		else if (this.#core) void this.#run(req);
 	}
 
 	/** The module's heap for a transfer's packed bytes (inline), valid until the next command. */
 	buffer(n: number): Uint8Array {
+		if (!Number.isInteger(n) || n < 0 || n > GPU_MAX_TRANSFER_BYTES)
+			throw new RangeError(`virtio-gpu buffer size out of range: ${n}`);
 		return this.#core ? this.#core.gpu.buffer(n) : new Uint8Array(n);
 	}
 
@@ -865,6 +970,7 @@ export class GpuRenderer {
 	reset(): void {
 		const c = this.#core;
 		if (this.#queue) this.#queue.length = 0;
+		this.#queueBytes = 0;
 		this.#setScanout(null);
 		for (const w of this.#waits) w.resolve();
 		this.#waits = [];
@@ -1121,6 +1227,8 @@ export class GpuRenderer {
 				break;
 			case GPU_CMD.TRANSFER_FROM_HOST_3D: {
 				const n = req.readLen ?? 0;
+				if (!Number.isInteger(n) || n < 0 || n > GPU_MAX_TRANSFER_BYTES)
+					return this.#refused(dv, GPU_RESP.ERR_INVALID_PARAMETER, `readback size ${n} out of range`, true);
 				code = c.gpu.command(req.cmd, c.gpu.buffer(n));
 				// A copy: the heap is reused, and the answer may wait.
 				if (!code) data = c.gpu.buffer(n).slice();
@@ -1128,6 +1236,10 @@ export class GpuRenderer {
 				break;
 			}
 			default:
+				if (type === GPU_CMD.RESOURCE_CREATE_3D && this.#resources.size >= GPU_MAX_RESOURCES_3D)
+					return this.#refused(dv, GPU_RESP.ERR_OUT_OF_MEMORY, "resource limit reached", true);
+				if (type === GPU_CMD.CTX_CREATE && this.#contexts.size >= GPU_MAX_CONTEXTS_3D)
+					return this.#refused(dv, GPU_RESP.ERR_OUT_OF_MEMORY, "context limit reached", true);
 				// A submit that fails may have made objects before the command that failed.
 				if (type === GPU_CMD.SUBMIT_3D) this.#submitted.add(dv.getUint32(16, true));
 				code = c.gpu.command(req.cmd, req.data);
@@ -1174,6 +1286,10 @@ export class GpuRenderer {
 		}
 		const need = this.#strict ? seq : this.#hold;
 		if (!need || (!this.#waits.length && this.#done(need))) return reply;
+		if (this.#waits.length >= GPU_MAX_WAITS) {
+			this.stats.errors++;
+			return { code: GPU_RESP.ERR_OUT_OF_MEMORY };
+		}
 		this.stats.parks++;
 		return new Promise((resolve) => {
 			this.#waits.push({ need, since: performance.now(), resolve: () => resolve(reply) });
@@ -1374,6 +1490,7 @@ export class GpuRenderer {
 	#flushQueue(): void {
 		const q = this.#queue ?? [];
 		this.#queue = null;
+		this.#queueBytes = 0;
 		for (const { req, done } of q) {
 			const r = this.#run(req);
 			done?.(r);

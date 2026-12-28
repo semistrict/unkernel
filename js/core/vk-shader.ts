@@ -65,6 +65,48 @@ export interface VkShaderTranslator {
 	translate(spirv: Uint8Array, opts: VkShaderOpts): VkShaderResult;
 }
 
+/** Maximum SPIR-V shader module size accepted by the translator (4 MiB). */
+export const VK_MAX_SHADER_BYTES = 4 << 20;
+/** Maximum entry point name length accepted by the translator. */
+export const VK_MAX_ENTRY_POINT_LENGTH = 1024;
+const CTRL_RE = /[\x00-\x1f\x7f]/;
+const SB_KEY_RE = /^\d+\.\d+$/;
+const VALID_STAGES = new Set(["vertex", "fragment", "compute"]);
+
+/** Validate guest-controlled shader bytes and options before formatting naga option lines. */
+export function validateVkShaderInput(spirv: Uint8Array, opts: VkShaderOpts): void {
+	if (!(spirv instanceof Uint8Array)) throw new Error("SPIR-V module must be a Uint8Array");
+	if (spirv.byteLength > VK_MAX_SHADER_BYTES) throw new Error(`SPIR-V module too large (${spirv.byteLength} > ${VK_MAX_SHADER_BYTES} bytes)`);
+	if (!opts || typeof opts !== "object") throw new Error("missing shader options");
+	if (!VALID_STAGES.has(opts.stage)) throw new Error(`invalid shader stage: ${String(opts.stage)}`);
+	if (typeof opts.entryPoint !== "string" || opts.entryPoint.length === 0 || opts.entryPoint.length > VK_MAX_ENTRY_POINT_LENGTH)
+		throw new Error("invalid shader entry point name");
+	if (CTRL_RE.test(opts.entryPoint)) throw new Error("shader entry point contains control characters");
+	if (opts.pushGroup !== undefined && (!Number.isInteger(opts.pushGroup) || opts.pushGroup < 0 || opts.pushGroup > 64))
+		throw new Error(`invalid pushGroup: ${opts.pushGroup}`);
+	if (opts.subgroupSize !== undefined && (!Number.isInteger(opts.subgroupSize) || opts.subgroupSize < 1 || opts.subgroupSize > 128))
+		throw new Error(`invalid subgroupSize: ${opts.subgroupSize}`);
+	for (const [id, v] of Object.entries(opts.spec ?? {})) {
+		if (!/^\d+$/.test(id)) throw new Error(`invalid spec constant id: ${id}`);
+		if (typeof v !== "boolean" && (typeof v !== "number" || !Number.isFinite(v))) throw new Error(`invalid spec constant value for ${id}`);
+	}
+	for (const [sb, a] of Object.entries(opts.arrays ?? {})) {
+		if (!SB_KEY_RE.test(sb)) throw new Error(`invalid array binding key: ${sb}`);
+		if (!a || !Number.isInteger(a.base) || a.base < 0 || !Number.isInteger(a.count) || a.count < 0)
+			throw new Error(`invalid array binding entry for ${sb}`);
+	}
+	for (const sb of Object.keys(opts.storageFormats ?? {})) {
+		if (!SB_KEY_RE.test(sb)) throw new Error(`invalid storageFormat key: ${sb}`);
+	}
+	for (const f of opts.features ?? []) {
+		if (typeof f !== "string" || CTRL_RE.test(f) || f.includes(",")) throw new Error("invalid feature name");
+	}
+	for (const v of opts.link ?? []) {
+		if (!v || !Number.isInteger(v.location) || v.location < 0 || typeof v.interpolation !== "string" || typeof v.sampling !== "string" || CTRL_RE.test(v.interpolation) || CTRL_RE.test(v.sampling))
+			throw new Error("invalid shader link varying");
+	}
+}
+
 // WebGPU format names at their SPIR-V ImageFormat numbers.
 const SPIRV_FORMATS = ["", "rgba32float", "rgba16float", "r32float", "rgba8unorm", "rgba8snorm", "rg32float", "rg16float", "", "r16float", "rgba16unorm", "rgb10a2unorm", "rg16unorm", "rg8unorm", "r16unorm", "r8unorm", "rgba16snorm", "rg16snorm", "rg8snorm", "r16snorm", "r8snorm", "rgba32sint", "rgba16sint", "rgba8sint", "r32sint", "rg32sint", "rg16sint", "rg8sint", "r16sint", "r8sint", "rgba32uint", "rgba16uint", "rgba8uint", "r32uint", "rgb10a2uint", "rg32uint", "rg16uint", "rg8uint", "r16uint", "r8uint"];
 
@@ -105,6 +147,7 @@ export async function loadVkShader(wasm: BufferSource | Response | Promise<Respo
 	let broken = false;
 	return {
 		translate(spirv: Uint8Array, opts: VkShaderOpts): VkShaderResult {
+			validateVkShaderInput(spirv, opts);
 			if (broken) {
 				ex = new WebAssembly.Instance(module, {}).exports as unknown as Exports;
 				broken = false;

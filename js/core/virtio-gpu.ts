@@ -102,6 +102,12 @@ const EVENT_DISPLAY = 1;
 const HDR = 24;
 const MAX_SCANOUTS = 16;
 
+/** Per-VM limits on guest-allocated 2D GPU resources and memory. */
+export const GPU_MAX_RESOURCES = 4096;
+export const GPU_MAX_HOST_BYTES = 256 << 20;
+export const GPU_MAX_BACKING_BYTES = 512 << 20;
+export const GPU_MAX_BACKING_ENTRIES = 65536;
+
 /** virtio_gpu_formats with 4 bytes per pixel (the same numbers as virgl's): the byte offsets of B, G and R in a pixel. */
 export const FORMATS: Record<number, [number, number, number]> = {
 	1: [0, 1, 2], // B8G8R8A8_UNORM
@@ -123,6 +129,7 @@ interface Resource {
 	/** The guest pages behind it (ATTACH_BACKING), with each entry's start offset. */
 	backing: VirtqBuffer[] | null;
 	starts: number[];
+	backingBytes: number;
 	/** XRGB8888 copy, width * 4 bytes per row; made when it is first scanned out. */
 	host: Uint8Array | null;
 }
@@ -213,6 +220,8 @@ export class VirtioGpu implements VirtioDeviceModel {
 	#onFlush: ((rect: Rect) => void) | undefined;
 	#log: (msg: string) => void;
 	#resources = new Map<number, Resource>();
+	#hostBytes = 0;
+	#backingBytes = 0;
 	/** Scanout 0: the resource and the rectangle shown, or null. */
 	#scanout: { res: Resource; rect: Rect } | null = null;
 	/** Scanout 0 showing a backend's resource instead (its id and the rectangle), or null. */
@@ -289,6 +298,8 @@ export class VirtioGpu implements VirtioDeviceModel {
 	reset(): void {
 		this.#epoch++;
 		this.#resources.clear();
+		this.#hostBytes = 0;
+		this.#backingBytes = 0;
 		this.#setScanout(null);
 		this.#scanout3d = null;
 		this.#eventsRead = 0;
@@ -441,7 +452,9 @@ export class VirtioGpu implements VirtioDeviceModel {
 				if (!id || this.#resources.has(id)) throw new GpuError(GPU_RESP.ERR_INVALID_RESOURCE_ID, "create_2d");
 				if (!FORMATS[format] || !width || !height || width > 16384 || height > 16384)
 					throw new GpuError(GPU_RESP.ERR_INVALID_PARAMETER, "create_2d");
-				this.#resources.set(id, { id, format, width, height, backing: null, starts: [], host: null });
+				if (this.#resources.size >= GPU_MAX_RESOURCES || width * height * 4 > GPU_MAX_HOST_BYTES)
+					throw new GpuError(GPU_RESP.ERR_OUT_OF_MEMORY, "create_2d limit");
+				this.#resources.set(id, { id, format, width, height, backing: null, starts: [], backingBytes: 0, host: null });
 				return resp(GPU_RESP.OK_NODATA);
 			}
 			case GPU_CMD.RESOURCE_UNREF: {
@@ -452,6 +465,8 @@ export class VirtioGpu implements VirtioDeviceModel {
 					return this.#toBackend(req, GPU_RESP.ERR_INVALID_RESOURCE_ID);
 				}
 				if (this.#scanout?.res === res) this.#setScanout(null);
+				if (res.host) this.#hostBytes -= res.host.byteLength;
+				this.#backingBytes -= res.backingBytes;
 				this.#resources.delete(res.id);
 				return resp(GPU_RESP.OK_NODATA);
 			}
@@ -460,28 +475,35 @@ export class VirtioGpu implements VirtioDeviceModel {
 				const res = this.#resources.get(dv.getUint32(HDR, true));
 				if (!res) return this.#toBackend(req, GPU_RESP.ERR_INVALID_RESOURCE_ID);
 				const n = dv.getUint32(HDR + 4, true);
+				if (n > GPU_MAX_BACKING_ENTRIES) throw new GpuError(GPU_RESP.ERR_INVALID_PARAMETER, "too many backing entries");
 				need(HDR + 8 + 16 * n);
-				const size = this.#memory().buffer.byteLength;
+				const size = BigInt(this.#memory().buffer.byteLength);
 				const backing: VirtqBuffer[] = [], starts: number[] = [];
 				let total = 0;
 				for (let i = 0; i < n; i++) {
 					const at = HDR + 8 + 16 * i;
-					const addr = Number(dv.getBigUint64(at, true)), len = dv.getUint32(at + 8, true);
-					if (addr + len > size) throw new GpuError(GPU_RESP.ERR_INVALID_PARAMETER, "backing outside memory");
-					backing.push({ addr, len });
+					const addrBig = dv.getBigUint64(at, true), len = dv.getUint32(at + 8, true);
+					if (addrBig > size || BigInt(len) > size - addrBig) throw new GpuError(GPU_RESP.ERR_INVALID_PARAMETER, "backing outside memory");
+					if (this.#backingBytes - res.backingBytes + total + len > GPU_MAX_BACKING_BYTES)
+						throw new GpuError(GPU_RESP.ERR_OUT_OF_MEMORY, "backing memory limit");
+					backing.push({ addr: Number(addrBig), len });
 					starts.push(total);
 					total += len;
 				}
+				this.#backingBytes = this.#backingBytes - res.backingBytes + total;
 				res.backing = backing;
 				res.starts = starts;
+				res.backingBytes = total;
 				return resp(GPU_RESP.OK_NODATA);
 			}
 			case GPU_CMD.RESOURCE_DETACH_BACKING: {
 				need(HDR + 8);
 				const res = this.#resources.get(dv.getUint32(HDR, true));
 				if (!res) return this.#toBackend(req, GPU_RESP.ERR_INVALID_RESOURCE_ID);
+				this.#backingBytes -= res.backingBytes;
 				res.backing = null;
 				res.starts = [];
+				res.backingBytes = 0;
 				return resp(GPU_RESP.OK_NODATA);
 			}
 			case GPU_CMD.SET_SCANOUT: {
@@ -503,7 +525,11 @@ export class VirtioGpu implements VirtioDeviceModel {
 				}
 				if (r.x + r.width > res.width || r.y + r.height > res.height) throw new GpuError(GPU_RESP.ERR_INVALID_PARAMETER, "set_scanout rect");
 				if (!res.host) {
-					res.host = new Uint8Array(res.width * res.height * 4);
+					const hostSize = res.width * res.height * 4;
+					if (this.#hostBytes + hostSize > GPU_MAX_HOST_BYTES)
+						throw new GpuError(GPU_RESP.ERR_OUT_OF_MEMORY, "host scanout memory limit");
+					res.host = new Uint8Array(hostSize);
+					this.#hostBytes += hostSize;
 					this.#transfer(res, { x: 0, y: 0, width: res.width, height: res.height }, 0);
 				}
 				this.#setScanout({ res, rect: r });

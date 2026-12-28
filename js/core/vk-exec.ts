@@ -36,6 +36,49 @@ class Upload {
 
 const MAX_UPLOAD = 1 << 28;
 
+/** Per-submit and per-command execution budgets (the guest is untrusted). */
+export const VK_MAX_SUBMIT_CMDS = 65536;
+export const VK_MAX_SUBMIT_DRAWS = 65536;
+export const VK_MAX_SUBMIT_PASSES = 4096;
+export const VK_MAX_SUBMIT_COPIES = 65536;
+export const VK_MAX_SUBMIT_SCRATCH = 256 << 20;
+export const VK_MAX_INDIRECT_DRAWS = 16384;
+export const VK_MAX_CLEAR_ATTACHMENTS = 32;
+export const VK_MAX_CLEAR_RECTS = 1024;
+export const VK_MAX_CLEAR_QUADS = 4096;
+export const VK_MAX_CLEAR_IMAGE_RANGES = 256;
+export const VK_MAX_CLEAR_IMAGE_PASSES = 256;
+export const VK_MAX_COPY_REGIONS = 4096;
+export const VK_MAX_BLIT_REGIONS = 1024;
+export const VK_MAX_RESOLVE_REGIONS = 1024;
+export const VK_MAX_UPDATE_BUFFER = 65536;
+
+function assertArr(v: unknown, name: string, max: number): any[] {
+	if (v === undefined || v === null) return [];
+	if (!Array.isArray(v)) throw new Error(`${name} must be an array`);
+	if (v.length > max) throw new Error(`${name} length ${v.length} exceeds limit ${max}`);
+	return v;
+}
+
+function checkInt(v: unknown, name: string, min: number, max: number): number {
+	if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max)
+		throw new Error(`${name} (${String(v)}) out of range (${min}..${max})`);
+	return v;
+}
+
+function asBytes(v: unknown, name: string, max: number): Uint8Array {
+	if (v === undefined || v === null) return new Uint8Array(0);
+	if (ArrayBuffer.isView(v)) {
+		if (v.byteLength > max) throw new Error(`${name} exceeds ${max} bytes`);
+		return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+	}
+	if (Array.isArray(v)) {
+		if (v.length > max) throw new Error(`${name} exceeds ${max} bytes`);
+		return Uint8Array.from(v);
+	}
+	throw new Error(`${name} must be an array`);
+}
+
 // commands that cannot change which pipeline variant a draw uses (the draw lookup memo survives them)
 const NO_VARIANT_CHANGE = new Set([
 	"vkCmdDraw", "vkCmdDrawIndexed", "vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect", "vkCmdPushConstants",
@@ -45,8 +88,8 @@ const NO_VARIANT_CHANGE = new Set([
 ]);
 
 function scanSize(cmds: any[]): number {
+	if (cmds.length > VK_MAX_SUBMIT_CMDS) throw new Error(`submit has ${cmds.length} commands (limit ${VK_MAX_SUBMIT_CMDS})`);
 	let n = 0;
-	const len = (a: any) => (Array.isArray(a) ? a.length : 1);
 	for (const k of cmds) {
 		switch (k?.c) {
 			case "vkCmdDraw":
@@ -57,13 +100,17 @@ function scanSize(cmds: any[]): number {
 			case "vkCmdDispatchIndirect":
 				n += ALIGN;
 				break;
-			case "vkCmdBlitImage":
+			case "vkCmdBlitImage": {
 				// layers per region are capped by the image's in blit()
-				for (const r of Array.isArray(k.regions) ? k.regions : []) n += ALIGN * Math.min(2048, Math.max(1, r?.srcSubresource?.layerCount | 0));
+				const regions = assertArr(k.regions, "vkCmdBlitImage.regions", VK_MAX_BLIT_REGIONS);
+				for (const r of regions) n += ALIGN * Math.min(2048, Math.max(1, r?.srcSubresource?.layerCount | 0));
 				break;
-			case "vkCmdClearAttachments":
-				n += ALIGN * len(k.attachments);
+			}
+			case "vkCmdClearAttachments": {
+				const atts = assertArr(k.attachments, "vkCmdClearAttachments.attachments", VK_MAX_CLEAR_ATTACHMENTS);
+				n += ALIGN * atts.length;
 				break;
+			}
 			case "vkCmdBeginRenderPass":
 			case "vkCmdBeginRenderPass2":
 			case "vkCmdBeginRendering":
@@ -71,18 +118,27 @@ function scanSize(cmds: any[]): number {
 			case "vkCmdNextSubpass2":
 				n += ALIGN * 10; // partial render area clears
 				break;
-			case "vkCmdUpdateBuffer":
-				n += ((len(k.data) | 0) + 7) & ~3;
+			case "vkCmdUpdateBuffer": {
+				const raw = k.data;
+				if (raw !== undefined && raw !== null && !Array.isArray(raw) && !ArrayBuffer.isView(raw))
+					throw new Error("vkCmdUpdateBuffer.data must be an array");
+				const blen = raw ? (ArrayBuffer.isView(raw) ? raw.byteLength : raw.length) : 0;
+				if (blen > VK_MAX_UPDATE_BUFFER)
+					throw new Error(`vkCmdUpdateBuffer.data (${blen}) exceeds ${VK_MAX_UPDATE_BUFFER} bytes`);
+				n += (blen + 7) & ~3;
 				break;
+			}
 			case "vkCmdFillBuffer":
-				if (k.data && !isWhole(k.size) && k.size > 0) n += (Math.min(k.size, MAX_UPLOAD) + 7) & ~3;
+				if (k.data && !isWhole(k.size) && Number.isInteger(k.size) && k.size > 0) n += (Math.min(k.size, MAX_UPLOAD) + 7) & ~3;
 				break;
 			case "vkCmdCopyQueryPoolResults":
 				n += 8;
 				break;
-			case "vkCmdCopyBuffer":
-				n += ALIGN * len(k.regions);
+			case "vkCmdCopyBuffer": {
+				const regions = assertArr(k.regions, "vkCmdCopyBuffer.regions", VK_MAX_COPY_REGIONS);
+				n += ALIGN * regions.length;
 				break;
+			}
 		}
 	}
 	if (n > MAX_UPLOAD) throw new Error(`submit needs ${n} bytes of command data`);
@@ -171,6 +227,34 @@ class Exec {
 	drawMemo?: { key: string; v: any; refined: any; p: any };
 	/** textures to destroy once the submit is done */
 	scratch: any[] = [];
+	submitDraws = 0;
+	submitPasses = 0;
+	submitCopies = 0;
+	submitScratch = 0;
+
+	chargeDraws(n: number): void {
+		if (n < 0 || this.submitDraws + n > VK_MAX_SUBMIT_DRAWS)
+			throw new Error(`submit draw budget exceeded (${this.submitDraws + n} > ${VK_MAX_SUBMIT_DRAWS})`);
+		this.submitDraws += n;
+	}
+
+	chargePasses(n: number): void {
+		if (n < 0 || this.submitPasses + n > VK_MAX_SUBMIT_PASSES)
+			throw new Error(`submit pass budget exceeded (${this.submitPasses + n} > ${VK_MAX_SUBMIT_PASSES})`);
+		this.submitPasses += n;
+	}
+
+	chargeCopies(n: number): void {
+		if (n < 0 || this.submitCopies + n > VK_MAX_SUBMIT_COPIES)
+			throw new Error(`submit copy budget exceeded (${this.submitCopies + n} > ${VK_MAX_SUBMIT_COPIES})`);
+		this.submitCopies += n;
+	}
+
+	chargeScratch(bytes: number): void {
+		if (!Number.isFinite(bytes) || bytes < 0 || this.submitScratch + bytes > VK_MAX_SUBMIT_SCRATCH)
+			throw new Error(`submit scratch budget exceeded (${this.submitScratch + bytes} > ${VK_MAX_SUBMIT_SCRATCH})`);
+		this.submitScratch += bytes;
+	}
 
 	constructor(c: Conn, cmds: any[]) {
 		this.c = c;
@@ -257,6 +341,7 @@ class Exec {
 			}
 		}
 		this.prepareFans();
+		this.chargePasses(1);
 		this.pass = this.enc.beginRenderPass(desc);
 		this.passKind = "render";
 		this.bound = { groups: [], vbs: [] };
@@ -283,7 +368,7 @@ class Exec {
 		};
 		const colors: number[] = [];
 		const resolves: number[] = [];
-		for (const ca of k.colorAttachments || []) {
+		for (const ca of assertArr(k.colorAttachments, "vkCmdBeginRendering.colorAttachments", VK_MAX_CLEAR_ATTACHMENTS)) {
 			if (!ca?.imageView) {
 				colors.push(UNUSED);
 				resolves.push(UNUSED);
@@ -433,6 +518,7 @@ class Exec {
 			],
 		});
 		const words = Math.ceil((dO + size) / 4) - Math.floor(dO / 4);
+		this.chargePasses(1);
 		const pass = this.enc.beginComputePass({ label: "kwvk byte copy" });
 		pass.setPipeline(h.pipeline);
 		pass.setBindGroup(0, bg);
@@ -504,6 +590,7 @@ class Exec {
 			total += alignUp(3 * (j.count - 2) * 4, ALIGN);
 			return o;
 		});
+		this.chargeScratch(total);
 		const out = this.dev.createBuffer({ size: total, usage: BU.INDEX | BU.STORAGE, label: "kwvk fan lists" });
 		this.scratch.push(out);
 		const h = fanPipeline(this.c);
@@ -600,6 +687,7 @@ class Exec {
 	computePass(): any {
 		if (this.passKind === "compute") return this.pass;
 		if (this.passKind === "render") throw new Error("dispatch inside a render pass");
+		this.chargePasses(1);
 		this.pass = this.enc.beginComputePass({ label: "kwvk compute" });
 		this.passKind = "compute";
 		this.bound = { groups: [], vbs: [] };
@@ -722,47 +810,59 @@ class Exec {
 	// --- transfers ---------------------------------------------------------
 
 	copyBufImg(toImage: boolean, bufId: number, imgId: number, r: any): void {
+		if (!r || typeof r !== "object") throw new Error("bad buffer/image copy region");
 		const b = this.buffer(bufId);
 		const img = this.c.get(imgId, "image");
 		const info = img.info;
 		const sub = r.imageSubresource || {};
 		const ext = r.imageExtent || { width: img.width, height: img.height, depth: 1 };
 		const off = r.imageOffset || { x: 0, y: 0, z: 0 };
+		const mip = checkInt(sub.mipLevel ?? 0, "mipLevel", 0, img.mipLevels - 1);
+		const ox = checkInt(off.x ?? 0, "imageOffset.x", 0, 16384);
+		const oy = checkInt(off.y ?? 0, "imageOffset.y", 0, 16384);
+		const oz = checkInt(off.z ?? 0, "imageOffset.z", 0, 2048);
+		const ew = checkInt(ext.width ?? 0, "imageExtent.width", 1, 16384);
+		const eh = checkInt(ext.height ?? 0, "imageExtent.height", 1, 16384);
+		const ed = checkInt(ext.depth ?? 1, "imageExtent.depth", 1, 2048);
 		// Vulkan lets a copy of a block-compressed image end mid-block at the
 		// mip level's edge (a 2x2 level of a BC texture); WebGPU wants whole
 		// blocks, the level's physical size: the extent in whole blocks (the
 		// buffer's footprint is in blocks either way)
-		const w = blockAlign(ext.width, info.bw);
-		const h = blockAlign(ext.height, info.bh);
-		const d = img.is3D ? ext.depth || 1 : sub.layerCount || 1;
-		const z0 = img.is3D ? off.z || 0 : sub.baseArrayLayer || 0;
-		const rowLen = r.bufferRowLength || w;
-		const imgH = r.bufferImageHeight || h;
-		const [lw, lh] = levelBlocks(img, sub.mipLevel || 0);
-		if (!(w >= 1 && h >= 1 && d >= 1 && w <= lw && h <= lh && d <= Math.max(img.layers, img.depth))) throw new Error(`copy extent ${w}x${h}x${d} out of range`);
+		const w = blockAlign(ew, info.bw);
+		const h = blockAlign(eh, info.bh);
+		const baseLayer = checkInt(sub.baseArrayLayer ?? 0, "baseArrayLayer", 0, img.layers - 1);
+		const d = img.is3D ? ed : checkInt(sub.layerCount ?? 1, "layerCount", 1, img.layers - baseLayer);
+		const z0 = img.is3D ? oz : baseLayer;
+		const maxZ = img.is3D ? Math.max(1, img.depth >> mip) : img.layers;
+		const rowLen = r.bufferRowLength === undefined || r.bufferRowLength === 0 ? w : checkInt(r.bufferRowLength, "bufferRowLength", w, 65536);
+		const imgH = r.bufferImageHeight === undefined || r.bufferImageHeight === 0 ? h : checkInt(r.bufferImageHeight, "bufferImageHeight", h, 65536);
+		const [lw, lh] = levelBlocks(img, mip);
+		if (!(w >= 1 && h >= 1 && d >= 1 && ox + w <= lw && oy + h <= lh && z0 + d <= maxZ)) throw new Error(`copy extent ${w}x${h}x${d} out of range`);
 		const bytesPerRow = Math.ceil(rowLen / info.bw) * info.bpb;
 		const rowsPerImage = Math.ceil(imgH / info.bh);
 		let aspect = "all";
 		if (hasDepth(img.format) || hasStencil(img.format)) aspect = sub.aspectMask & 4 ? (hasDepth(img.format) ? "stencil-only" : "all") : hasStencil(img.format) ? "depth-only" : "all";
-		const base = r.bufferOffset || 0;
+		const base = checkInt(r.bufferOffset ?? 0, "bufferOffset", 0, b.buf.size);
 		const copy = (offset: number, bpr: number | undefined, rows: number | undefined, x: number, y: number, z: number, cw: number, ch: number, cd: number) => {
 			const layout: any = { buffer: b.buf, offset };
 			if (bpr !== undefined) layout.bytesPerRow = bpr;
 			if (rows !== undefined) layout.rowsPerImage = rows;
-			const tex = { texture: img.tex, mipLevel: sub.mipLevel || 0, origin: [x, y, z], aspect };
+			const tex = { texture: img.tex, mipLevel: mip, origin: [x, y, z], aspect };
 			if (toImage) this.enc.copyBufferToTexture(layout, tex, [cw, ch, cd]);
 			else this.enc.copyTextureToBuffer(tex, layout, [cw, ch, cd]);
 		};
 		if (bytesPerRow % 256 === 0) {
-			copy(base, bytesPerRow, rowsPerImage, off.x || 0, off.y || 0, z0, w, h, d);
+			this.chargeCopies(1);
+			copy(base, bytesPerRow, rowsPerImage, ox, oy, z0, w, h, d);
 			return;
 		}
 		// WebGPU wants bytesPerRow % 256 == 0: one copy per block row
 		const blocksH = Math.ceil(h / info.bh);
+		this.chargeCopies(d * blocksH);
 		for (let k = 0; k < d; k++) {
 			for (let row = 0; row < blocksH; row++) {
 				const y = row * info.bh;
-				copy(base + (k * rowsPerImage + row) * bytesPerRow, undefined, undefined, off.x || 0, (off.y || 0) + y, z0 + k, w, Math.min(info.bh, h - y), 1);
+				copy(base + (k * rowsPerImage + row) * bytesPerRow, undefined, undefined, ox, oy + y, z0 + k, w, Math.min(info.bh, h - y), 1);
 			}
 		}
 	}
@@ -776,17 +876,32 @@ class Exec {
 	 * and RGBA8) through a scratch buffer, the same bytes per block.
 	 */
 	copyImg(s: any, d: any, r: any): void {
+		if (!r || typeof r !== "object") throw new Error("bad image copy region");
 		const ss = r.srcSubresource || {};
 		const ds = r.dstSubresource || {};
 		const e = r.extent || {};
 		const si = s.info;
 		const di = d.info;
-		const bx = Math.ceil((e.width ?? 0) / si.bw);
-		const by = Math.ceil((e.height ?? 0) / si.bh);
-		const n = s.is3D ? e.depth || 1 : ss.layerCount || 1;
-		const src = { texture: s.tex, mipLevel: ss.mipLevel || 0, origin: [r.srcOffset?.x || 0, r.srcOffset?.y || 0, s.is3D ? r.srcOffset?.z || 0 : ss.baseArrayLayer || 0] };
-		const dst = { texture: d.tex, mipLevel: ds.mipLevel || 0, origin: [r.dstOffset?.x || 0, r.dstOffset?.y || 0, d.is3D ? r.dstOffset?.z || 0 : ds.baseArrayLayer || 0] };
+		const smip = checkInt(ss.mipLevel ?? 0, "srcSubresource.mipLevel", 0, s.mipLevels - 1);
+		const dmip = checkInt(ds.mipLevel ?? 0, "dstSubresource.mipLevel", 0, d.mipLevels - 1);
+		const sBase = checkInt(ss.baseArrayLayer ?? 0, "srcSubresource.baseArrayLayer", 0, s.layers - 1);
+		const dBase = checkInt(ds.baseArrayLayer ?? 0, "dstSubresource.baseArrayLayer", 0, d.layers - 1);
+		const ew = checkInt(e.width ?? 0, "extent.width", 1, 16384);
+		const eh = checkInt(e.height ?? 0, "extent.height", 1, 16384);
+		const ed = checkInt(e.depth ?? 1, "extent.depth", 1, 2048);
+		const bx = Math.ceil(ew / si.bw);
+		const by = Math.ceil(eh / si.bh);
+		const n = s.is3D ? ed : checkInt(ss.layerCount ?? 1, "srcSubresource.layerCount", 1, s.layers - sBase);
+		const sx = checkInt(r.srcOffset?.x ?? 0, "srcOffset.x", 0, 16384);
+		const sy = checkInt(r.srcOffset?.y ?? 0, "srcOffset.y", 0, 16384);
+		const sz = s.is3D ? checkInt(r.srcOffset?.z ?? 0, "srcOffset.z", 0, 2048) : sBase;
+		const dx = checkInt(r.dstOffset?.x ?? 0, "dstOffset.x", 0, 16384);
+		const dy = checkInt(r.dstOffset?.y ?? 0, "dstOffset.y", 0, 16384);
+		const dz = d.is3D ? checkInt(r.dstOffset?.z ?? 0, "dstOffset.z", 0, 2048) : dBase;
+		const src = { texture: s.tex, mipLevel: smip, origin: [sx, sy, sz] };
+		const dst = { texture: d.tex, mipLevel: dmip, origin: [dx, dy, dz] };
 		const sSize = [bx * si.bw, by * si.bh, n];
+		this.chargeCopies(1);
 		if (s.format === d.format || srgbTwin(s.format) === d.format) {
 			this.enc.copyTextureToTexture(src, dst, sSize);
 			return;
@@ -794,7 +909,9 @@ class Exec {
 		const ds2 = hasDepth(s.format) || hasStencil(s.format) || hasDepth(d.format) || hasStencil(d.format);
 		if (ds2 || si.bpb !== di.bpb || s.samples > 1) throw new Error(`vkCmdCopyImage from ${s.format} to ${d.format} is unsupported (not size-compatible, or depth/stencil or multisampled)`);
 		const bytesPerRow = alignUp(bx * si.bpb, 256);
-		const tmp = this.dev.createBuffer({ size: Math.max(4, bytesPerRow * by * n), usage: BU.COPY_SRC | BU.COPY_DST, label: "kwvk image copy" });
+		const tmpSize = Math.max(4, bytesPerRow * by * n);
+		this.chargeScratch(tmpSize);
+		const tmp = this.dev.createBuffer({ size: tmpSize, usage: BU.COPY_SRC | BU.COPY_DST, label: "kwvk image copy" });
 		this.scratch.push(tmp);
 		const layout = { buffer: tmp, offset: 0, bytesPerRow, rowsPerImage: by };
 		this.enc.copyTextureToBuffer(src, layout, sSize);
@@ -807,16 +924,30 @@ class Exec {
 
 	clearImage(imgId: number, ranges: any[], color: any, ds: any): void {
 		const img = this.c.get(imgId, "image");
-		for (const r of ranges || [{}]) {
-			const levels = Math.min(isWhole(r.levelCount) || r.levelCount === UNUSED ? img.mipLevels - (r.baseMipLevel || 0) : r.levelCount ?? 1, img.mipLevels);
-			const layers = Math.min(isWhole(r.layerCount) || r.layerCount === UNUSED ? img.layers - (r.baseArrayLayer || 0) : r.layerCount ?? 1, img.layers);
+		const list = ranges === undefined || ranges === null ? [{}] : assertArr(ranges, "clearImage.ranges", VK_MAX_CLEAR_IMAGE_RANGES);
+		let clearPasses = 0;
+		for (const r of list) {
+			if (!r || typeof r !== "object") throw new Error("bad clearImage subresource range");
+			const baseMip = checkInt(r.baseMipLevel ?? 0, "baseMipLevel", 0, img.mipLevels - 1);
+			const baseLayer = checkInt(r.baseArrayLayer ?? 0, "baseArrayLayer", 0, img.layers - 1);
+			const levels = r.levelCount === undefined || isWhole(r.levelCount) || r.levelCount === UNUSED
+				? img.mipLevels - baseMip
+				: checkInt(r.levelCount, "levelCount", 0, img.mipLevels - baseMip);
+			const layers = r.layerCount === undefined || isWhole(r.layerCount) || r.layerCount === UNUSED
+				? img.layers - baseLayer
+				: checkInt(r.layerCount, "layerCount", 0, img.layers - baseLayer);
+			const count = levels * layers;
+			clearPasses += count;
+			if (clearPasses > VK_MAX_CLEAR_IMAGE_PASSES)
+				throw new Error(`clearImage pass count (${clearPasses}) exceeds limit ${VK_MAX_CLEAR_IMAGE_PASSES}`);
+			this.chargePasses(count);
 			for (let m = 0; m < levels; m++) {
 				for (let l = 0; l < layers; l++) {
-					const view = this.renderableView(img, (r.baseMipLevel || 0) + m, (r.baseArrayLayer || 0) + l);
+					const view = this.renderableView(img, baseMip + m, baseLayer + l);
 					const desc: any = { colorAttachments: [] };
 					if (ds) {
 						const a: any = { view };
-						const mask = r.aspectMask ?? 6;
+						const mask = (r.aspectMask ?? 6) & 0x7;
 						if (hasDepth(img.format)) Object.assign(a, mask & 2 ? { depthLoadOp: "clear", depthClearValue: ds.depth ?? 1 } : { depthLoadOp: "load" }, { depthStoreOp: "store" });
 						if (hasStencil(img.format)) Object.assign(a, mask & 4 ? { stencilLoadOp: "clear", stencilClearValue: ds.stencil ?? 0 } : { stencilLoadOp: "load" }, { stencilStoreOp: "store" });
 						desc.depthStencilAttachment = a;
@@ -832,20 +963,29 @@ class Exec {
 	blit(k: any): void {
 		const src = this.c.get(k.srcImage, "image");
 		const dst = this.c.get(k.dstImage, "image");
-		for (const r of k.regions || []) {
+		for (const r of assertArr(k.regions, "vkCmdBlitImage.regions", VK_MAX_BLIT_REGIONS)) {
+			if (!r || typeof r !== "object") throw new Error("bad blit region");
 			const so = r.srcOffsets;
 			const dO = r.dstOffsets;
+			if (!Array.isArray(so) || so.length < 2 || !so[0] || !so[1] || !Array.isArray(dO) || dO.length < 2 || !dO[0] || !dO[1])
+				throw new Error("bad blit offsets");
 			const ss = r.srcSubresource || {};
 			const dsub = r.dstSubresource || {};
+			const smip = checkInt(ss.mipLevel ?? 0, "srcSubresource.mipLevel", 0, src.mipLevels - 1);
+			const dmip = checkInt(dsub.mipLevel ?? 0, "dstSubresource.mipLevel", 0, dst.mipLevels - 1);
+			const sBase = checkInt(ss.baseArrayLayer ?? 0, "srcSubresource.baseArrayLayer", 0, src.layers - 1);
+			const dBase = checkInt(dsub.baseArrayLayer ?? 0, "dstSubresource.baseArrayLayer", 0, dst.layers - 1);
 			const sw = so[1].x - so[0].x;
 			const sh = so[1].y - so[0].y;
 			const dw = dO[1].x - dO[0].x;
 			const dh = dO[1].y - dO[0].y;
-			const layers = Math.min(ss.layerCount || 1, src.layers, dst.layers);
+			const maxLayers = Math.min(src.layers - sBase, dst.layers - dBase);
+			const layers = checkInt(ss.layerCount ?? 1, "srcSubresource.layerCount", 1, maxLayers);
+			this.chargeCopies(layers);
 			if (sw === dw && sh === dh && sw > 0 && sh > 0 && src.format === dst.format && so[1].z - so[0].z <= 1) {
 				this.enc.copyTextureToTexture(
-					{ texture: src.tex, mipLevel: ss.mipLevel || 0, origin: [so[0].x, so[0].y, src.is3D ? so[0].z : ss.baseArrayLayer || 0] },
-					{ texture: dst.tex, mipLevel: dsub.mipLevel || 0, origin: [dO[0].x, dO[0].y, dst.is3D ? dO[0].z : dsub.baseArrayLayer || 0] },
+					{ texture: src.tex, mipLevel: smip, origin: [so[0].x, so[0].y, src.is3D ? so[0].z : sBase] },
+					{ texture: dst.tex, mipLevel: dmip, origin: [dO[0].x, dO[0].y, dst.is3D ? dO[0].z : dBase] },
 					[sw, sh, layers],
 				);
 				continue;
@@ -853,11 +993,12 @@ class Exec {
 			if (hasDepth(dst.format) || hasStencil(dst.format) || texFormatInfo(dst.format)?.kind !== "float") {
 				throw new Error(`scaled blit of ${dst.format} is unsupported`);
 			}
+			this.chargePasses(layers);
 			const sinfo = texFormatInfo(src.format);
 			const linear = k.filter === 1 && !!(sinfo && sinfo.caps & 2);
 			const h = blitPipeline(this.c, dst.format, linear);
-			const smw = Math.max(1, src.width >> (ss.mipLevel || 0));
-			const smh = Math.max(1, src.height >> (ss.mipLevel || 0));
+			const smw = Math.max(1, src.width >> smip);
+			const smh = Math.max(1, src.height >> smip);
 			for (let l = 0; l < layers; l++) {
 				const u = new Float32Array([so[0].x / smw, so[0].y / smh, so[1].x / smw, so[1].y / smh]);
 				let x0 = dO[0].x;
@@ -877,13 +1018,13 @@ class Exec {
 				const bg = this.dev.createBindGroup({
 					layout: h.bgl,
 					entries: [
-						{ binding: 0, resource: this.renderableView(src, ss.mipLevel || 0, (ss.baseArrayLayer || 0) + l) },
+						{ binding: 0, resource: this.renderableView(src, smip, sBase + l) },
 						{ binding: 1, resource: h.sampler },
 						{ binding: 2, resource: { buffer: this.up.buf, offset: off, size: 16 } },
 					],
 				});
 				const pass = this.enc.beginRenderPass({
-					colorAttachments: [{ view: this.renderableView(dst, dsub.mipLevel || 0, (dsub.baseArrayLayer || 0) + l), loadOp: "load", storeOp: "store" }],
+					colorAttachments: [{ view: this.renderableView(dst, dmip, dBase + l), loadOp: "load", storeOp: "store" }],
 				});
 				pass.setPipeline(h.pipeline);
 				pass.setBindGroup(0, bg);
@@ -897,33 +1038,43 @@ class Exec {
 	resolve(k: any): void {
 		const src = this.c.get(k.srcImage, "image");
 		const dst = this.c.get(k.dstImage, "image");
-		for (const r of k.regions || []) {
+		for (const r of assertArr(k.regions, "vkCmdResolveImage.regions", VK_MAX_RESOLVE_REGIONS)) {
+			if (!r || typeof r !== "object") throw new Error("bad resolve region");
 			const e = r.extent || {};
 			const ss = r.srcSubresource || {};
 			const ds = r.dstSubresource || {};
-			const sw = Math.max(1, src.width >> (ss.mipLevel || 0));
-			const sh = Math.max(1, src.height >> (ss.mipLevel || 0));
-			const dw = Math.max(1, dst.width >> (ds.mipLevel || 0));
-			const dh = Math.max(1, dst.height >> (ds.mipLevel || 0));
+			const smip = checkInt(ss.mipLevel ?? 0, "srcSubresource.mipLevel", 0, src.mipLevels - 1);
+			const dmip = checkInt(ds.mipLevel ?? 0, "dstSubresource.mipLevel", 0, dst.mipLevels - 1);
+			const sBase = checkInt(ss.baseArrayLayer ?? 0, "srcSubresource.baseArrayLayer", 0, src.layers - 1);
+			const dBase = checkInt(ds.baseArrayLayer ?? 0, "dstSubresource.baseArrayLayer", 0, dst.layers - 1);
+			const sw = Math.max(1, src.width >> smip);
+			const sh = Math.max(1, src.height >> smip);
+			const dw = Math.max(1, dst.width >> dmip);
+			const dh = Math.max(1, dst.height >> dmip);
 			const so = r.srcOffset || {};
 			const dO = r.dstOffset || {};
-			const whole = !so.x && !so.y && !dO.x && !dO.y && e.width === dw && e.height === dh && sw === dw && sh === dh;
-			let target = this.renderableView(dst, ds.mipLevel || 0, ds.baseArrayLayer || 0);
+			const ew = checkInt(e.width ?? 0, "extent.width", 1, Math.min(sw, dw));
+			const eh = checkInt(e.height ?? 0, "extent.height", 1, Math.min(sh, dh));
+			const whole = !so.x && !so.y && !dO.x && !dO.y && ew === dw && eh === dh && sw === dw && sh === dh;
+			this.chargePasses(1);
+			this.chargeCopies(1);
+			let target = this.renderableView(dst, dmip, dBase);
 			let tmp: any;
 			if (!whole) {
 				// resolve all of it into a scratch texture, then copy the region
+				this.chargeScratch(sw * sh * (dst.info?.bpb || 4));
 				tmp = this.dev.createTexture({ size: [sw, sh, 1], format: dst.format, usage: TU.RENDER_ATTACHMENT | TU.COPY_SRC, label: "kwvk resolve" });
 				target = tmp.createView();
 			}
 			const pass = this.enc.beginRenderPass({
-				colorAttachments: [{ view: this.renderableView(src, ss.mipLevel || 0, ss.baseArrayLayer || 0), resolveTarget: target, loadOp: "load", storeOp: "store" }],
+				colorAttachments: [{ view: this.renderableView(src, smip, sBase), resolveTarget: target, loadOp: "load", storeOp: "store" }],
 			});
 			pass.end();
 			if (tmp) {
 				this.enc.copyTextureToTexture(
 					{ texture: tmp, origin: [so.x || 0, so.y || 0, 0] },
-					{ texture: dst.tex, mipLevel: ds.mipLevel || 0, origin: [dO.x || 0, dO.y || 0, ds.baseArrayLayer || 0] },
-					[e.width, e.height, 1],
+					{ texture: dst.tex, mipLevel: dmip, origin: [dO.x || 0, dO.y || 0, dBase] },
+					[ew, eh, 1],
 				);
 				this.scratch.push(tmp);
 			}
@@ -934,12 +1085,23 @@ class Exec {
 		if (this.passKind !== "render") throw new Error("vkCmdClearAttachments outside a render pass");
 		const rp = this.rp!;
 		const sp = rp.pass.subpasses[rp.subpass];
-		for (const a of k.attachments || []) {
-			const isColor = (a.aspectMask & 1) !== 0;
-			const target = isColor ? a.colorAttachment : -1;
+		const atts = assertArr(k.attachments, "vkCmdClearAttachments.attachments", VK_MAX_CLEAR_ATTACHMENTS);
+		const rects = assertArr(k.rects, "vkCmdClearAttachments.rects", VK_MAX_CLEAR_RECTS);
+		if (atts.length * rects.length > VK_MAX_CLEAR_QUADS)
+			throw new Error(`vkCmdClearAttachments quads (${atts.length * rects.length}) exceed limit ${VK_MAX_CLEAR_QUADS}`);
+		for (const a of atts) {
+			if (!a || typeof a !== "object") throw new Error("bad clear attachment");
+			if (!Number.isInteger(a.aspectMask)) throw new Error(`bad clear aspectMask ${String(a.aspectMask)}`);
+			const aspect = a.aspectMask & 0x7;
+			if (!aspect) continue;
+			const isColor = (aspect & 1) !== 0;
+			let target = -1;
+			if (isColor) {
+				target = checkInt(a.colorAttachment ?? 0, "colorAttachment", 0, Math.min(31, Math.max(0, sp.colorFormats.length - 1)));
+			}
 			const fmt = isColor ? sp.colorFormats[target] : sp.depthFormat;
 			if (!fmt) continue;
-			const h = clearPipeline(this.c, sp, target, a.aspectMask);
+			const h = clearPipeline(this.c, sp, target, aspect);
 			const kind = texFormatInfo(fmt)?.kind;
 			const data = new ArrayBuffer(32);
 			if (isColor) {
@@ -954,12 +1116,14 @@ class Exec {
 			const bg = this.dev.createBindGroup({ layout: h.bgl, entries: [{ binding: 0, resource: { buffer: this.up.buf, offset: off, size: 32 } }] });
 			this.pass.setPipeline(h.pipeline);
 			this.pass.setBindGroup(0, bg);
-			if (a.aspectMask & 4) this.pass.setStencilReference(dc.stencil);
-			for (const r of k.rects || []) {
-				const x = Math.max(0, r.rect.offset.x);
-				const y = Math.max(0, r.rect.offset.y);
-				const w = Math.min(r.rect.extent.width, rp.width - x);
-				const hh = Math.min(r.rect.extent.height, rp.height - y);
+			if (aspect & 4) this.pass.setStencilReference(dc.stencil);
+			this.chargeDraws(rects.length);
+			for (const r of rects) {
+				if (!r?.rect?.offset || !r?.rect?.extent) throw new Error("bad clear rect");
+				const x = Math.max(0, r.rect.offset.x | 0);
+				const y = Math.max(0, r.rect.offset.y | 0);
+				const w = Math.min(r.rect.extent.width | 0, rp.width - x);
+				const hh = Math.min(r.rect.extent.height | 0, rp.height - y);
 				if (w <= 0 || hh <= 0) continue;
 				this.pass.setScissorRect(x, y, w, hh);
 				this.pass.draw(4);
@@ -1060,11 +1224,13 @@ class Exec {
 			}
 			case "vkCmdBindDescriptorSets": {
 				const st = k.pipelineBindPoint === 1 ? this.comp : this.gfx;
-				const offs: number[] = k.dynamicOffsets || [];
+				const offs: number[] = assertArr(k.dynamicOffsets, "dynamicOffsets", 1024);
+				const sets = assertArr(k.descriptorSets, "descriptorSets", 32);
+				const firstSet = checkInt(k.firstSet ?? 0, "firstSet", 0, 31);
 				let di = 0;
-				(k.descriptorSets || []).forEach((id: number, i: number) => {
+				sets.forEach((id: number, i: number) => {
 					const set = id ? this.c.get(id, "set") : undefined;
-					const s = (k.firstSet || 0) + i;
+					const s = firstSet + i;
 					// other sets can change the refined layout (vk-host.ts refine); new offsets cannot
 					if (st.sets[s] !== set) this.stateVer++;
 					st.sets[s] = set;
@@ -1076,11 +1242,15 @@ class Exec {
 			}
 			case "vkCmdBindVertexBuffers":
 			case "vkCmdBindVertexBuffers2": {
-				(k.buffers || []).forEach((id: number, i: number) => {
-					const binding = (k.firstBinding || 0) + i;
+				const bufs = assertArr(k.buffers, "buffers", 32);
+				const firstBinding = checkInt(k.firstBinding ?? 0, "firstBinding", 0, 31);
+				const offsets = assertArr(k.offsets, "offsets", 32);
+				const strides = assertArr(k.strides, "strides", 32);
+				bufs.forEach((id: number, i: number) => {
+					const binding = firstBinding + i;
 					if (!id) return;
-					this.vbs.set(binding, { buf: this.buffer(id).buf, offset: k.offsets?.[i] || 0 });
-					if (k.strides?.length) this.ext.strides = { ...(this.ext.strides || {}), [binding]: k.strides[i] };
+					this.vbs.set(binding, { buf: this.buffer(id).buf, offset: offsets[i] || 0 });
+					if (strides.length) this.ext.strides = { ...(this.ext.strides || {}), [binding]: strides[i] };
 				});
 				break;
 			}
@@ -1175,6 +1345,7 @@ class Exec {
 				if (this.passKind === "compute") this.endPass();
 				// a pass of its own, written at its start (after the work before it), with one
 				// no-op dispatch: backends that sample at stage boundaries may not sample an empty pass
+				this.chargePasses(1);
 				const tp = this.enc.beginComputePass({ label: "kwvk timestamp", timestampWrites: { querySet: p.set, beginningOfPassWriteIndex: q } });
 				tp.setPipeline(nopPipeline(this.c));
 				tp.dispatchWorkgroups(1);
@@ -1194,6 +1365,7 @@ class Exec {
 				const stride = k.stride || w * (avail ? 2 : 1);
 				if (stride & 3 || (k.dstOffset || 0) & 3) throw new Error("unaligned query copy");
 				resolveQueries(this.dev, this.enc, p, first, n, this.scratch);
+				this.chargeCopies(Math.max(0, n));
 				const one = this.up.alloc(new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), 4);
 				for (let i = 0; i < n; i++) {
 					const at = (k.dstOffset || 0) + i * stride;
@@ -1207,14 +1379,15 @@ class Exec {
 				break;
 			}
 			case "vkCmdPushConstants": {
-				const v: number[] = k.values || [];
-				const off = k.offset || 0;
+				const v = asBytes(k.values, "vkCmdPushConstants.values", 256);
+				const off = checkInt(k.offset ?? 0, "vkCmdPushConstants.offset", 0, 256);
 				if (off + v.length > 256) throw new Error("push constants past 256 bytes");
 				this.push.set(v, off);
 				this.pushVer++;
 				break;
 			}
 			case "vkCmdDraw":
+				this.chargeDraws(1);
 				if ((k.firstVertex || k.firstInstance) && this.gfx.pipeline?.usesBase) this.baseWarn();
 				if (this.fan()) {
 					if (!(k.vertexCount >= 0 && k.vertexCount <= 1 << 22)) throw new Error("fan vertex count out of range");
@@ -1224,6 +1397,7 @@ class Exec {
 				} else if (this.flushDraw(false)) this.pass.draw(k.vertexCount, k.instanceCount ?? 1, k.firstVertex || 0, k.firstInstance || 0);
 				break;
 			case "vkCmdDrawIndexed":
+				this.chargeDraws(1);
 				if ((k.vertexOffset || k.firstInstance) && this.gfx.pipeline?.usesBase) this.baseWarn();
 				if (this.fan()) {
 					// rewritten as a list before the pass (prepareFans), for the index buffer bound now
@@ -1246,12 +1420,19 @@ class Exec {
 				// WebGPU indirect draw each; stride is unused (may be 0) at one.
 				// Only whole records inside the buffer are drawn (Vulkan's rule)
 				const rec = indexed ? 20 : 16;
-				const stride = Math.max(4, k.stride || rec);
-				const n = Math.max(0, Math.min(k.drawCount ?? 1, Math.floor((b.size - (k.offset || 0) - rec) / stride) + 1));
+				const offset = checkInt(k.offset ?? 0, "offset", 0, b.size);
+				const drawCount = checkInt(k.drawCount ?? 1, "drawCount", 0, 0xffffffff);
+				const rawStride = checkInt(k.stride ?? 0, "stride", 0, 0xffffffff);
+				const stride = Math.max(4, rawStride || rec);
+				const maxByBuf = b.size >= offset + rec ? Math.floor((b.size - offset - rec) / stride) + 1 : 0;
+				const n = Math.min(drawCount, maxByBuf);
+				if (n > VK_MAX_INDIRECT_DRAWS)
+					throw new Error(`${k.c} drawCount (${n}) exceeds limit ${VK_MAX_INDIRECT_DRAWS}`);
+				this.chargeDraws(n);
 				if (this.fan()) this.c.log("kwvk: indirect draws of triangle fans are unsupported (drawn as lists)");
 				for (let i = 0; i < n; i++) {
-					if (indexed) this.pass.drawIndexedIndirect(b, (k.offset || 0) + i * stride);
-					else this.pass.drawIndirect(b, (k.offset || 0) + i * stride);
+					if (indexed) this.pass.drawIndexedIndirect(b, offset + i * stride);
+					else this.pass.drawIndirect(b, offset + i * stride);
 				}
 				break;
 			}
@@ -1275,11 +1456,15 @@ class Exec {
 				const db = this.buffer(k.dstBuffer);
 				const s = sb.buf;
 				const d = db.buf;
-				for (const r of k.regions || []) {
+				const regions = assertArr(k.regions, "vkCmdCopyBuffer.regions", VK_MAX_COPY_REGIONS);
+				this.chargeCopies(regions.length);
+				for (const r of regions) {
+					if (!r || typeof r !== "object") throw new Error("bad buffer copy region");
 					const so = r.srcOffset || 0;
 					const dO = r.dstOffset || 0;
 					const size = r.size;
-					if (!(so >= 0 && dO >= 0 && size >= 0 && so + size <= sb.size && dO + size <= db.size)) throw new Error("buffer copy out of range");
+					if (!(Number.isInteger(so) && Number.isInteger(dO) && Number.isInteger(size) && so >= 0 && dO >= 0 && size >= 0 && so + size <= sb.size && dO + size <= db.size))
+						throw new Error("buffer copy out of range");
 					if (!(so % 4) && !(dO % 4)) {
 						// WebGPU copies whole words: the aligned part directly, an unaligned tail exactly (byteCopy)
 						const head = alignDown(size, 4);
@@ -1291,17 +1476,17 @@ class Exec {
 			}
 			case "vkCmdCopyBufferToImage":
 				this.outside();
-				for (const r of k.regions || []) this.copyBufImg(true, k.srcBuffer, k.dstImage, r);
+				for (const r of assertArr(k.regions, "vkCmdCopyBufferToImage.regions", VK_MAX_COPY_REGIONS)) this.copyBufImg(true, k.srcBuffer, k.dstImage, r);
 				break;
 			case "vkCmdCopyImageToBuffer":
 				this.outside();
-				for (const r of k.regions || []) this.copyBufImg(false, k.dstBuffer, k.srcImage, r);
+				for (const r of assertArr(k.regions, "vkCmdCopyImageToBuffer.regions", VK_MAX_COPY_REGIONS)) this.copyBufImg(false, k.dstBuffer, k.srcImage, r);
 				break;
 			case "vkCmdCopyImage": {
 				this.outside();
 				const s = this.c.get(k.srcImage, "image");
 				const d = this.c.get(k.dstImage, "image");
-				for (const r of k.regions || []) this.copyImg(s, d, r);
+				for (const r of assertArr(k.regions, "vkCmdCopyImage.regions", VK_MAX_COPY_REGIONS)) this.copyImg(s, d, r);
 				break;
 			}
 			case "vkCmdBlitImage":
@@ -1325,22 +1510,26 @@ class Exec {
 				break;
 			case "vkCmdUpdateBuffer": {
 				this.outside();
-				const data = Uint8Array.from(k.data || []);
+				const b = this.buffer(k.dstBuffer);
+				const data = asBytes(k.data, "vkCmdUpdateBuffer.data", VK_MAX_UPDATE_BUFFER);
 				const size = (data.length + 3) & ~3;
+				const dstOff = checkInt(k.dstOffset ?? 0, "dstOffset", 0, b.buf.size);
+				if ((dstOff & 3) || dstOff + size > b.buf.size) throw new Error("vkCmdUpdateBuffer out of range or unaligned");
 				const padded = new Uint8Array(size);
 				padded.set(data);
 				const off = this.up.alloc(padded, 4);
-				this.enc.copyBufferToBuffer(this.up.buf, off, this.buffer(k.dstBuffer).buf, k.dstOffset || 0, size);
+				this.enc.copyBufferToBuffer(this.up.buf, off, b.buf, dstOff, size);
 				break;
 			}
 			case "vkCmdFillBuffer": {
 				this.outside();
 				const b = this.buffer(k.dstBuffer);
-				const off = k.dstOffset || 0;
-				const size = isWhole(k.size) ? alignDown(b.size - off, 4) : k.size;
-				if (!(off >= 0 && size >= 0 && off + size <= b.buf.size)) throw new Error("fill out of range");
+				const off = checkInt(k.dstOffset ?? 0, "dstOffset", 0, b.buf.size);
+				const size = isWhole(k.size) ? alignDown(b.size - off, 4) : checkInt(k.size, "size", 0, b.buf.size);
+				if (off + size > b.buf.size) throw new Error("fill out of range");
 				if (!k.data) this.enc.clearBuffer(b.buf, off, size);
 				else {
+					if (size > MAX_UPLOAD) throw new Error("fill size exceeds upload limit");
 					const words = new Uint32Array(size >> 2).fill(k.data >>> 0);
 					const src = this.up.alloc(new Uint8Array(words.buffer), 4);
 					this.enc.copyBufferToBuffer(this.up.buf, src, b.buf, off, size);
@@ -1547,7 +1736,7 @@ fn srcByte(i: u32) -> u32 { let b = p.srcOff + i; return (src[b >> 2u] >> ((b & 
 
 function blitPipeline(c: Conn, format: string, linear: boolean): any {
 	const key = `blit:${format}:${linear}`;
-	let h = c.r.helpers.get(key);
+	let h = c.r.getHelper(key);
 	if (h) return h;
 	const dev = c.dev;
 	const module = dev.createShaderModule({
@@ -1581,13 +1770,15 @@ struct VO { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 	});
 	const sampler = dev.createSampler({ magFilter: linear ? "linear" : "nearest", minFilter: linear ? "linear" : "nearest" });
 	h = { pipeline, bgl, sampler };
-	c.r.helpers.set(key, h);
+	c.r.setHelper(key, h);
 	return h;
 }
 
 function clearPipeline(c: Conn, sp: any, target: number, aspect: number): any {
-	const key = `clear:${sp.key}:${target}:${aspect}`;
-	let h = c.r.helpers.get(key);
+	const masked = (aspect | 0) & 0x7;
+	const safeTarget = target === -1 ? -1 : checkInt(target, "clearPipeline.target", 0, 31);
+	const key = `clear:${sp.key}:${safeTarget}:${masked}`;
+	let h = c.r.getHelper(key);
 	if (h) return h;
 	const dev = c.dev;
 	const outs: string[] = [];
@@ -1619,16 +1810,16 @@ ${outs.length ? `struct FO { ${outs.join(", ")} }
 	const desc: any = {
 		layout: dev.createPipelineLayout({ bindGroupLayouts: [bgl] }),
 		vertex: { module, entryPoint: "vs" },
-		fragment: { module, entryPoint: "fs", targets: sp.colorFormats.map((f: string | null, i: number) => (f ? { format: f, writeMask: i === target ? 15 : 0 } : null)) },
+		fragment: { module, entryPoint: "fs", targets: sp.colorFormats.map((f: string | null, i: number) => (f ? { format: f, writeMask: i === safeTarget ? 15 : 0 } : null)) },
 		primitive: { topology: "triangle-strip" },
 		multisample: { count: sp.samples },
 	};
 	if (sp.depthFormat) {
-		const stencil = hasStencil(sp.depthFormat) && aspect & 4;
+		const stencil = hasStencil(sp.depthFormat) && masked & 4;
 		const face = { compare: "always", passOp: stencil ? "replace" : "keep", failOp: "keep", depthFailOp: "keep" };
 		desc.depthStencil = {
 			format: sp.depthFormat,
-			depthWriteEnabled: depth && !!(aspect & 2),
+			depthWriteEnabled: depth && !!(masked & 2),
 			depthCompare: "always",
 			stencilFront: face,
 			stencilBack: face,
@@ -1641,6 +1832,6 @@ ${outs.length ? `struct FO { ${outs.join(", ")} }
 		}
 	}
 	h = { pipeline: dev.createRenderPipeline(desc), bgl };
-	c.r.helpers.set(key, h);
+	c.r.setHelper(key, h);
 	return h;
 }
