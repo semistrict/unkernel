@@ -247,10 +247,13 @@ static void serve_program(int s, pid_t pid, int in, const int out[2], struct fra
 	uint8_t buf[16384];
 	size_t done = 0;
 	int hung_up = 0;
+	int child_alive = 1;
 
 	(void)fcntl(in, F_SETFL, O_NONBLOCK);
-	while (p[OUT].fd >= 0 || p[ERR].fd >= 0 || p[CHILD].fd >= 0) {
-		if (poll(p, sizeof(p) / sizeof(p[0]), -1) < 0) {
+	while (p[OUT].fd >= 0 || p[ERR].fd >= 0 || child_alive) {
+		int timeout = (child_alive && p[CHILD].fd < 0) ? 50 : -1;
+
+		if (poll(p, sizeof(p) / sizeof(p[0]), timeout) < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
@@ -305,6 +308,15 @@ static void serve_program(int s, pid_t pid, int in, const int out[2], struct fra
 		if (p[CHILD].fd >= 0 && p[CHILD].revents) {
 			close(p[CHILD].fd);
 			p[CHILD].fd = -1;
+			child_alive = 0;
+		} else if (child_alive && p[CHILD].fd < 0) {
+			siginfo_t info;
+
+			memset(&info, 0, sizeof(info));
+			int rc = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+
+			if ((rc == 0 && info.si_pid == pid) || (rc < 0 && errno == ECHILD))
+				child_alive = 0;
 		}
 		if (hung_up && p[HOST].fd >= 0) {
 			p[HOST].fd = -1;
