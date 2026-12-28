@@ -236,14 +236,13 @@ export class ProgramHost {
 		const { __indirect_function_table: table, kw_uk_trap, kw_uk_mmu_fault_pfn, kw_uk_tls, kw_uk_usp } = kernel;
 		if (!(table instanceof WebAssembly.Table) || typeof kw_uk_trap !== "function" || typeof kw_uk_mmu_fault_pfn !== "function") return;
 		// Nothing of the kernel but this: not its table, nor what only the host may call.
-		const env: WebAssembly.ModuleImports = {
-			memory: this.#opts.memory(),
-			kw_uk_mmu_fault: kw_uk_mmu_fault_pfn,
-			kw_uk_tls: kw_uk_tls as WebAssembly.Global,
-			__stack_pointer: kw_uk_usp as WebAssembly.Global,
-		};
+		const env: WebAssembly.ModuleImports = Object.create(null);
+		env.memory = this.#opts.memory();
+		env.kw_uk_mmu_fault = kw_uk_mmu_fault_pfn;
+		env.kw_uk_tls = kw_uk_tls as WebAssembly.Global;
+		env.__stack_pointer = kw_uk_usp as WebAssembly.Global;
 		for (const [name, value] of Object.entries(kernel)) {
-			if (typeof value === "function" && !(name in env) && isAllowedMmuEnvFunc(name)) env[name] = value;
+			if (typeof value === "function" && !Object.hasOwn(env, name) && isAllowedMmuEnvFunc(name)) env[name] = value;
 		}
 		this.#env = env;
 		this.#slots = new InstanceSlots(table);
@@ -321,7 +320,21 @@ export class ProgramHost {
 					this.#opts.log?.(`[host] cannot start a program: ${(e as Error)?.message ?? e}`);
 					return e instanceof RangeError ? ENOMEM : ENOEXEC;
 				};
-				const imports: WebAssembly.Imports = { env: { ...this.#env, pt: pt.memory } };
+				const env: WebAssembly.ModuleImports = Object.assign(Object.create(null), this.#env);
+				env.pt = pt.memory;
+				const imports: WebAssembly.Imports = Object.create(null);
+				imports.env = env;
+				for (const imp of WebAssembly.Module.imports(module)) {
+					if (imp.module !== "env" || !Object.hasOwn(env, imp.name)) {
+						return failed(new Error(`disallowed program import ${imp.module}.${imp.name}`));
+					}
+					const val = env[imp.name];
+					const ok = (imp.kind === "function" && typeof val === "function")
+						|| (imp.kind === "memory" && val instanceof WebAssembly.Memory)
+						|| (imp.kind === "table" && val instanceof WebAssembly.Table)
+						|| (imp.kind === "global" && val instanceof WebAssembly.Global);
+					if (!ok) return failed(new Error(`disallowed program import kind ${imp.kind} for ${imp.module}.${imp.name}`));
+				}
 				try {
 					return started(new WebAssembly.Instance(module, imports));
 				} catch {

@@ -1079,25 +1079,33 @@ class Program {
 				throw new ProcExit(code);
 			},
 		};
-		const out: Record<string, Record<string, unknown>> = {};
+		const out: Record<string, Record<string, unknown>> = Object.create(null);
+		const ensureNs = (mod: string): Record<string, unknown> => {
+			if (!Object.hasOwn(out, mod)) out[mod] = Object.create(null);
+			return out[mod]!;
+		};
 		for (const imp of WebAssembly.Module.imports(module)) {
 			if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") {
-				(out[imp.module] ??= {})[imp.name] = this.memory;
+				if (!this.memory) throw new Error(`disallowed WASI import ${imp.module}.${imp.name}: no shared memory`);
+				ensureNs(imp.module)[imp.name] = this.memory;
 				continue;
 			}
 			if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") {
 				// The new thread's tid (kwwasi's pthread for it has connected; the owner starts its worker), or a negative errno.
-				(out[imp.module] ??= {})[imp.name] = (arg: number) => {
+				ensureNs(imp.module)[imp.name] = (arg: number) => {
 					if (!this.#ch) return -E.NOTSUP;
 					const r = this.#call(R_SPAWN, new Enc().u32(arg)) as Reply;
 					return r.err ? -r.err : this.#u32(r) | 0;
 				};
 				continue;
 			}
-			if (!WASI_MODULES.includes(imp.module) || imp.kind !== "function") continue;
-			const ns = (out[imp.module] ??= {});
-			const r = (imp.module === "wasi_unstable" ? remote0 : remote)[imp.name];
-			const l = local[imp.name];
+			if (!WASI_MODULES.includes(imp.module) || imp.kind !== "function") {
+				throw new Error(`disallowed WASI import ${imp.module}.${imp.name} (${imp.kind})`);
+			}
+			const ns = ensureNs(imp.module);
+			const remoteTable = imp.module === "wasi_unstable" ? remote0 : remote;
+			const r = Object.hasOwn(remoteTable, imp.name) ? remoteTable[imp.name] : undefined;
+			const l = Object.hasOwn(local, imp.name) ? local[imp.name] : undefined;
 			if (r) {
 				ns[imp.name] = this.#ch ? r : new WebAssembly.Suspending(r as (...a: any[]) => Promise<number>);
 			} else if (l) {

@@ -1,0 +1,79 @@
+Subject: [PATCH] wasm: unikernel: require user ownership in MAP_FIXED and MADV_DONTNEED
+
+Verify that the target range of mmap(MAP_FIXED) and madvise(MADV_DONTNEED)
+belongs to user-owned mappings (uk_priv, uk_brk, or uk_allocs) rather than
+arbitrary guest kernel RAM.
+
+---
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -385,6 +385,48 @@
+ static inline bool uk_valid_ram_range(unsigned long addr, size_t len)
+ {
+ 	return addr >= memory_start && addr <= memory_end && len <= memory_end - addr;
++}
++
++static bool uk_user_owns_range(unsigned long addr, size_t len)
++{
++	unsigned long cur = addr;
++	unsigned long end;
++
++	if (!uk_valid_ram_range(addr, len))
++		return false;
++	if (!len)
++		return true;
++	end = addr + len;
++
++	if (kw_uk_arena_start && addr >= kw_uk_arena_start && end <= uk_priv_cur)
++		return true;
++	if (uk_brk_base && addr >= uk_brk_base && end <= uk_brk_cur)
++		return true;
++
++	mutex_lock(&uk_allocs_lock);
++	while (cur < end) {
++		unsigned long best = cur;
++		struct uk_alloc *rec;
++
++		if (kw_uk_arena_start && cur >= kw_uk_arena_start && cur < uk_priv_cur)
++			best = max(best, min(uk_priv_cur, end));
++		if (uk_brk_base && cur >= uk_brk_base && cur < uk_brk_cur)
++			best = max(best, min(uk_brk_cur, end));
++		list_for_each_entry(rec, &uk_allocs, list) {
++			unsigned long rstart = (unsigned long)rec->addr;
++			unsigned long rend = rstart + rec->size;
++
++			if (rstart <= cur && rend > cur)
++				best = max(best, min(rend, end));
++		}
++		if (best == cur) {
++			mutex_unlock(&uk_allocs_lock);
++			return false;
++		}
++		cur = best;
++	}
++	mutex_unlock(&uk_allocs_lock);
++	return true;
+ }
+ 
+ static inline bool uk_page_align_checked(unsigned long len, unsigned long *out)
+@@ -674,7 +716,7 @@
+ 
+ 		if (offset_in_page(addr))
+ 			return -EINVAL;
+-		if (!uk_valid_ram_range(addr, len))
++		if (!uk_user_owns_range(addr, len))
+ 			return -ENOMEM;
+ 		if (!(flags & MAP_ANONYMOUS) && (long)fd >= 0) {
+ 			f = fget(fd);
+@@ -968,7 +1010,9 @@
+ 		 *   would wipe the file).
+ 		 * - MAP_PRIVATE / read-only file buffers: reload from the backing file.
+ 		 */
+-		if (uk_valid_ram_range(addr, alen)) {
++		if (!uk_user_owns_range(addr, alen))
++			return -ENOMEM;
++		{
+ 			unsigned long cur = addr;
+ 			unsigned long aend = addr + alen;
+ 

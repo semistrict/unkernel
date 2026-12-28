@@ -263,3 +263,40 @@ it("an error in a program's exit handler is printed and fails with status 1 with
 	assert.match(stderr, /^runs=1 .*exit check failed/s);
 	assert.doesNotMatch(stderr, /runs=2/);
 });
+
+it("locks down Function/AsyncFunction/GeneratorFunction constructors and strips host env in worker", async () => {
+	const orig = process.env.KWJS_HOST_SECRET_TEST;
+	process.env.KWJS_HOST_SECRET_TEST = "super-secret-host-value";
+	try {
+		const ended = await run(`(async () => {
+			const f = (function(){}).constructor;
+			const af = (async function(){}).constructor;
+			const gf = (function*(){}).constructor;
+			const agf = (async function*(){}).constructor;
+			if (!f.__kwjsWrapped || !af.__kwjsWrapped || !gf.__kwjsWrapped || !agf.__kwjsWrapped) {
+				throw new Error("unwrapped dynamic constructor");
+			}
+			// Dynamic import via prototype constructor must route through __kwjs_import__, never host Node
+			let routed = [];
+			const origImport = globalThis.__kwjs_import__;
+			globalThis.__kwjs_import__ = async (spec) => { routed.push(spec); return {}; };
+			try {
+				await f("/* __dynamic_import__ */ return import('node:child_process')")();
+				await af("return await import('node:fs')")();
+			} finally {
+				globalThis.__kwjs_import__ = origImport;
+			}
+			if (routed.join(",") !== "node:child_process,node:fs") {
+				throw new Error("unexpected routed imports: " + routed.join(","));
+			}
+			if (process.env.KWJS_HOST_SECRET_TEST !== undefined) {
+				throw new Error("host env leaked into guest process");
+			}
+			process.stderr.write("ok");
+		})()`);
+		assert.deepEqual(ended, { code: 0, stderr: "ok" });
+	} finally {
+		if (orig === undefined) delete process.env.KWJS_HOST_SECRET_TEST;
+		else process.env.KWJS_HOST_SECRET_TEST = orig;
+	}
+});

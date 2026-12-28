@@ -163,7 +163,9 @@ export function Browser({ id }: { id: string }) {
 			</div>
 			<div className="relative min-h-0 flex-1 bg-white">
 				{src
-					? <iframe key={nav} ref={frame} id={ids.frame} src={src} data-kw-preview={`${previewUrl(here.port, "")}/`} title={`The guest's port ${here.port}`}
+					? <iframe key={nav} ref={frame} id={ids.frame} src={src}
+						sandbox="allow-scripts allow-forms allow-downloads allow-popups"
+						data-kw-preview={`${previewUrl(here.port, "")}/`} title={`The guest's port ${here.port}`}
 						className="absolute inset-0 h-full w-full border-0" allow="fullscreen" onLoad={onLoad} />
 					: <p className="absolute inset-0 bg-bg p-4 font-mono text-[12px] text-muted">{wait}</p>}
 			</div>

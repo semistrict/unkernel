@@ -22,6 +22,14 @@ import { errorText } from "./output.ts";
 
 const CRYPTO_ALGS = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"] as const;
 const ZLIB_FORMATS = ["gzip", "deflate", "deflate-raw"] as const;
+/** Maximum output bytes accepted from host zlib compression/decompression (guards against decompression bombs). */
+const MAX_ZLIB_OUTPUT = 32 << 20;
+/** Maximum START frame payload and argument/environment counts. */
+const MAX_JS_START_BYTES = 4 << 20;
+const MAX_JS_ARGC = 8192;
+const MAX_JS_ENVC = 4096;
+/** Maximum concurrent guest JS sessions per server. */
+const MAX_JS_SESSIONS = 64;
 
 async function runHostCrypto(payload: Uint8Array): Promise<{ err: number; data: Uint8Array }> {
 	if (payload.byteLength < 8) return { err: 22, data: new Uint8Array(0) };
@@ -63,6 +71,7 @@ async function runHostZlib(payload: Uint8Array): Promise<{ err: number; data: Ui
 		const stream = decompress ? new DecompressionStream(fmt) : new CompressionStream(fmt);
 		const writer = stream.writable.getWriter();
 		const writeDone = writer.write(input as BufferSource).then(() => writer.close());
+		writeDone.catch(() => {});
 		const chunks: Uint8Array[] = [];
 		let total = 0;
 		const reader = stream.readable.getReader();
@@ -70,8 +79,13 @@ async function runHostZlib(payload: Uint8Array): Promise<{ err: number; data: Ui
 			const { done, value } = await reader.read();
 			if (done) break;
 			if (value) {
-				chunks.push(value);
 				total += value.byteLength;
+				if (total > MAX_ZLIB_OUTPUT) {
+					await reader.cancel().catch(() => {});
+					await writer.abort().catch(() => {});
+					return { err: 27, data: new Uint8Array(0) }; // EFBIG
+				}
+				chunks.push(value);
 			}
 		}
 		await writeDone;
@@ -206,7 +220,12 @@ interface RunContext {
 	getTlsModule: () => Promise<WebAssembly.Module | undefined>;
 }
 
-/** Start the host-JS execution server on `vsock` (default port 1023). */
+/**
+ * Start the host-JS execution server on `vsock` (default port 1023).
+ *
+ * SECURITY: Host JS execution runs outside the guest sandbox (JS constructor wrapping is
+ * defense-in-depth, not a security boundary). Enable for trusted guests only.
+ */
 export function serveJsProgramsWith(vsock: Vsock, opts: JsExecOptions & JsExecSpawn): JsExecServer {
 	const port = opts.port ?? JS_EXEC_PORT;
 	const log = opts.log ?? (() => {});
@@ -247,7 +266,7 @@ async function acceptConn(conn: VsockConnection, ctx: RunContext): Promise<void>
 	const hv = view(head);
 	const op = hv.getUint32(0, true);
 	const len = hv.getUint32(4, true);
-	if ((op !== OP_START && op !== OP_EVENT_CONN) || len > JS_MAX_FRAME) {
+	if ((op !== OP_START && op !== OP_EVENT_CONN) || len > (op === OP_START ? MAX_JS_START_BYTES : JS_MAX_FRAME)) {
 		ctx.log(`[kwjs] bad first frame (op ${op}, ${len} bytes)`);
 		return conn.reset();
 	}
@@ -299,9 +318,11 @@ function parseStart(payload: Uint8Array, hostNowNs: bigint): { version: number; 
 	const cwd = str();
 	const execPath = str();
 	const argc = u32();
+	if (argc > MAX_JS_ARGC || argc * 4 > payload.length - at) throw new RangeError("too many START arguments");
 	const argv: string[] = [];
 	for (let i = 0; i < argc; i++) argv.push(str());
 	const envc = u32();
+	if (envc > MAX_JS_ENVC || envc * 4 > payload.length - at) throw new RangeError("too many START environment variables");
 	const env: Record<string, string> = {};
 	for (let i = 0; i < envc; i++) {
 		const kv = str();
@@ -344,6 +365,10 @@ async function startSession(conn: VsockConnection, reader: ByteReader, payload: 
 	}
 	if (!jsSharedChannelAvailable()) {
 		sendExit(126, "kwjs: host requires SharedArrayBuffer + Atomics.waitAsync (cross-origin isolation in browsers, or Node)\n");
+		return;
+	}
+	if (ctx.sessions.size >= MAX_JS_SESSIONS) {
+		sendExit(126, `kwjs: too many concurrent JS sessions (max ${MAX_JS_SESSIONS})\n`);
 		return;
 	}
 

@@ -67,3 +67,29 @@ test("readRGBA() converts packed and padded rows in both pixel formats", () => {
 		assert.deepEqual(frame.data, expected, `format ${format}, pad ${pad}`);
 	}
 });
+
+test("wasm_driver_fb_attach and setScanout reject zero or oversized dimensions", () => {
+	const mem = new WebAssembly.Memory({ initial: 16 }); // 1 MiB
+	const logs: string[] = [];
+	const display = new DisplayHost({ enabled: true, memory: () => mem, log: (m) => logs.push(m) });
+	const attach = display.imports().wasm_driver_fb_attach as (p: bigint, w: number, h: number, s: number, f: number) => number;
+
+	// Zero width / zero height must be refused
+	assert.equal(attach(64n, 0, 100, 400, FOURCC_XRGB8888), 0);
+	assert.equal(display.mode, null);
+	assert.equal(attach(64n, 100, 0, 400, FOURCC_XRGB8888), 0);
+	assert.equal(display.mode, null);
+	// Oversized dimension (> 4096) must be refused
+	assert.equal(attach(64n, 4097, 1, 4097 * 4, FOURCC_XRGB8888), 0);
+	assert.equal(display.mode, null);
+	// setScanout with zero or oversized dimension must be refused
+	display.setScanout({ mode: { width: 0, height: 100, stride: 0, format: FOURCC_XRGB8888 }, pixels: () => new Uint8Array(0) });
+	assert.equal(display.mode, null);
+	display.setScanout({ mode: { width: 100, height: 0, stride: 400, format: FOURCC_XRGB8888 }, pixels: () => new Uint8Array(0) });
+	assert.equal(display.mode, null);
+	display.setScanout({ mode: { width: 5000, height: 1, stride: 20000, format: FOURCC_XRGB8888 }, pixels: () => new Uint8Array(20000) });
+	assert.equal(display.mode, null);
+	// Valid 64x64 attaches cleanly
+	attach(64n, 64, 64, 64 * 4, FOURCC_XRGB8888);
+	assert.deepEqual(display.mode, { width: 64, height: 64, stride: 256, format: FOURCC_XRGB8888 });
+});

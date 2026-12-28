@@ -9,8 +9,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
 import tls from "node:tls";
-import { ip4, type NetBackend, type NetConnection, type NetConnectionEvents, type NetDatagramEvents } from "../js/core/net.ts";
-import { policyBackend, sniffHttp, sniffTls, type NetPolicyInfo, type NetPolicyVerdict } from "../js/core/net-policy.ts";
+import { NetStack, ip4, type NetBackend, type NetConnection, type NetConnectionEvents, type NetDatagramEvents } from "../js/core/net.ts";
+import { denyPrivatePolicy, isPrivateIPv4, isPrivateOrReservedIp, policyBackend, sniffHttp, sniffTls, type NetPolicyInfo, type NetPolicyVerdict } from "../js/core/net-policy.ts";
 import { directBackend } from "../js/node/net.ts";
 import { mkStack, tcp, until, withWisp } from "./net-helpers.ts";
 
@@ -464,4 +464,38 @@ test("over Wisp: the policy sees the placeholder address, its looked-up name and
 		assert.deepEqual(joined(echoed), Buffer.from(h));
 		c.destroy();
 	});
+});
+
+test("isPrivateOrReservedIp and NetStack allowPrivate=false deny loopback, RFC1918, CGNAT, link-local/metadata, and private IPv6", async () => {
+	for (const priv of [
+		"127.0.0.1", "127.255.255.254", "10.0.0.1", "172.16.0.1", "172.31.255.254",
+		"192.168.1.1", "100.64.0.1", "100.127.255.254", "169.254.169.254", "0.0.0.0",
+		"::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "::ffff:169.254.169.254", "::ffff:10.0.0.1",
+	]) {
+		assert.equal(isPrivateOrReservedIp(priv), true, `expected private: ${priv}`);
+	}
+	for (const pub of ["1.1.1.1", "8.8.8.8", "93.184.215.14", "172.32.0.1", "100.128.0.1", "2606:4700::1111"]) {
+		assert.equal(isPrivateOrReservedIp(pub), false, `expected public: ${pub}`);
+	}
+	assert.equal(isPrivateIPv4(ip4("169.254.169.254")), true);
+	assert.equal(isPrivateIPv4(ip4("1.1.1.1")), false);
+
+	const policy = denyPrivatePolicy();
+	assert.equal(policy({ transport: "tcp", host: "169.254.169.254", port: 80 }), false);
+	assert.equal(policy({ transport: "tcp", host: "127.0.0.1", port: 80 }), false);
+	assert.equal(policy({ transport: "tcp", host: "93.184.215.14", port: 443 }), true);
+	const allowHostPolicy = denyPrivatePolicy({ allowHost: true });
+	assert.equal(allowHostPolicy({ transport: "tcp", host: "127.0.0.1", port: 80 }), true);
+	assert.equal(allowHostPolicy({ transport: "tcp", host: "169.254.169.254", port: 80 }), false);
+
+	const { backend } = fakeInner();
+	const stack = new NetStack({ backend, hostLoopback: false, allowPrivate: false });
+	assert.equal(stack.backendHost(ip4("10.0.2.2")), null, "gateway/host loopback denied by default");
+	assert.equal(stack.backendHost(ip4("169.254.169.254")), null, "cloud metadata denied");
+	assert.equal(stack.backendHost(ip4("10.0.0.1")), null, "RFC1918 10/8 denied");
+	assert.equal(stack.backendHost(ip4("172.16.5.4")), null, "RFC1918 172.16/12 denied");
+	assert.equal(stack.backendHost(ip4("192.168.1.1")), null, "RFC1918 192.168/16 denied");
+	assert.equal(stack.backendHost(ip4("100.64.0.1")), null, "CGNAT 100.64/10 denied");
+	assert.equal(stack.backendHost(ip4("93.184.215.14")), "93.184.215.14", "public IP allowed");
+	stack.close();
 });

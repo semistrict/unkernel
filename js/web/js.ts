@@ -101,7 +101,12 @@ async function loadWebTlsModule(): Promise<WebAssembly.Module | undefined> {
 	})());
 }
 
-/** Run guest JS/Node programs (kwjs, vsock port 1023) in browsers, each in a Web Worker. */
+/**
+ * Run guest JS/Node programs (kwjs, vsock port 1023) in browsers, each in a Web Worker.
+ *
+ * SECURITY: Host JS execution runs in the page origin outside the guest sandbox (JS constructor
+ * wrapping is defense-in-depth, not a security boundary). Enable for trusted guests only.
+ */
 export function serveJsPrograms(vsock: Vsock, opts: JsExecOptions = {}): JsExecServer {
 	return serveJsProgramsWith(vsock, { ...opts, spawn: spawnWebJs, loadSqliteModule: loadWebSqliteModule, loadTlsModule: loadWebTlsModule });
 }

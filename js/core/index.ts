@@ -25,7 +25,7 @@ export { wispBackend } from "./net-wisp.ts";
 export type { WispBackend, WispBackendOptions } from "./net-wisp.ts";
 export { fetchRoutes } from "./net-fetch.ts";
 export type { FetchRoute, FetchRoutesBackend, FetchRoutesOptions } from "./net-fetch.ts";
-export { policyBackend } from "./net-policy.ts";
+export { denyPrivatePolicy, isPrivateIPv4, isPrivateOrReservedIp, policyBackend } from "./net-policy.ts";
 export type { NetPolicy, NetPolicyInfo, NetPolicyVerdict, PolicyBackend, PolicyBackendOptions, SniffProtocol } from "./net-policy.ts";
 export { ANSI, ConsoleRouter, IMPORTANT, KSTAMP } from "./console.ts";
 export type { ConsoleRouterOptions, KernelLineInfo } from "./console.ts";

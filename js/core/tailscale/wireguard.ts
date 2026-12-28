@@ -79,6 +79,10 @@ const MAX_TIMER_HANDSHAKES = REKEY_ATTEMPT_TIME / REKEY_TIMEOUT;
 const REKEY_TIMEOUT_JITTER_MAX = 334;
 const MAX_STAGED = 128;
 const UNDER_LOAD_PER_SECOND = 64;
+/** Per-sender token bucket for inbound handshake initiations (burst 8, refill 2/sec). */
+const INIT_BUCKET_BURST = 8;
+const INIT_BUCKET_REFILL_MS = 500;
+const INIT_BUCKET_MAX_SENDERS = 512;
 
 const MSG_INITIATION = 1;
 const MSG_RESPONSE = 2;
@@ -315,6 +319,7 @@ export class WgDevice {
 	#cookieSecretTime: number;
 	#loadWindow = 0;
 	#loadCount = 0;
+	#initBuckets = new Map<string, { tokens: number; last: number }>();
 	#lastTsSec = 0;
 	#lastTsNsec = 0;
 	#nonce = new Uint8Array(12);
@@ -430,7 +435,7 @@ export class WgDevice {
 		if (dg[1] !== 0 || dg[2] !== 0 || dg[3] !== 0) return;
 		if (type === MSG_TRANSPORT && dg.length >= TRANSPORT_MIN) this.#receiveTransport(dg);
 		else if (type === MSG_INITIATION && dg.length === INITIATION_SIZE) {
-			if (this.#checkMacs(sender, dg)) this.#receiveInitiation(dg);
+			if (this.#allowInitiation(sender) && this.#checkMacs(sender, dg)) this.#receiveInitiation(dg);
 		} else if (type === MSG_RESPONSE && dg.length === RESPONSE_SIZE) {
 			if (this.#checkMacs(sender, dg)) this.#receiveResponse(dg);
 		} else if (type === MSG_COOKIE && dg.length === COOKIE_SIZE) this.#receiveCookie(dg);
@@ -448,6 +453,7 @@ export class WgDevice {
 		this.#routes4 = [];
 		this.#routes6 = [];
 		this.#routeCache.clear();
+		this.#initBuckets.clear();
 		this.#priv.fill(0);
 	}
 
@@ -666,6 +672,33 @@ export class WgDevice {
 			this.#cookieSecretTime = now;
 		}
 		return this.#cookieSecret;
+	}
+
+	/** Per-sender token bucket limiting handshake initiations before MAC / X25519 work. */
+	#allowInitiation(sender: Uint8Array | null): boolean {
+		const key = sender ? hex(sender) : "";
+		const now = this.#clock.now();
+		let b = this.#initBuckets.get(key);
+		if (!b) {
+			if (this.#initBuckets.size >= INIT_BUCKET_MAX_SENDERS) {
+				this.#initBuckets.delete(this.#initBuckets.keys().next().value!);
+			}
+			b = { tokens: INIT_BUCKET_BURST, last: now };
+			this.#initBuckets.set(key, b);
+		} else {
+			const elapsed = Math.max(0, now - b.last);
+			const refill = Math.floor(elapsed / INIT_BUCKET_REFILL_MS);
+			if (refill > 0) {
+				b.tokens = Math.min(INIT_BUCKET_BURST, b.tokens + refill);
+				b.last = now;
+			}
+			// Keep LRU order
+			this.#initBuckets.delete(key);
+			this.#initBuckets.set(key, b);
+		}
+		if (b.tokens <= 0) return false;
+		b.tokens--;
+		return true;
 	}
 
 	#underLoad(): boolean {

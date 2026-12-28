@@ -324,6 +324,7 @@ export class SerialDevice {
 		case "rx":
 			// Not for this session (the host resets its credit at each open and close).
 			if (m.gen !== p.gen || !p.open || p.hung || !m.data.length) break;
+			if (this.rxPending(m.port) + m.data.length > 256 * 1024) break;
 			p.rx.push(m.data);
 			p.events |= SERIAL_EV_RX;
 			this.#raise();
@@ -420,8 +421,10 @@ export class SerialDevice {
 					this.stats.shortWrites++;
 				}
 				if (n <= 0) return 0;
+				const mem = u8();
 				const at = Number(buf);
-				const data = u8().slice(at, at + n);
+				if (!Number.isSafeInteger(at) || at < 0 || at + n > mem.byteLength) return 0;
+				const data = mem.slice(at, at + n);
 				p.txOut += n;
 				this.stats.txBytes += n;
 				this.send({ op: "write", port: port >>> 0, data });
@@ -433,6 +436,7 @@ export class SerialDevice {
 				if (!p || !room || !p.rx.length) return 0;
 				const mem = u8();
 				let at = Number(buf), n = 0;
+				if (!Number.isSafeInteger(at) || at < 0 || at + room > mem.byteLength) return 0;
 				while (n < room && p.rx.length) {
 					const c = p.rx[0]!;
 					const take = Math.min(room - n, c.length - p.rxOff);
@@ -854,20 +858,20 @@ export class SerialHost implements Serial {
 			s.config = decodeSerialConfig(m.baud, m.cfg, s.config);
 			s.configAt = performance.now();
 			s.configSeq++;
-			if (s.gen && !s.hung) {
+			if (s.gen && !s.hung && s.ops.length < 1024) {
 				s.ops.push({ k: "config", config: s.config, seq: s.configSeq });
 				this.#pump(slot);
 			}
 			break;
 		case "signals":
 			s.signals = m.signals;
-			if ((s.gen && !s.hung) || s.phase === "open" || s.ops.length) {
+			if (((s.gen && !s.hung) || s.phase === "open" || s.ops.length) && s.ops.length < 1024) {
 				s.ops.push({ k: "signals", bits: m.signals });
 				this.#pump(slot);
 			}
 			break;
 		case "write":
-			if (!s.gen || s.hung || !s.backend) {
+			if (!s.gen || s.hung || !s.backend || s.ops.length >= 1024) {
 				this.#up({ op: "written", port: slot, gen: s.gen, n: m.data.length });
 				break;
 			}

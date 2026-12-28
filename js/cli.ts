@@ -51,7 +51,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
        [--data FILE [--data-template FILE.kwsparse.gz]]
-       [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
+       [--no-net | --net-wisp URL] [--net-mtu N] [--allow-host] [--allow-private] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
@@ -136,7 +136,11 @@ one (custom section unkernel.datadisk), else vendor/build/disk/kwdata.kwsparse.g
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
-The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
+The guest is 10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3. By default, host
+loopback (10.0.2.2 -> 127.0.0.1), private networks (RFC1918, CGNAT, ULA), and
+link-local/cloud metadata addresses (169.254.0.0/16, including 169.254.169.254)
+are denied: pass --allow-host to allow 10.0.2.2 -> host 127.0.0.1, and
+--allow-private to allow private and link-local/metadata IP ranges.
 --net-wisp URL sends the guest's TCP and UDP through a Wisp server instead.
 --tailscale (or any --tailscale-* option) also joins a tailnet: the guest
 reaches its peers' 100.x addresses through a Tailscale node relayed over
@@ -261,6 +265,11 @@ file and socket I/O in the guest, as that process; killing kwwasi ends the
 program. It needs vsock, and kwwasi registered in
 the guest (the kw layer's /usr/lib/kw/rc does it at boot, also in the base
 shell).
+
+--js runs guest JS/Node programs (kwjs, vsock port 1023) in host Worker
+threads. WARNING: host JS execution runs outside the guest sandbox (JS
+constructor wrapping is defense-in-depth, not a security boundary); enable
+--js for trusted guests only.
 
 --shm gives the guest kwshm (/dev/kwshm: guest programs export shmem files to
 the host, which reads and writes their pages in place; the SDK's vm.shm). The
@@ -569,6 +578,8 @@ const log = (m: string) => process.stderr.write(m + "\n");
 const wisp = opt("net-wisp");
 const mtu = opt("net-mtu");
 const useNet = !flag("no-net");
+const allowHost = flag("allow-host");
+const allowPrivate = flag("allow-private");
 // --tailscale*: the network is a spec with `tailscale` (in both modes), its state kept in a file.
 // Only a flag turns it on; TS_AUTHKEY in the environment is then a source for the key, never a switch.
 const tsStatePath = opt("tailscale-state");
@@ -586,12 +597,14 @@ const onTailscale = (e: TailscaleEvent) => {
 	}
 };
 // With --worker (or --tailscale-*) the network is a spec.
+// Default CLI posture denies host loopback (10.0.2.2) and private/link-local/metadata ranges
+// unless --allow-host / --allow-private are explicitly passed.
 const netSpec: NetSpec | undefined = useNet && (worker || tailscale)
-	? { kind: "net", backend: wisp ? { kind: "wisp", servers: wisp } : { kind: "direct" }, hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, tailscale }
+	? { kind: "net", backend: wisp ? { kind: "wisp", servers: wisp } : { kind: "direct" }, hostLoopback: !wisp && allowHost, allowPrivate, mtu: mtu ? Number(mtu) : undefined, tailscale }
 	: undefined;
 const net = !useNet || netSpec ? undefined : new NetStack({
 	backend: wisp ? wispBackend(wisp, { log }) : directBackend(),
-	hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, log,
+	hostLoopback: !wisp && allowHost, allowPrivate, mtu: mtu ? Number(mtu) : undefined, log,
 });
 
 if (restorePath && restore) process.stderr.write(`[host] restoring ${rel(restorePath)} (${restore.memory.byteLength / 1048576} MiB${(restore.cpus ?? 1) > 1 ? `, ${restore.cpus} CPUs` : ""})\n`);
@@ -763,7 +776,10 @@ try {
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
-	if (flag("js")) serveJsPrograms(vm.vsock!, { log });
+	if (flag("js")) {
+		log("[host] warning: --js executes guest JavaScript in host Worker threads outside the guest sandbox; use with trusted guests only");
+		serveJsPrograms(vm.vsock!, { log });
+	}
 	vmReady(vm);
 } catch (e) {
 	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);

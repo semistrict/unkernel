@@ -30,7 +30,8 @@ async function loadNodeSqliteModule(): Promise<WebAssembly.Module | undefined> {
 }
 
 export function spawnNodeJs(): JsProgramEndpoint {
-	const w = new Worker(new URL("./js-entry.ts", import.meta.url), { name: "unkernel-js" });
+	// Pass an empty env so host process.env secrets/tokens are never inherited by guest JS workers.
+	const w = new Worker(new URL("./js-entry.ts", import.meta.url), { name: "unkernel-js", env: {} });
 	return {
 		post: (msg, transfer) => w.postMessage(msg, transfer as never),
 		listen(h) {
@@ -63,7 +64,12 @@ async function loadNodeTlsModule(): Promise<WebAssembly.Module | undefined> {
 	})());
 }
 
-/** Run guest JS/Node programs (kwjs, vsock port 1023) on this Node host, each in a worker thread. */
+/**
+ * Run guest JS/Node programs (kwjs, vsock port 1023) on this Node host, each in a worker thread.
+ *
+ * SECURITY: Host JS execution runs outside the guest sandbox (JS constructor wrapping is
+ * defense-in-depth, not a security boundary). Enable for trusted guests only.
+ */
 export function serveJsPrograms(vsock: Vsock, opts: JsExecOptions = {}): JsExecServer {
 	return serveJsProgramsWith(vsock, { ...opts, spawn: spawnNodeJs, loadSqliteModule: loadNodeSqliteModule, loadTlsModule: loadNodeTlsModule });
 }

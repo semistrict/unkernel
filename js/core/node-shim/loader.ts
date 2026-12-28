@@ -38,6 +38,7 @@ interface CjsModule {
 	paths: string[];
 }
 
+const NativeFunction = Function;
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (...args: string[]) => (...a: unknown[]) => Promise<unknown>;
 
 function stripShebang(src: string): string {
@@ -499,7 +500,7 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 			const localRequire = makeRequire(dir, mod);
 			const dynImport = async (spec: string) => loadEsm(spec, dir, false);
 			const body = src + `\n//# sourceURL=${resolved}`;
-			const wrapper = new Function(
+			const wrapper = new NativeFunction(
 				"exports", "require", "module", "__filename", "__dirname", "__dynamic_import__",
 				body,
 			);
@@ -682,7 +683,7 @@ export function createModuleLoader(ctx: ModuleLoaderContext) {
 		const dynImport = async (spec: string) => loadEsm(spec, dir, false);
 		const transformedCode = transformEsmSource(code, true);
 		const body = opts.print ? `return (\n${transformedCode}\n);` : transformedCode;
-		const fn = new Function("require", "__filename", "__dirname", "__dynamic_import__", body);
+		const fn = new NativeFunction("require", "__filename", "__dirname", "__dynamic_import__", body);
 		const res = fn(req, `${dir}/[eval]`, dir, dynImport);
 		if (opts.print) (g.console as { log: (v: unknown) => void }).log(res);
 	}

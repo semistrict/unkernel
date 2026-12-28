@@ -69,6 +69,15 @@ const CLOSE_TIMEOUT_MS = 8000;
 const CREDIT_RETRY_MS = 500;
 /** Connections waiting in a listener for accept() before further requests are refused. */
 const BACKLOG = 128;
+/** Maximum queued host->guest packets in VsockDevice. */
+const VSOCK_MAX_DEVICE_QUEUE = 4096;
+/** Maximum guest->host packet payload accepted from wasm_driver_vsock_send. */
+const VSOCK_MAX_PACKET_LEN = 256 * 1024;
+/** Maximum concurrent vsock connections per VsockHost. */
+const VSOCK_MAX_CONNS = 1024;
+/** Maximum pending tx bytes and items per vsock connection. */
+const VSOCK_MAX_TX_BYTES = 4 * 1024 * 1024;
+const VSOCK_MAX_TX_ITEMS = 4096;
 
 /** A packet header, decoded. CIDs fit a double (they are 32-bit in practice). */
 export interface VsockHeader {
@@ -236,6 +245,7 @@ export class VsockDevice {
 	/** Queue a packet (header and payload, at most rxMax bytes once known) for the guest and raise the IRQ. */
 	deliver(pkt: Uint8Array): void {
 		if (!this.enabled || this.#closed) return;
+		if (this.queued >= VSOCK_MAX_DEVICE_QUEUE) return;
 		this.#queue.push(pkt);
 		this.#raise();
 	}
@@ -261,9 +271,12 @@ export class VsockDevice {
 				}
 				const n = len >>> 0;
 				const u8 = new Uint8Array(this.#memory().buffer);
+				const hdrPtr = Number(hdr), dataPtr = Number(data);
+				if (n > VSOCK_MAX_PACKET_LEN || hdrPtr < 0 || hdrPtr + VSOCK_HEADER_SIZE > u8.byteLength
+					|| (n > 0 && (dataPtr < 0 || dataPtr + n > u8.byteLength))) return -22; // -EINVAL
 				const pkt = new Uint8Array(VSOCK_HEADER_SIZE + n);
-				pkt.set(u8.subarray(Number(hdr), Number(hdr) + VSOCK_HEADER_SIZE));
-				if (n) pkt.set(u8.subarray(Number(data), Number(data) + n), VSOCK_HEADER_SIZE);
+				pkt.set(u8.subarray(hdrPtr, hdrPtr + VSOCK_HEADER_SIZE));
+				if (n) pkt.set(u8.subarray(dataPtr, dataPtr + n), VSOCK_HEADER_SIZE);
 				this.stats.fromGuest++;
 				this.stats.fromGuestBytes += pkt.length;
 				this.onPacket?.(pkt);
@@ -462,6 +475,7 @@ class Connection implements VsockConnection {
 	#peerFwdCnt = 0;
 	#txCnt = 0;
 	#tx: TxItem[] = [];
+	#txBytes = 0;
 	#peerShutRcv = false;
 	#shutSent = 0;
 	#closeWanted = false;
@@ -671,8 +685,13 @@ class Connection implements VsockConnection {
 		if (this.state === "closed" || this.#shutSent & VSOCK_SHUTDOWN_SEND || this.#closeWanted)
 			return Promise.reject(new VsockError("EPIPE", "the connection is closed"));
 		if (!data.length) return Promise.resolve();
+		if (this.#tx.length >= VSOCK_MAX_TX_ITEMS || this.#txBytes + data.length > VSOCK_MAX_TX_BYTES) {
+			return Promise.reject(new VsockError("EAGAIN", "vsock tx queue limit exceeded"));
+		}
 		return new Promise((resolve, reject) => {
-			this.#tx.push({ data: data.slice(), at: 0, resolve, reject });
+			const copy = data.slice();
+			this.#txBytes += copy.length;
+			this.#tx.push({ data: copy, at: 0, resolve, reject });
 			this.#flush();
 		});
 	}
@@ -704,6 +723,7 @@ class Connection implements VsockConnection {
 			item.at += n;
 			if (item.at === item.data.length) {
 				this.#tx.shift();
+				this.#txBytes = Math.max(0, this.#txBytes - item.data.length);
 				item.resolve();
 			}
 		}
@@ -713,6 +733,7 @@ class Connection implements VsockConnection {
 	#failWrites(e: VsockError): void {
 		const tx = this.#tx;
 		this.#tx = [];
+		this.#txBytes = 0;
 		for (const t of tx) t.reject(e);
 	}
 
@@ -946,6 +967,7 @@ export class VsockHost implements Vsock {
 	connect(port: number, opts: { timeout?: number } = {}): Promise<VsockConnection> {
 		this.#check(port);
 		if (this.#down) return Promise.reject(new VsockError("ECONNABORTED", this.#down));
+		if (this.#conns.size >= VSOCK_MAX_CONNS) return Promise.reject(new VsockError("EAGAIN", `vsock: too many open connections (max ${VSOCK_MAX_CONNS})`));
 		let local = this.#nextPort;
 		while (this.#listeners.has(local) || this.#conns.has(`${local}:${port}`)) local = local >= 0xfffffffe ? FIRST_HOST_PORT : local + 1;
 		this.#nextPort = local >= 0xfffffffe ? FIRST_HOST_PORT : local + 1;
@@ -1022,7 +1044,7 @@ export class VsockHost implements Vsock {
 			return;
 		}
 		const l = this.#listeners.get(h.dstPort);
-		if (!l || l.full) {
+		if (!l || l.full || this.#conns.size >= VSOCK_MAX_CONNS) {
 			this.stats.refused++;
 			this.#refuse(h);
 			if (!l) {

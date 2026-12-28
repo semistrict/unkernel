@@ -1257,3 +1257,77 @@ test("snapshot mount checks: each saved mount path given, read-only as saved; ot
 	assert.match(snapshotMountMismatch(saved, parseMounts({ "/a": { fs: tree, inodes: "path" }, "/b": { fs: tree, readOnly: true } }, true))!, /\/a has inode numbers from the file system in the snapshot/);
 	assert.equal(snapshotMountMismatch(undefined, []), null);
 });
+
+test("nodeFs: double-mount symlink swap refuses escape via stale fid on mount A (ESTALE)", async () => {
+	const tmp = mkdtempSync(joinPath(tmpdir(), "kw9p-dbl-"));
+	try {
+		const shared = joinPath(tmp, "shared");
+		const outside = joinPath(tmp, "outside");
+		mkdirSync(joinPath(shared, "dir"), { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(joinPath(shared, "dir", "inside.txt"), "inside");
+		writeFileSync(joinPath(outside, "secret.txt"), "host-secret");
+
+		const v = new FakeVsock();
+		const srv = serve9p(v);
+		// Two independent nodeFs mounts of the same directory
+		const expA = srv.add(nodeFs(shared));
+		const expB = srv.add(nodeFs(shared));
+		const cA = new Client(v.open());
+		const cB = new Client(v.open());
+		await cA.mount(expA.name);
+		await cB.mount(expB.name);
+
+		// Walk to /dir/inside.txt and /dir on mount A
+		const fileFidA = (await cA.walk(0, ["dir", "inside.txt"])).fid;
+		const dirFidA = (await cA.walk(0, ["dir"])).fid;
+
+		// Swap /dir for a symlink to `outside` through mount B
+		const dirFidB = (await cB.walk(0, ["dir"])).fid;
+		await cB.unlinkat(dirFidB, "inside.txt");
+		await cB.unlinkat(0, "dir", 0x200);
+		await cB.symlink(0, "dir", outside);
+
+		// Mount A's stale fids must answer ESTALE (116) on every path op and never touch `outside`
+		await assert.rejects(cA.getattr(fileFidA), (e: P9ClientError) => e.errno === 116);
+		await assert.rejects(cA.lopen(fileFidA, 0), (e: P9ClientError) => e.errno === 116);
+		await assert.rejects(cA.readdir(dirFidA, 0, 4096), (e: P9ClientError) => e.errno === 116);
+		await assert.rejects(cA.walk(dirFidA, ["secret.txt"]), (e: P9ClientError) => e.errno === 116);
+		await assert.rejects(cA.lcreate(dirFidA, "pwn.txt", 2, 0o644), (e: P9ClientError) => e.errno === 116);
+		assert.equal(existsSync(joinPath(outside, "pwn.txt")), false);
+		srv.close();
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("Tattach reusing an open fid closes its previous handle", async () => {
+	let closed = 0;
+	const base = new MemoryFs({ "a.txt": "hello" });
+	const wrapped: Fs = {
+		getattr: (p) => base.getattr(p),
+		readdir: (p) => base.readdir(p),
+		async open(p, flags) {
+			const f = await base.open(p, flags);
+			return {
+				...f,
+				close() {
+					closed++;
+					return f.close?.();
+				},
+			};
+		},
+	};
+	const v = new FakeVsock();
+	const srv = serve9p(v);
+	const exp = srv.add(wrapped);
+	const c = new Client(v.open());
+	await c.mount(exp.name);
+	const fid = await c.open("a.txt", 0);
+	assert.equal(closed, 0);
+	// Re-attaching onto the same fid must close the previously open file handle
+	await c.attach(exp.name, fid);
+	await tick(10);
+	assert.equal(closed, 1, "previous open handle closed on Tattach overwrite");
+	srv.close();
+});

@@ -617,7 +617,7 @@ test("FileDisk.directRead: only a read-only image read through FileDisk's own re
 		assert.equal(disk(new Shifted(file, { readOnly: true })).directRead(), undefined, "read() overridden");
 
 		// A request in "kernel memory" (kwblk_req, block.ts): dev, op, sector, bytes, one segment.
-		const u8 = new Uint8Array(4096), dv = new DataView(u8.buffer);
+		const u8 = new Uint8Array(8192), dv = new DataView(u8.buffer);
 		const req = (dev: number, op: number, sector: number, bytes: number) => {
 			dv.setUint32(0, dev, true);
 			dv.setUint32(4, op, true);
@@ -1704,4 +1704,35 @@ test("openDisks: the distro opens with the disks and comes first; a failure of e
 	}
 	const none = await openDisks(undefined, [], gatedDisks().registry, diskCtx());
 	assert.deepEqual([none.distro, none.disks, none.skipped], [undefined, [], []]);
+});
+
+test("DirectBlocks and BlockHost reject mismatched segment sums, excessive segments, and out-of-bounds segments", () => {
+	const u8 = new Uint8Array(32768), dv = new DataView(u8.buffer);
+	let reads = 0;
+	const counters = new Float64Array(2);
+	const blocks = new DirectBlocks([{ dev: 0, size: 4 * B, spec: { kind: "fd", fd: -1 } }], () => () => { reads++; }, counters);
+	const writeReq = (bytes: number, segs: Array<[number, number]>, nsegOverride?: number) => {
+		dv.setUint32(0, 0, true);
+		dv.setUint32(4, 0, true); // OP_READ
+		dv.setBigUint64(8, 0n, true);
+		dv.setBigUint64(16, BigInt(bytes), true);
+		dv.setUint32(24, nsegOverride ?? segs.length, true);
+		for (let i = 0; i < segs.length; i++) {
+			dv.setBigUint64(32 + 16 * i, BigInt(segs[i]![0]), true);
+			dv.setBigUint64(32 + 16 * i + 8, BigInt(segs[i]![1]), true);
+		}
+		return 0n;
+	};
+	// Segment sum larger than bytes (would write past disk end!)
+	assert.equal(blocks.submit(dv, u8, writeReq(512, [[1024, 4096]]), () => {}), -5);
+	// Segment sum smaller than bytes
+	assert.equal(blocks.submit(dv, u8, writeReq(4096, [[1024, 512]]), () => {}), -5);
+	// Segment count above MAX_BLOCK_SEGS (1024)
+	assert.equal(blocks.submit(dv, u8, writeReq(512, [[1024, 512]], 1025), () => {}), -5);
+	// Segment out of guest memory bounds
+	assert.equal(blocks.submit(dv, u8, writeReq(512, [[32500, 512]]), () => {}), -5);
+	assert.equal(reads, 0, "no bad request reached disk reader");
+	// Exact matching segment sum succeeds
+	assert.equal(blocks.submit(dv, u8, writeReq(1024, [[1024, 512], [2048, 512]]), () => {}), 0);
+	assert.equal(reads, 1);
 });

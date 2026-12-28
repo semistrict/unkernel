@@ -115,6 +115,8 @@ export interface NetSpec extends SpecCommon {
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
+	/** Allow guest connections to private/link-local/metadata IP ranges (RFC1918, CGNAT, 169.254.0.0/16). */
+	allowPrivate?: boolean;
 	mtu?: number;
 	mac?: string;
 	/**
@@ -295,7 +297,7 @@ export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ct
 		const inner = make(spec.backend, { ...ctx, index: 0 });
 		const routes = spec.backend.kind === "wisp" ? spec.backend.routes : undefined;
 		const backend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
-		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, log: ctx.log });
+		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, allowPrivate: spec.allowPrivate, mtu: spec.mtu, mac: spec.mac, log: ctx.log });
 	} catch (e) {
 		if (!spec.optional) throw e;
 		ctx.log(`[host] network left out: ${(e as Error)?.message ?? e}`);

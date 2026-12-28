@@ -32,9 +32,13 @@ const MIN_FRAG_BLOCKS = (60 + 20) / 8;
 const MIN_TSMP = 7;
 /** tailcfg: an empty IPProto means these. */
 const DEFAULT_PROTOS = [PROTO_TCP, PROTO_UDP, PROTO_ICMP, PROTO_ICMP6];
-/** UDP flows remembered for replies (Tailscale's LRU holds 512). */
+/** UDP/TCP flows remembered for replies (Tailscale's LRU holds 512). */
 const UDP_FLOWS = 512;
 const UDP_FLOW_MS = 5 * 60_000;
+const TCP_FLOWS = 512;
+const TCP_FLOW_MS = 5 * 60_000;
+const ICMP_FLOWS = 256;
+const ICMP_FLOW_MS = 30_000;
 
 /** An inclusive IPv4 range. */
 interface Range4 { lo: number; hi: number }
@@ -89,8 +93,12 @@ export interface FilterStats {
 export class PacketFilter {
 	#rules: Rule4[] = [];
 	#local = new Set<number>();
-	/** Reversed outbound UDP flows ("src:sport>dst:dport" of the expected reply) -> last use. */
+	/** Reversed outbound UDP/SCTP flows ("proto:src:sport>dst:dport" of the expected reply) -> last use. */
 	#udp = new Map<string, number>();
+	/** Reversed outbound TCP flows ("src:sport>dst:dport" of the expected reply) -> last use (for jailed peers). */
+	#tcp = new Map<string, number>();
+	/** Reversed outbound ICMP echo requests ("src:id>dst" of the expected reply) -> last use (for jailed peers). */
+	#icmp = new Map<string, number>();
 	readonly stats: FilterStats = { accepted: 0, dropped: 0, lastDrop: "" };
 
 	constructor(rules: FilterRule[] = [], local: number[] = []) {
@@ -123,22 +131,37 @@ export class PacketFilter {
 		this.#local = new Set(addrs);
 	}
 
-	/** Remember an outbound IPv4 packet's UDP flow, so its replies pass. */
+	/** Remember an outbound IPv4 packet's flow, so its replies pass (including from jailed peers). */
 	noteOutbound(ip: Uint8Array): void {
-		if (ip.length < 28 || ip[0]! >> 4 !== 4 || (ip[9] !== PROTO_UDP && ip[9] !== PROTO_SCTP)) return;
+		if (ip.length < 28 || ip[0]! >> 4 !== 4) return;
 		if (((ip[6]! << 8) | ip[7]!) & 0x1fff) return; // not the first fragment
 		const ihl = (ip[0]! & 15) * 4;
-		if (ip.length < ihl + 4) return;
-		// The reply's key: from the destination's address and port to the source's.
-		const rkey = `${ip[9]}:${u32(ip, 16)}:${(ip[ihl + 2]! << 8) | ip[ihl + 3]!}>${u32(ip, 12)}:${(ip[ihl]! << 8) | ip[ihl + 1]!}`;
-		this.#udp.delete(rkey);
-		this.#udp.set(rkey, Date.now());
-		if (this.#udp.size > UDP_FLOWS) this.#udp.delete(this.#udp.keys().next().value!);
+		const proto = ip[9]!;
+		if (proto === PROTO_UDP || proto === PROTO_SCTP) {
+			if (ip.length < ihl + 4) return;
+			const rkey = `${proto}:${u32(ip, 16)}:${(ip[ihl + 2]! << 8) | ip[ihl + 3]!}>${u32(ip, 12)}:${(ip[ihl]! << 8) | ip[ihl + 1]!}`;
+			this.#udp.delete(rkey);
+			this.#udp.set(rkey, Date.now());
+			if (this.#udp.size > UDP_FLOWS) this.#udp.delete(this.#udp.keys().next().value!);
+		} else if (proto === PROTO_TCP) {
+			if (ip.length < ihl + 20) return;
+			const rkey = `${u32(ip, 16)}:${(ip[ihl + 2]! << 8) | ip[ihl + 3]!}>${u32(ip, 12)}:${(ip[ihl]! << 8) | ip[ihl + 1]!}`;
+			this.#tcp.delete(rkey);
+			this.#tcp.set(rkey, Date.now());
+			if (this.#tcp.size > TCP_FLOWS) this.#tcp.delete(this.#tcp.keys().next().value!);
+		} else if (proto === PROTO_ICMP) {
+			if (ip.length < ihl + 8 || ip[ihl] !== 8) return; // echo request
+			const id = (ip[ihl + 4]! << 8) | ip[ihl + 5]!;
+			const rkey = `${u32(ip, 16)}:${id}>${u32(ip, 12)}`;
+			this.#icmp.delete(rkey);
+			this.#icmp.set(rkey, Date.now());
+			if (this.#icmp.size > ICMP_FLOWS) this.#icmp.delete(this.#icmp.keys().next().value!);
+		}
 	}
 
-	/** Whether an inbound IPv4 packet may pass; counts the verdict. */
-	allowIn(ip: Uint8Array): boolean {
-		const why = this.check(ip);
+	/** Whether an inbound IPv4 packet may pass; counts the verdict. When `jailed` is true, only replies to outbound flows pass. */
+	allowIn(ip: Uint8Array, jailed = false): boolean {
+		const why = this.check(ip, jailed);
 		if (why === null) {
 			this.stats.accepted++;
 			return true;
@@ -149,7 +172,7 @@ export class PacketFilter {
 	}
 
 	/** null when an inbound IPv4 packet may pass, else why not. */
-	check(ip: Uint8Array): string | null {
+	check(ip: Uint8Array, jailed = false): string | null {
 		// pre() and decode4() in tailscale.com's wgengine/filter and net/packet.
 		if (ip.length < 20 || ip[0]! >> 4 !== 4) return "not IPv4";
 		const ihl = (ip[0]! & 15) * 4, total = (ip[2]! << 8) | ip[3]!;
@@ -161,6 +184,7 @@ export class PacketFilter {
 		const frag = (ip[6]! << 8) | ip[7]!, offset = frag & 0x1fff, more = (frag & 0x2000) !== 0;
 		const sub = total - ihl;
 		if (offset) {
+			if (jailed) return "jailed peer fragment";
 			// A later fragment carries no header: it passes unless it could overlap the first one's (RFC 1858).
 			return offset < MIN_FRAG_BLOCKS ? "fragment offset inside the transport header" : null;
 		}
@@ -169,6 +193,48 @@ export class PacketFilter {
 		if (sub < need || (proto === PROTO_TSMP && more) || proto === 0xff) return "malformed";
 		// runIn4.
 		if (!this.#local.has(dst)) return "destination not allowed";
+		if (jailed) {
+			if (proto === PROTO_TCP) {
+				if ((ip[ihl + 13]! & 0x12) === 0x02) return "jailed peer TCP SYN";
+				const sport = (ip[ihl]! << 8) | ip[ihl + 1]!, dport = (ip[ihl + 2]! << 8) | ip[ihl + 3]!;
+				const key = `${src}:${sport}>${dst}:${dport}`;
+				const seen = this.#tcp.get(key);
+				if (seen !== undefined && Date.now() - seen < TCP_FLOW_MS) {
+					this.#tcp.delete(key);
+					this.#tcp.set(key, Date.now());
+					return null;
+				}
+				return "jailed peer unsolicited TCP";
+			}
+			if (proto === PROTO_UDP || proto === PROTO_SCTP) {
+				const sport = (ip[ihl]! << 8) | ip[ihl + 1]!, dport = (ip[ihl + 2]! << 8) | ip[ihl + 3]!;
+				const key = `${proto}:${src}:${sport}>${dst}:${dport}`;
+				const seen = this.#udp.get(key);
+				if (seen !== undefined && Date.now() - seen < UDP_FLOW_MS) {
+					this.#udp.delete(key);
+					this.#udp.set(key, Date.now());
+					return null;
+				}
+				return "jailed peer unsolicited UDP";
+			}
+			if (proto === PROTO_ICMP) {
+				const type = ip[ihl]!;
+				if (type === 0 && ip[ihl + 1] === 0) {
+					const id = (ip[ihl + 4]! << 8) | ip[ihl + 5]!;
+					const key = `${src}:${id}>${dst}`;
+					const seen = this.#icmp.get(key);
+					if (seen !== undefined && Date.now() - seen < ICMP_FLOW_MS) {
+						this.#icmp.delete(key);
+						this.#icmp.set(key, Date.now());
+						return null;
+					}
+					return "jailed peer unsolicited ICMP echo reply";
+				}
+				if (type === 3 || type === 11 || type === 12) return null; // ICMP errors
+				return "jailed peer ICMP";
+			}
+			return "jailed peer protocol";
+		}
 		if (proto === PROTO_TSMP) return null;
 		if (proto === PROTO_ICMP) {
 			const type = ip[ihl]!;

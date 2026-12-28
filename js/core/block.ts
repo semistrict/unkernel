@@ -64,6 +64,33 @@ export const SUBMIT_DEFER = 2;
 const EIO = 5, EROFS = 30, ENODEV = 19, EOPNOTSUPP = 95;
 /** The most disks the kernel takes (KWBLK_MAX_DEVS): /dev/wda to /dev/wdp. */
 export const MAX_DEVS = 16;
+/** Maximum scatter-gather segments accepted per block request. */
+export const MAX_BLOCK_SEGS = 1024;
+/** Largest sector index whose byte offset (sector * 512) stays a safe integer. */
+const MAX_SAFE_SECTOR = BigInt(Math.floor(Number.MAX_SAFE_INTEGER / 512));
+
+/** Validate sector/bytes range against diskSize and build bounded memory views whose sum equals bytes. */
+function parseBlockSegments(
+	dv: DataView, u8: Uint8Array, p: number, bytes: number, nseg: number,
+): Uint8Array[] | null {
+	if (nseg > MAX_BLOCK_SEGS) return null;
+	if (p + REQ_SEGS + 16 * nseg > dv.byteLength) return null;
+	const views: Uint8Array[] = [];
+	let sum = 0;
+	for (let i = 0; i < nseg; i++) {
+		const aBig = dv.getBigUint64(p + REQ_SEGS + 16 * i, true);
+		const lBig = dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true);
+		if (aBig > BigInt(u8.byteLength) || lBig > BigInt(u8.byteLength)) return null;
+		const a = Number(aBig);
+		const l = Number(lBig);
+		if (a < 0 || l < 0 || a + l > u8.byteLength) return null;
+		sum += l;
+		if (sum > bytes) return null;
+		views.push(u8.subarray(a, a + l));
+	}
+	if (sum !== bytes) return null;
+	return views;
+}
 
 // struct kwblk_req (packed): dev u32 @0, op u32 @4, sector u64 @8, bytes u64 @16,
 // nr_segs u32 @24, status s32 @28, segs[] {addr u64, len u64} @32.
@@ -206,19 +233,19 @@ export class DirectBlocks {
 
 	submit(dv: DataView, u8: Uint8Array, reqPtr: bigint, log: (msg: string) => void): number {
 		const p = Number(reqPtr);
+		if (!Number.isSafeInteger(p) || p < 0 || p + REQ_SEGS > dv.byteLength) return -EIO;
 		const dev = dv.getUint32(p, true);
 		const r = this.readers.get(dev);
 		if (!r || dv.getUint32(p + 4, true) !== OP_READ) return SUBMIT_DEFER;
-		const off = Number(dv.getBigUint64(p + 8, true)) * 512;
-		const bytes = Number(dv.getBigUint64(p + 16, true));
-		if (off + bytes > r.size) return -EIO;
+		const sector = dv.getBigUint64(p + 8, true);
+		const bytesBig = dv.getBigUint64(p + 16, true);
+		if (sector > MAX_SAFE_SECTOR || bytesBig > BigInt(r.size)) return -EIO;
+		const off = Number(sector) * 512;
+		const bytes = Number(bytesBig);
+		if (off < 0 || bytes < 0 || off + bytes > r.size) return -EIO;
 		const nseg = dv.getUint32(p + 24, true);
-		const views: Uint8Array[] = [];
-		for (let i = 0; i < nseg; i++) {
-			const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
-			const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
-			views.push(u8.subarray(a, a + l));
-		}
+		const views = parseBlockSegments(dv, u8, p, bytes, nseg);
+		if (!views) return -EIO;
 		// Counted before the read, as BlockHost counts its own: failed reads too.
 		if (this.counters) {
 			this.counters[0]!++;
@@ -324,24 +351,27 @@ export class BlockHost {
 	submit(reqPtr: bigint): number {
 		const dv = this.k.dv();
 		const p = Number(reqPtr);
+		if (!Number.isSafeInteger(p) || p < 0 || p + REQ_SEGS > dv.byteLength) return -EIO;
 		const dev = dv.getUint32(p, true);
 		const op = dv.getUint32(p + 4, true);
-		const off = Number(dv.getBigUint64(p + 8, true)) * 512;
-		const bytes = Number(dv.getBigUint64(p + 16, true));
+		const sector = dv.getBigUint64(p + 8, true);
+		const bytesBig = dv.getBigUint64(p + 16, true);
 		const nseg = dv.getUint32(p + 24, true);
 		const d = this.disks[dev];
 		if (!d) return -ENODEV;
-		if (op !== OP_FLUSH && off + bytes > d.size) return -EIO;
+		let off = 0, bytes = 0;
+		if (op !== OP_FLUSH) {
+			if (sector > MAX_SAFE_SECTOR || bytesBig > BigInt(d.size)) return -EIO;
+			off = Number(sector) * 512;
+			bytes = Number(bytesBig);
+			if (off < 0 || bytes < 0 || off + bytes > d.size) return -EIO;
+		}
 
-		const views: Uint8Array[] = [];
+		let views: Uint8Array[] = [];
 		if (op === OP_READ || op === OP_WRITE) {
-			const u8 = this.k.u8();
-			for (let i = 0; i < nseg; i++) {
-				const a = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i, true));
-				const l = Number(dv.getBigUint64(p + REQ_SEGS + 16 * i + 8, true));
-				if (a < 0 || l < 0 || a + l > u8.byteLength) return -EIO;
-				views.push(u8.subarray(a, a + l));
-			}
+			const parsed = parseBlockSegments(dv, this.k.u8(), p, bytes, nseg);
+			if (!parsed) return -EIO;
+			views = parsed;
 		}
 
 		let r: unknown;

@@ -81,6 +81,77 @@ const MAX_RECORD = 16384 + 2048;
 const latin1 = new TextDecoder("latin1");
 const HOSTNAME = /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/;
 
+/**
+ * True when an IPv4 address (32-bit unsigned integer) is loopback, private (RFC1918),
+ * CGNAT (100.64.0.0/10), link-local / cloud metadata (169.254.0.0/16), unspecified (0.0.0.0/8),
+ * multicast, or reserved.
+ */
+export function isPrivateIPv4(ip: number): boolean {
+	const a = (ip >>> 24) & 0xff;
+	const b = (ip >>> 16) & 0xff;
+	if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+	if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+	if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata 169.254.169.254)
+	if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+	if (a === 192 && b === 168) return true; // 192.168.0.0/16
+	return false;
+}
+
+function parseIPv4(s: string): number | null {
+	const parts = s.split(".");
+	if (parts.length !== 4) return null;
+	let out = 0;
+	for (const p of parts) {
+		if (!/^\d{1,3}$/.test(p)) return null;
+		const n = Number(p);
+		if (n > 255) return null;
+		out = ((out << 8) | n) >>> 0;
+	}
+	return out;
+}
+
+/**
+ * True when an IPv4 or IPv6 literal is loopback, link-local / metadata, RFC1918 private,
+ * CGNAT, ULA (fc00::/7), multicast, or unspecified.
+ */
+export function isPrivateOrReservedIp(ip: string): boolean {
+	const raw = ip.trim().replace(/^\[|\]$/g, "").split("%")[0]!.toLowerCase();
+	const v4 = parseIPv4(raw);
+	if (v4 !== null) return isPrivateIPv4(v4);
+	if (!raw.includes(":")) return false;
+	if (raw === "::" || raw === "::1") return true;
+	// IPv4-mapped IPv6 (::ffff:a.b.c.d or ::ffff:xxxx:yyyy)
+	const mappedDot = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(raw);
+	if (mappedDot) {
+		const m = parseIPv4(mappedDot[1]!);
+		return m !== null ? isPrivateIPv4(m) : true;
+	}
+	const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(raw);
+	if (mappedHex) {
+		const hi = parseInt(mappedHex[1]!, 16), lo = parseInt(mappedHex[2]!, 16);
+		return isPrivateIPv4(((hi << 16) | lo) >>> 0);
+	}
+	// Expand leading hextet for ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), loopback (0:0:...:1)
+	const firstColon = raw.indexOf(":");
+	const firstHex = firstColon > 0 ? parseInt(raw.slice(0, firstColon), 16) : 0;
+	if ((firstHex & 0xfe00) === 0xfc00) return true; // fc00::/7 (ULA)
+	if ((firstHex & 0xffc0) === 0xfe80) return true; // fe80::/10 (link-local)
+	if ((firstHex & 0xff00) === 0xff00) return true; // ff00::/8 (multicast)
+	// Full-form :: or ::1 (e.g. 0:0:0:0:0:0:0:1)
+	const parts = raw.split(":");
+	if (parts.every((p) => p === "" || /^0+$/.test(p))) return true;
+	if (parts.slice(0, -1).every((p) => p === "" || /^0+$/.test(p)) && /^0*1$/.test(parts.at(-1)!)) return true;
+	return false;
+}
+
+/** Policy that blocks host loopback, private (RFC1918/CGNAT/ULA), and link-local/metadata addresses. */
+export function denyPrivatePolicy(opts: { allowHost?: boolean } = {}): NetPolicy {
+	return (info) => {
+		if (opts.allowHost && info.host === "127.0.0.1") return true;
+		return !isPrivateOrReservedIp(info.host);
+	};
+}
+
 function normHost(s: string): string | undefined {
 	const n = s.toLowerCase().replace(/\.$/, "");
 	return n.length <= 253 && HOSTNAME.test(n) ? n : undefined;

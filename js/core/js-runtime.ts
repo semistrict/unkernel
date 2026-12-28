@@ -394,41 +394,66 @@ function runSession(port: JsProgramPort, start: JsStartInfo, channel: SharedArra
 	// Intercept `new Function("spec", "return import(spec)")` idioms (used by tinypool,
 	// vitest, jiti, eslint, etc.) so dynamic import() routes through the guest loader
 	// instead of trying to resolve guest paths on the host filesystem.
+	// Also lock down Function / AsyncFunction / GeneratorFunction / AsyncGeneratorFunction
+	// `.prototype.constructor` properties as defense-in-depth.
+	// NOTE: JS constructor wrapping is NOT a security boundary; kwjs / `--js` executes
+	// guest code in host Worker threads and is for trusted guests only.
 	const NativeFunction = g.Function as FunctionConstructor;
 	g.__kwjs_import__ = async (spec: string) => loader.loadEsm(spec, proc.cwd(), false);
 	if (!(NativeFunction as unknown as { __kwjsWrapped?: boolean }).__kwjsWrapped) {
-		const WrappedFunction = new Proxy(NativeFunction, {
-			apply(target, _thisArg, argList) {
-				if (argList.length > 0 && typeof argList[argList.length - 1] === "string") {
-					const body = argList[argList.length - 1] as string;
-					if (body.includes("import") && !body.includes("__dynamic_import__")) {
-						const rewritten = transformEsmSource(body, true).replaceAll("__dynamic_import__", "globalThis.__kwjs_import__");
-						if (rewritten !== body) {
-							const copy = [...argList];
-							copy[copy.length - 1] = rewritten;
-							return target(...copy);
-						}
+		const rewriteDynamicArgs = (argList: unknown[]): unknown[] => {
+			if (argList.length > 0 && typeof argList[argList.length - 1] === "string") {
+				const body = argList[argList.length - 1] as string;
+				if (body.includes("import")) {
+					const rewritten = transformEsmSource(body, true).replaceAll("__dynamic_import__", "globalThis.__kwjs_import__");
+					if (rewritten !== body) {
+						const copy = [...argList];
+						copy[copy.length - 1] = rewritten;
+						return copy;
 					}
 				}
-				return target(...argList);
-			},
-			construct(target, argList, newTarget) {
-				if (argList.length > 0 && typeof argList[argList.length - 1] === "string") {
-					const body = argList[argList.length - 1] as string;
-					if (body.includes("import") && !body.includes("__dynamic_import__")) {
-						const rewritten = transformEsmSource(body, true).replaceAll("__dynamic_import__", "globalThis.__kwjs_import__");
-						if (rewritten !== body) {
-							const copy = [...argList];
-							copy[copy.length - 1] = rewritten;
-							return Reflect.construct(target, copy, newTarget);
-						}
-					}
+			}
+			return argList;
+		};
+		const wrappedCtors = new WeakSet<Function>();
+		let WrappedFunction!: FunctionConstructor;
+		const wrapCtor = <T extends Function>(nativeCtor: T): T => {
+			const wrapped: T = new Proxy(nativeCtor, {
+				apply(target, _thisArg, argList): unknown {
+					return (target as unknown as (...a: unknown[]) => unknown)(...rewriteDynamicArgs(argList));
+				},
+				construct(target, argList, newTarget): object {
+					return Reflect.construct(target, rewriteDynamicArgs(argList), newTarget === wrapped ? target : newTarget) as object;
+				},
+				get(target, prop, receiver): unknown {
+					if (prop === "__kwjsWrapped") return true;
+					return Reflect.get(target, prop, receiver === wrapped ? target : receiver);
+				},
+				getPrototypeOf(target): object | null {
+					const p = Reflect.getPrototypeOf(target);
+					return p === NativeFunction ? WrappedFunction : p;
+				},
+			});
+			wrappedCtors.add(wrapped);
+			const proto = (nativeCtor as { prototype?: object }).prototype;
+			if (proto) {
+				try {
+					Object.defineProperty(proto, "constructor", { value: wrapped, writable: false, configurable: false });
+				} catch {
+					// Ignore if already locked down in this realm.
 				}
-				return Reflect.construct(target, argList, newTarget);
-			},
-		});
-		(WrappedFunction as unknown as { __kwjsWrapped: boolean }).__kwjsWrapped = true;
+			}
+			return wrapped;
+		};
+		WrappedFunction = wrapCtor(NativeFunction);
 		g.Function = WrappedFunction;
+		for (const probe of [async function () {}, function* () {}, async function* () {}]) {
+			const proto = Object.getPrototypeOf(probe) as { constructor?: Function } | null;
+			const ctor = proto?.constructor;
+			if (typeof ctor === "function" && ctor !== NativeFunction && !wrappedCtors.has(ctor)) {
+				wrapCtor(ctor);
+			}
+		}
 	}
 
 	(proc as unknown as Record<string, unknown>).getBuiltinModule = (id: string) => {

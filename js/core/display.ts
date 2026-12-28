@@ -84,6 +84,19 @@ export interface DisplaySize {
 export type DisplayOption = boolean | DisplaySize | (() => DisplaySize);
 
 export const DEFAULT_DISPLAY_SIZE: DisplaySize = { width: 640, height: 480 };
+/** Maximum framebuffer dimensions (per side and total pixels) accepted from guest or scanout. */
+export const MAX_DISPLAY_DIM = 4096;
+export const MAX_DISPLAY_PIXELS = MAX_DISPLAY_DIM * MAX_DISPLAY_DIM;
+
+function validDisplayMode(mode: DisplayMode): boolean {
+	return Number.isInteger(mode.width) && Number.isInteger(mode.height) && Number.isInteger(mode.stride)
+		&& mode.width >= 1 && mode.width <= MAX_DISPLAY_DIM
+		&& mode.height >= 1 && mode.height <= MAX_DISPLAY_DIM
+		&& mode.width * mode.height <= MAX_DISPLAY_PIXELS
+		&& (mode.format === FOURCC_XRGB8888 || mode.format === FOURCC_ARGB8888)
+		&& mode.stride >= mode.width * 4 && mode.stride % 4 === 0
+		&& Number.isSafeInteger(mode.stride * mode.height);
+}
 
 export interface DisplayHostOptions {
 	/** Offer a display to the kernel, and the size wanted. Default false: no /dev/fb0. */
@@ -175,6 +188,10 @@ export class DisplayHost {
 	 */
 	setScanout(src: DisplaySource | null): void {
 		if (!src && !this.#source) return;
+		if (src && !validDisplayMode(src.mode)) {
+			this.#log(`[display] unusable scanout mode: ${JSON.stringify(src.mode)}`);
+			return;
+		}
 		this.#source = src;
 		if (src) this.stats.attaches++;
 		else this.stats.detaches++;
@@ -200,7 +217,7 @@ export class DisplayHost {
 				const addr = Number(pixels);
 				if (addr) {
 					const mode = { width: width >>> 0, height: height >>> 0, stride: stride >>> 0, format: format >>> 0 };
-					if ((mode.format !== FOURCC_XRGB8888 && mode.format !== FOURCC_ARGB8888) || mode.stride < mode.width * 4 || addr % 4 ||
+					if (!validDisplayMode(mode) || !Number.isSafeInteger(addr) || addr < 0 || addr % 4 ||
 						addr + mode.stride * mode.height > this.#memory().buffer.byteLength) {
 						this.#log(`[display] unusable framebuffer at 0x${addr.toString(16)}: ${JSON.stringify(mode)}`);
 						return 0;
@@ -234,8 +251,10 @@ export class DisplayHost {
 	restoreState(s: DisplaySnapshot): void {
 		this.probed = true;
 		this.#offered = s.offered;
-		this.addr = s.mode ? s.addr : 0;
-		this.#fbMode = s.mode && this.addr ? { ...s.mode } : null;
+		const valid = !!s.mode && !!s.addr && validDisplayMode(s.mode) && s.addr % 4 === 0
+			&& s.addr + s.mode.stride * s.mode.height <= this.#memory().buffer.byteLength;
+		this.addr = valid ? s.addr : 0;
+		this.#fbMode = valid ? { ...s.mode! } : null;
 		if (this.#fbMode) try { this.#onChange?.(this.#fbMode); } catch {}
 	}
 

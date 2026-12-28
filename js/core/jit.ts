@@ -469,7 +469,21 @@ export class JitHost {
 			// API takes no shared views; V8 accepts them, others need not).
 			const view = new Uint8Array(mem.buffer, p, n);
 			const module = new WebAssembly.Module(mem.buffer instanceof ArrayBuffer ? view : view.slice());
-			const instance = new WebAssembly.Instance(module, { env: { memory: mem, table: table as unknown as WebAssembly.Table } });
+			const env: Record<string, unknown> = Object.create(null);
+			env.memory = mem;
+			env.table = table as unknown as WebAssembly.Table;
+			const imports: Record<string, Record<string, unknown>> = Object.create(null);
+			imports.env = env;
+			for (const imp of WebAssembly.Module.imports(module)) {
+				if (imp.module !== "env" || !Object.hasOwn(env, imp.name)) {
+					throw new Error(`disallowed JIT import ${imp.module}.${imp.name}`);
+				}
+				const expectedKind = imp.name === "memory" ? "memory" : "table";
+				if (imp.kind !== expectedKind) {
+					throw new Error(`disallowed JIT import kind ${imp.kind} for ${imp.module}.${imp.name}`);
+				}
+			}
+			const instance = new WebAssembly.Instance(module, imports as WebAssembly.Imports);
 			const f = instance.exports.f;
 			if (typeof f !== "function") throw new Error("the module exports no function f");
 			// cpu = 0: f returns at once, after V8 has compiled it (flags bit 0).

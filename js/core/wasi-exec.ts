@@ -76,6 +76,12 @@ export interface WasiExecOptions {
 	port?: number;
 	/** The largest module accepted (default 256 MiB). */
 	maxModuleBytes?: number;
+	/** Maximum concurrent live WASI programs (default 64). */
+	maxPrograms?: number;
+	/** Maximum concurrent live WASI worker threads across all programs (default 64). */
+	maxThreads?: number;
+	/** Maximum total declared/allocated Wasm memory across live programs in bytes (default 1 GiB). */
+	maxTotalMemoryBytes?: number;
 	log?: (msg: string) => void;
 	/** Workers kept for the next program once theirs ended by itself (default 2). */
 	idleWorkers?: number;
@@ -226,6 +232,9 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 	const port = opts.port ?? WASI_EXEC_PORT;
 	const log = opts.log ?? (() => {});
 	const maxModule = opts.maxModuleBytes ?? 256 << 20;
+	const maxPrograms = Math.max(1, opts.maxPrograms ?? 64);
+	const maxThreads = Math.max(1, opts.maxThreads ?? 64);
+	const maxTotalMemoryBytes = Math.max(65536, opts.maxTotalMemoryBytes ?? 1024 * 1024 * 1024);
 	const busy = new Busy();
 	const stats: WasiExecStats = {
 		started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, workers: 0, idle: 0, channels: 0,
@@ -234,7 +243,10 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats);
 	const pool = new WorkerPool(opts.spawn, opts.idleWorkers ?? 2, stats);
 	const shared = opts.sharedMemory ?? wasiSharedChannelAvailable();
-	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, programs: new Map() };
+	const ctx: RunContext = {
+		log, maxModule, maxPrograms, maxThreads, maxTotalMemoryBytes, liveMemoryBytes: 0,
+		stats, busy, cache, pool, shared, programs: new Map(),
+	};
 	const listener: VsockListener = vsock.listen(port, (conn) => {
 		void accept(conn, ctx).catch((e) => log(`[wasi] ${errorText(e)}`));
 	});
@@ -271,6 +283,10 @@ const nsToMs = (ns: bigint) => Number(ns) / 1e6;
 interface RunContext {
 	log: (msg: string) => void;
 	maxModule: number;
+	maxPrograms: number;
+	maxThreads: number;
+	maxTotalMemoryBytes: number;
+	liveMemoryBytes: number;
 	stats: WasiExecStats;
 	busy: Busy;
 	cache: ModuleCache;
@@ -356,8 +372,11 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
 		// The import section (2) comes after the custom (0) and type (1) sections only; the memory section is 5.
 		if (id > 5) return undefined;
 		if (id === 5) {
-			// A memory of its own: only whether it is 64-bit (wasm64) matters, which no WASI preview 1 host runs.
-			if (leb() > 0 && byte() & 4) return { initial: 0, shared: false, memory64: true, own: true };
+			// A memory of its own: read its limits so we can enforce memory caps and reject wasm64.
+			if (leb() > 0) {
+				const flags = byte(), initial = leb(), maximum = flags & 1 ? leb() : undefined;
+				return { initial, maximum, shared: (flags & 2) !== 0, memory64: (flags & 4) !== 0, own: true };
+			}
 			return undefined;
 		}
 		if (id === 2) {
@@ -387,65 +406,23 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
 }
 
 /**
- * Compiled modules, by the SHA-256 of their bytes (a counter where there is
- * no crypto.subtle), and the identities kwwasi gave for those bytes (size,
- * dev, ino, mtime, ctime of the file it opened; only settled ones, whose
- * ctime was 2 s old, kwwasi.c). Identities are this
- * machine's: one ModuleCache belongs to one serveWasiPrograms(), that is
- * one VsockHost, and a machine restored from a snapshot is another
- * VsockHost with its own (inode numbers mean nothing across machines).
- * Bounded by count and bytes, least recently used first; at most
- * ID_LIMIT identities.
+ * Compiled modules, keyed strictly by the SHA-256 of their bytes (a counter
+ * where there is no crypto.subtle). Never trusts guest-claimed file identity
+ * metadata (dev, ino, size, mtime) to reuse a cached module.
+ * Bounded by count and bytes, least recently used first.
  */
 class ModuleCache {
 	#modules = new Map<string, { module: Promise<Compiled>; bytes: number }>();
 	#bytes = 0;
-	#ids = new Map<string, Promise<string | undefined>>();
 	#count: number;
 	#limit: number;
 	#stats: WasiExecStats;
 	#serial = 0;
-	static readonly ID_LIMIT = 256;
 
 	constructor(count: number, bytes: number, stats: WasiExecStats) {
 		this.#count = Math.max(1, count);
 		this.#limit = bytes;
 		this.#stats = stats;
-	}
-
-	/**
-	 * The module for identity `id`, or a claim: the caller gets the bytes
-	 * and calls claim() with compile()'s key once they compiled (undefined
-	 * when it failed or the file changed while kwwasi read it). A program
-	 * that starts while another with the same identity is being sent waits
-	 * for that one.
-	 */
-	async acquire(id: string): Promise<{ module: Compiled } | { claim: (key: string | undefined) => void }> {
-		for (;;) {
-			const p = this.#ids.get(id);
-			if (!p) {
-				let done!: (key: string | undefined) => void;
-				const mine = new Promise<string | undefined>((r) => (done = r));
-				this.#ids.set(id, mine);
-				while (this.#ids.size > ModuleCache.ID_LIMIT) this.#ids.delete(this.#ids.keys().next().value!);
-				let claimed = false;
-				return {
-					claim: (key) => {
-						if (claimed) return;
-						claimed = true;
-						if (!key && this.#ids.get(id) === mine) this.#ids.delete(id);
-						done(key);
-					},
-				};
-			}
-			this.#ids.delete(id); // most recently used last
-			this.#ids.set(id, p);
-			const key = await p;
-			const e = key ? this.#touch(key) : undefined;
-			const module = e && (await e.module.catch(() => undefined));
-			if (module) return { module };
-			if (this.#ids.get(id) === p) this.#ids.delete(id);
-		}
 	}
 
 	#touch(key: string) {
@@ -491,18 +468,25 @@ class ModuleCache {
 	}
 }
 
-/** kwwasi.c's MAX_FRAME, CHUNK and the identity's size (without its u64 flags). */
-const MAX_FRAME = 64 << 20;
+/** kwwasi.c's MAX_FRAME, CHUNK, START bounds and the identity's size (without its u64 flags). */
+const MAX_START_FRAME = 4 << 20;
+const MAX_ARGC = 8192;
+const MAX_ENVC = 4096;
+const MAX_PREOPENS = 256;
 const MAX_DATA = 256 << 10;
 const IDENTITY = 40;
+const WASM_PAGE_BYTES = 65536;
 
 /**
  * The module's DATA frames, `size` bytes, and END; `same`: END's identity is
  * START's (the file did not change while kwwasi read it). Null when kwwasi
  * went away or broke the protocol.
+ *
+ * Accumulates chunks as they actually arrive rather than pre-allocating
+ * `new Uint8Array(size)` up front from an untrusted guest-claimed size.
  */
 async function receiveModule(reader: ByteReader, size: number, identity: Uint8Array): Promise<{ bytes: Uint8Array; same: boolean } | null> {
-	const bytes = new Uint8Array(size);
+	const chunks: Uint8Array[] = [];
 	for (let at = 0; ;) {
 		const h = await reader.exact(8);
 		if (!h) return null;
@@ -510,13 +494,26 @@ async function receiveModule(reader: ByteReader, size: number, identity: Uint8Ar
 		const op = hv.getUint32(0, true), len = hv.getUint32(4, true);
 		if (at < size) {
 			if (op !== OP_DATA || len === 0 || len > MAX_DATA || len > size - at) return null;
-			if (!(await reader.into(bytes.subarray(at, at + len)))) return null;
+			const chunk = await reader.exact(len);
+			if (!chunk) return null;
+			chunks.push(chunk);
 			at += len;
 			continue;
 		}
 		if (op !== OP_END || len !== IDENTITY + 8) return null;
 		const end = await reader.exact(IDENTITY + 8);
 		if (!end) return null;
+		let bytes: Uint8Array;
+		if (chunks.length === 1 && chunks[0]!.length === size) {
+			bytes = chunks[0]!;
+		} else {
+			bytes = new Uint8Array(size);
+			let off = 0;
+			for (const c of chunks) {
+				bytes.set(c, off);
+				off += c.length;
+			}
+		}
 		return { bytes, same: identity.every((b, i) => b === end[i]) };
 	}
 }
@@ -529,7 +526,8 @@ async function accept(conn: VsockConnection, ctx: RunContext): Promise<void> {
 	const hv = view(head);
 	const op = hv.getUint32(0, true);
 	const len = hv.getUint32(4, true);
-	if ((op !== OP_START && op !== OP_THREAD) || len > MAX_FRAME) {
+	const maxLen = op === OP_START ? MAX_START_FRAME : op === OP_THREAD ? 12 + WASI_TOKEN_BYTES : -1;
+	if (maxLen < 0 || len > maxLen) {
 		ctx.log(`[wasi] bad first frame (op ${op}, ${len} bytes)`);
 		return conn.reset();
 	}
@@ -562,29 +560,39 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	const sv = view(start);
 	let at = 0;
 	const u32 = () => {
+		if (at + 4 > start.length) throw new RangeError("truncated START field");
 		const v = sv.getUint32(at, true);
 		at += 4;
 		return v;
 	};
 	const str = () => {
 		const n = u32();
+		if (n > start.length - at) throw new RangeError("truncated START string");
 		const s = start.slice(at, at + n);
 		at += n;
 		return s;
 	};
-	let args: Uint8Array[], env: Uint8Array[], identity: Uint8Array, size: number, unsettled: boolean, clock: ProgramClock;
+	let args: Uint8Array[], env: Uint8Array[], identity: Uint8Array, size: number, clock: ProgramClock;
 	const preopens: Array<[number, Uint8Array]> = [];
 	try {
 		const version = u32();
 		if (version !== WASI_PROTOCOL_VERSION)
 			return link.exit(126, `kwwasi: protocol version ${version}, the host speaks ${WASI_PROTOCOL_VERSION}`);
 		const argc = u32(), envc = u32(), npre = u32();
+		if (at + IDENTITY + 24 > start.length) throw new RangeError("truncated START header");
 		identity = start.slice(at, at + IDENTITY);
-		size = Number(sv.getBigUint64(at, true));
-		unsettled = (sv.getBigUint64(at + IDENTITY, true) & 1n) !== 0n;
+		const sizeBig = sv.getBigUint64(at, true);
+		size = sizeBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(sizeBig);
 		at += IDENTITY + 8;
 		clock = programClock(ctx, sv.getBigUint64(at, true), sv.getBigUint64(at + 8, true), host);
 		at += 16;
+		const remaining = start.length - at;
+		if (argc > MAX_ARGC || envc > MAX_ENVC || npre > MAX_PREOPENS) {
+			return link.exit(126, `kwwasi: START exceeds limits (argc=${argc}, envc=${envc}, preopens=${npre})`);
+		}
+		if (argc * 4 + envc * 4 + npre * 8 > remaining) {
+			throw new RangeError("START counts exceed payload length");
+		}
 		args = Array.from({ length: argc }, str);
 		env = Array.from({ length: envc }, str);
 		for (let i = 0; i < npre; i++) {
@@ -597,42 +605,44 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	}
 	const name = utf8d.decode(args[0] ?? new Uint8Array());
 	link.name = name;
-	if (size > ctx.maxModule) return link.exit(126, `kwwasi: ${name}: ${size} bytes, larger than the host takes (${ctx.maxModule})`);
+	if (!Number.isSafeInteger(size) || size <= 0 || size > ctx.maxModule) {
+		return link.exit(126, `kwwasi: ${name}: ${size} bytes, invalid or larger than the host takes (${ctx.maxModule})`);
+	}
+	if (ctx.programs.size >= ctx.maxPrograms) {
+		return link.exit(126, `kwwasi: ${name}: too many concurrent WASI programs (max ${ctx.maxPrograms})`);
+	}
+	if (ctx.stats.running + ctx.stats.threads >= ctx.maxThreads) {
+		return link.exit(126, `kwwasi: ${name}: too many concurrent WASI threads (max ${ctx.maxThreads})`);
+	}
 
 	// MODULE also gives kwwasi the program's token, which its threads' connections bring back (THREAD).
 	const token = new Uint8Array(WASI_TOKEN_BYTES);
 	crypto.getRandomValues(token);
-	// The module: compiled before for this identity, or sent now (always for a file changed just now, UNSETTLED).
+	// Always request the actual Wasm bytes and key ModuleCache strictly by cryptographic SHA-256
+	// content hash — never trust guest-claimed (dev, ino, size, mtime) metadata to reuse a module.
 	let compiled: Compiled;
-	const got = unsettled ? undefined : await ctx.cache.acquire(Array.from(identity).join(","));
-	if (got && "module" in got) {
-		link.send(new Enc().u32(0).bytes(token).frame(OP_MODULE));
-		compiled = got.module;
-	} else {
-		let key: string | undefined;
-		try {
-			link.send(new Enc().u32(1).bytes(token).frame(OP_MODULE));
-			const bytes = await receiveModule(reader, size, identity);
-			if (!bytes) {
-				ctx.log(`[wasi] ${name}: kwwasi did not send the module; connection reset`);
-				return conn.reset();
-			}
-			ctx.stats.received++;
-			const c = await ctx.cache.compile(bytes.bytes);
-			try {
-				compiled = await c.module;
-			} catch (e) {
-				return link.exit(126, `kwwasi: ${name}: not a valid WebAssembly module: ${(e as Error).message}`);
-			}
-			if (bytes.same) key = c.key;
-		} finally {
-			got?.claim(key);
-		}
+	link.send(new Enc().u32(1).bytes(token).frame(OP_MODULE));
+	const bytes = await receiveModule(reader, size, identity);
+	if (!bytes) {
+		ctx.log(`[wasi] ${name}: kwwasi did not send the module; connection reset`);
+		return conn.reset();
+	}
+	ctx.stats.received++;
+	const c = await ctx.cache.compile(bytes.bytes);
+	try {
+		compiled = await c.module;
+	} catch (e) {
+		return link.exit(126, `kwwasi: ${name}: not a valid WebAssembly module: ${(e as Error).message}`);
 	}
 	const { module } = compiled;
 	let threads = false, memoryImport = false;
 	for (const imp of WebAssembly.Module.imports(module)) {
-		if (WASI_MODULES.includes(imp.module)) continue;
+		if (WASI_MODULES.includes(imp.module)) {
+			if (imp.kind !== "function") {
+				return link.exit(126, `kwwasi: ${name}: disallowed import kind ${imp.kind} for ${imp.module}.${imp.name}`);
+			}
+			continue;
+		}
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;
 		else if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") threads = true;
 		else {
@@ -643,8 +653,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	const exports = WebAssembly.Module.exports(module);
 	const hasStart = exports.some((e) => e.name === "_start" && e.kind === "function");
 	if (!hasStart) return link.exit(126, `kwwasi: ${name}: no _start export (not a WASI command)`);
-	if (compiled.memory?.own) return link.exit(126, `kwwasi: ${name}: a wasm64 module (64-bit memory); WASI preview 1 is wasm32 only`);
-	const mem = memoryImport ? compiled.memory : undefined;
+	if (compiled.memory?.own && compiled.memory.memory64) return link.exit(126, `kwwasi: ${name}: a wasm64 module (64-bit memory); WASI preview 1 is wasm32 only`);
+	const mem = memoryImport && !compiled.memory?.own ? compiled.memory : undefined;
 	if (memoryImport && (!mem || mem.memory64)) return link.exit(126, `kwwasi: ${name}: imports a memory this host cannot make (${mem ? "64-bit" : "unreadable limits"})`);
 	if (threads && !mem?.shared) return link.exit(126, `kwwasi: ${name}: imports wasi.thread-spawn but no shared env.memory (wasi-threads needs one)`);
 	if (threads && !exports.some((e) => e.name === "wasi_thread_start" && e.kind === "function"))
@@ -654,6 +664,21 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		return link.exit(126, `kwwasi: ${name}: ${threads ? "a wasi-threads module" : "a module with a shared memory"} needs SharedArrayBuffer ` +
 			"(Node, or a cross-origin isolated page), and this host passes requests as messages");
 	}
+	// Re-check live program/thread/memory caps after async receive/compile.
+	if (ctx.programs.size >= ctx.maxPrograms) {
+		return link.exit(126, `kwwasi: ${name}: too many concurrent WASI programs (max ${ctx.maxPrograms})`);
+	}
+	if (ctx.stats.running + ctx.stats.threads >= ctx.maxThreads) {
+		return link.exit(126, `kwwasi: ${name}: too many concurrent WASI threads (max ${ctx.maxThreads})`);
+	}
+	const declMem = compiled.memory;
+	const declaredPages = declMem
+		? (declMem.shared ? Math.max(declMem.initial, declMem.maximum ?? declMem.initial) : declMem.initial)
+		: 0;
+	const reservedBytes = Math.max(WASM_PAGE_BYTES, declaredPages * WASM_PAGE_BYTES);
+	if (reservedBytes > ctx.maxTotalMemoryBytes || ctx.liveMemoryBytes + reservedBytes > ctx.maxTotalMemoryBytes) {
+		return link.exit(126, `kwwasi: ${name}: Wasm memory limit exceeded (${reservedBytes} bytes requested, max total ${ctx.maxTotalMemoryBytes})`);
+	}
 	let memory: WebAssembly.Memory | undefined;
 	if (mem?.shared) {
 		try {
@@ -662,7 +687,7 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			return link.exit(126, `kwwasi: ${name}: cannot make its shared memory: ${(e as Error)?.message ?? e}`);
 		}
 	}
-	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock }, memory);
+	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock }, reservedBytes, memory);
 	prog.run(link);
 }
 
@@ -938,6 +963,7 @@ class Program {
 	#token: string;
 	#compiled: Compiled;
 	#start: ProgramStart;
+	#reservedBytes: number;
 	#memory: WebAssembly.Memory | undefined;
 	/** A threaded program's CPU words ("start"'s `cpu`: CPU_DONE, CPU_LIVE). */
 	#cpu: SharedArrayBuffer | undefined;
@@ -946,12 +972,13 @@ class Program {
 	#main: Part | undefined;
 	#parts = new Set<Part>();
 
-	constructor(ctx: RunContext, token: string, name: string, compiled: Compiled, start: ProgramStart, memory?: WebAssembly.Memory) {
+	constructor(ctx: RunContext, token: string, name: string, compiled: Compiled, start: ProgramStart, reservedBytes: number, memory?: WebAssembly.Memory) {
 		this.#ctx = ctx;
 		this.#token = token;
 		this.name = name;
 		this.#compiled = compiled;
 		this.#start = start;
+		this.#reservedBytes = reservedBytes;
 		this.#memory = memory;
 		if (memory) {
 			this.#cpu = new SharedArrayBuffer(CPU_BYTES);
@@ -963,6 +990,14 @@ class Program {
 	/** Run the program on `link` with a worker of its own, or (`thread`) one of its threads. */
 	run(link: Link, thread?: { tid: number; arg: number }): void {
 		const ctx = this.#ctx;
+		if (ctx.stats.running + ctx.stats.threads >= ctx.maxThreads) {
+			const msg = `kwwasi: ${this.name}: too many concurrent WASI threads (max ${ctx.maxThreads})`;
+			if (thread) {
+				link.conn.reset();
+				this.end({ code: 126, msg });
+			} else link.exit(126, msg);
+			return;
+		}
 		let worker: ProgramWorker;
 		try {
 			worker = ctx.pool.take();
@@ -981,6 +1016,7 @@ class Program {
 		} else {
 			this.#main = part;
 			ctx.programs.set(this.#token, this);
+			ctx.liveMemoryBytes += this.#reservedBytes;
 			ctx.stats.started++;
 			ctx.stats.running++;
 		}
@@ -1020,7 +1056,7 @@ class Program {
 		const { module, memory: mem } = this.#compiled;
 		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu };
 		if (this.#memory) start.memory = this.#memory;
-		else if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
+		else if (mem && !mem.own) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
 		worker.ep.post(start);
 		link.busyStart();
 	}
@@ -1064,8 +1100,10 @@ class Program {
 		if (this.ended) return;
 		this.ended = true;
 		const ctx = this.#ctx;
-		ctx.programs.delete(this.#token);
-		ctx.stats.running--;
+		if (ctx.programs.delete(this.#token)) {
+			ctx.liveMemoryBytes = Math.max(0, ctx.liveMemoryBytes - this.#reservedBytes);
+			ctx.stats.running--;
+		}
 		if (status) this.#main?.link.exit(status.code, status.msg);
 		for (const part of this.#parts) {
 			part.link.stop();

@@ -797,11 +797,11 @@ export function createWasiModule(sys: SyscallClient, proc: { cwd(): string; exit
 				sock_shutdown: (): number => WASI_ENOSYS,
 			};
 
-			this.wasiImport = imports;
+			this.wasiImport = Object.assign(Object.create(null), imports);
 		}
 
 		getImportObject(): { wasi_snapshot_preview1: Record<string, (...args: any[]) => any> } {
-			return { wasi_snapshot_preview1: this.wasiImport };
+			return Object.assign(Object.create(null), { wasi_snapshot_preview1: this.wasiImport });
 		}
 
 		start(instance: WebAssembly.Instance): number {

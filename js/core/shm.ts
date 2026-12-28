@@ -54,6 +54,9 @@
 
 /** kwshm's page size. */
 export const SHM_PAGE_SIZE = 4096;
+/** Maximum concurrent SHM exports and total exported pages across all exports (65536 pages = 256 MiB). */
+export const SHM_MAX_EXPORTS = 256;
+export const SHM_MAX_TOTAL_PAGES = 65536;
 /** sizeof(struct kwshm_req) in the kernel: op, tag, id, flags (u32), size (u64), name[256]. */
 const REQ_SIZE = 280;
 const NAME_MAX = 255;
@@ -248,6 +251,7 @@ export class ShmDevice {
 	onRetire: ((id: number) => void) | undefined;
 	stats: ShmDeviceStats = { requests: 0, failed: 0, attaches: 0, detaches: 0, exports: 0, bytesRead: 0, bytesWritten: 0 };
 	#recs = new Map<number, Rec>();
+	#totalPages = 0;
 	#queue: Uint8Array[] = [];
 	#pending = new Map<number, Pending>();
 	#nextTag = 1;
@@ -279,25 +283,46 @@ export class ShmDevice {
 				return n;
 			},
 			wasm_driver_shm_attach: (id: number, flags: number, gen: number, size: bigint, pages: bigint, npages: number): void => {
+				if (!this.enabled) return;
+				const exportId = id >>> 0;
 				const n = npages >>> 0;
-				const list = n ? new Uint32Array(this.#memory().buffer, Number(pages), n).slice() : new Uint32Array(0);
+				const sz = Number(size);
+				const pagesPtr = Number(pages);
+				if (n === 0 || n > SHM_MAX_TOTAL_PAGES) return;
+				if (!Number.isSafeInteger(sz) || sz <= 0 || sz > n * SHM_PAGE_SIZE) return;
+				const buf = this.#memory().buffer;
+				const memBytes = buf.byteLength;
+				if (!Number.isSafeInteger(pagesPtr) || pagesPtr < 0 || (pagesPtr & 3) !== 0 || pagesPtr + n * 4 > memBytes) return;
+				const existing = this.#recs.get(exportId);
+				if (!existing && this.#recs.size >= SHM_MAX_EXPORTS) return;
+				const nextTotalPages = this.#totalPages - (existing?.info.pages ?? 0) + n;
+				if (nextTotalPages > SHM_MAX_TOTAL_PAGES) return;
+				const list = new Uint32Array(buf, pagesPtr, n).slice();
+				for (let i = 0; i < n; i++) {
+					const addr = list[i]!;
+					if (addr + SHM_PAGE_SIZE > memBytes) return;
+				}
 				const info: ShmInfo = {
-					id: id >>> 0, size: Number(size), pages: n, generation: gen >>> 0,
+					id: exportId, size: sz, pages: n, generation: gen >>> 0,
 					writable: !!(flags & FLAG_WRITABLE), guest: !!(flags & FLAG_GUEST),
 				};
-				if (!this.#recs.has(info.id)) this.stats.exports++;
-				else this.#retire(info.id);
-				this.#recs.set(info.id, { info, ...toRuns(list) });
+				if (!existing) this.stats.exports++;
+				else this.#retire(exportId);
+				this.#totalPages = nextTotalPages;
+				this.#recs.set(exportId, { info, ...toRuns(list) });
 				this.stats.attaches++;
 				try { this.onAttach?.({ ...info }); } catch {}
 			},
 			wasm_driver_shm_detach: (id: number): void => {
-				if (!this.#recs.has(id >>> 0)) return;
-				this.#retire(id >>> 0);
-				this.#recs.delete(id >>> 0);
+				const exportId = id >>> 0;
+				const existing = this.#recs.get(exportId);
+				if (!existing) return;
+				this.#retire(exportId);
+				this.#recs.delete(exportId);
+				this.#totalPages = Math.max(0, this.#totalPages - existing.info.pages);
 				this.stats.exports--;
 				this.stats.detaches++;
-				try { this.onDetach?.(id >>> 0); } catch {}
+				try { this.onDetach?.(exportId); } catch {}
 			},
 			wasm_driver_shm_reply: (tag: number, result: number): void => {
 				const p = this.#pending.get(tag >>> 0);
@@ -352,10 +377,13 @@ export class ShmDevice {
 		this.probed = true;
 		for (const id of this.#recs.keys()) this.#retire(id);
 		this.#recs.clear();
-		for (const e of s.exports)
+		this.#totalPages = 0;
+		for (const e of s.exports) {
 			this.#recs.set(e.info.id, {
 				info: { ...e.info }, runOff: Float64Array.from(e.runOff), runAddr: Uint32Array.from(e.runAddr), runLen: Float64Array.from(e.runLen),
 			});
+			this.#totalPages += e.info.pages;
+		}
 		this.stats.exports = this.#recs.size;
 		this.#nextTag = s.nextTag || 1;
 	}

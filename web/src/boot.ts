@@ -2080,12 +2080,22 @@ export function start(): void {
 		}
 		// The guest preview (preview.ts) relays /vm/<id>/<port>/ to vm.fetch().
 		attachPreview(vm);
-		// Serial devices (serial.ts): the Web Serial ports allowed before, and Connect in Settings.
-		attachSerial(vm, (l) => ui.hostLog(l));
+		// Hardware device consent scope: previously browser-granted Web Serial / WebUSB devices
+		// are only auto-attached when booting the same guest image in this tab session; switching
+		// to another guest/distro requires explicit user action via Settings > Connect.
+		const deviceGuest = distro?.url ?? "none";
+		let sameDeviceGuest = false;
+		try {
+			const prev = sessionStorage.getItem("kw.device-guest");
+			sameDeviceGuest = prev === null || prev === deviceGuest;
+			sessionStorage.setItem("kw.device-guest", deviceGuest);
+		} catch {}
+		// Serial devices (serial.ts): Connect in Settings, and auto-attach ports allowed in this guest session.
+		attachSerial(vm, (l) => ui.hostLog(l), { autoAttach: sameDeviceGuest });
 		// Bluetooth (bluetooth.ts): the chosen adapter as the guest's hci0, and Add device in Settings.
 		attachBluetooth(vm, (l) => ui.hostLog(l));
-		// USB devices (usb.ts): the WebUSB devices allowed before, and Connect in Settings.
-		attachUsb(vm, (l) => ui.hostLog(l));
+		// USB devices (usb.ts): Connect in Settings, and auto-attach devices allowed in this guest session.
+		attachUsb(vm, (l) => ui.hostLog(l), { autoAttach: sameDeviceGuest });
 		// Wayland apps (wayland.ts): wland's relay connects to vsock port 1023 when the guest's first Wayland app starts.
 		const stopWayland = attachWayland(vm, (l) => ui.hostLog(l));
 		KW.wayland = waylandApi;

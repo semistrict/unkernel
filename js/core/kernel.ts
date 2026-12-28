@@ -772,6 +772,9 @@ export class Kernel {
 		if (this.clockEpoch) this.clockEpoch[0] = performance.timeOrigin - this.wasi.monoOffset;
 	}
 
+	/** Secondary CPU ids already started (prevents duplicate wasm_cpu_start floods). */
+	startedCpus = new Set<number>();
+
 	/**
 	 * wasm_cpu_start(cpu, idle): start a secondary CPU's thread, or let its
 	 * waiting one run. A thread takes tens of milliseconds to start (a
@@ -782,7 +785,8 @@ export class Kernel {
 	 * cannot start then is started at its turn.
 	 */
 	startCpu(cpu: number, idle: bigint): number {
-		if (!this.opts.spawnCpu || cpu < 1 || cpu >= this.cpus || this.result) return -ENOSYS;
+		if (!this.opts.spawnCpu || !Number.isInteger(cpu) || cpu < 1 || cpu >= this.cpus || this.result) return -ENOSYS;
+		if (this.startedCpus.has(cpu)) return -16; // -EBUSY: CPU already started
 		if (!this.secondaries.length && !this.standby.size) {
 			for (let c = cpu + 1; c < this.cpus; c++) {
 				const go = new Int32Array(new SharedArrayBuffer(16));
@@ -805,6 +809,7 @@ export class Kernel {
 		}
 		const started = waiting ?? this.spawnCpuThread(cpu, idle, undefined, true);
 		if (!started) return -ENOSYS;
+		this.startedCpus.add(cpu);
 		this.secondaries.push(started.ep);
 		this.jitMirrors.push(started.jitMirror);
 		this.block.directCounters.push(started.blockCounters);

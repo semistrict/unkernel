@@ -179,7 +179,11 @@ void kw_w2c_vsock_notify(kw_w2c_vm_t *vm);
 /* Thread-safe: raise an arbitrary host IRQ bit (0..23) and wake the VM. */
 void kw_w2c_raise_irq(kw_w2c_vm_t *vm, uint32_t irq_bit);
 
-/* Thread-safe: request kw_w2c_run() to exit cleanly with KW_W2C_ERR_STOPPED. */
+/* Thread-safe: request kw_w2c_run() to exit with KW_W2C_ERR_STOPPED.
+ * Stopping is cooperative: each CPU checks the stop flag when it next calls
+ * the host or wakes from idle. A hostile guest CPU spinning inside Wasm without
+ * calling the host cannot be interrupted safely in-process; embedders running
+ * untrusted guests must isolate each VM in its own process and terminate it. */
 void kw_w2c_request_stop(kw_w2c_vm_t *vm);
 
 /* Returns the last Wasm trap code (wasm_rt_trap_t) if kw_w2c_run() returned

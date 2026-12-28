@@ -83,6 +83,29 @@ function refused(ev: NetConnectionEvents, why: string): NetConnection {
 	return { write() {}, end() {}, destroy() { dead = true; }, pause() {}, resume() {}, buffered: 0 };
 }
 
+/** Normalize an HTTP request path and reject `..` traversal, encoded separators, or backslashes. */
+function normalizeRoutePath(raw: string): string | null {
+	if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\") || raw.includes("#") || /[\x00-\x1f\x7f]/.test(raw)) return null;
+	const q = raw.indexOf("?");
+	const pathPart = q < 0 ? raw : raw.slice(0, q);
+	const queryPart = q < 0 ? "" : raw.slice(q);
+	const trailingSlash = pathPart.length > 1 && pathPart.endsWith("/");
+	const out: string[] = [];
+	for (const seg of pathPart.split("/")) {
+		if (!seg || seg === ".") continue;
+		let decoded: string;
+		try {
+			decoded = decodeURIComponent(seg);
+		} catch {
+			return null;
+		}
+		if (decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\") || decoded.includes("\0")) return null;
+		out.push(seg);
+	}
+	const norm = "/" + out.join("/") + (trailingSlash && out.length ? "/" : "");
+	return norm + queryPart;
+}
+
 function parseHead(head: string): Req {
 	const lines = head.split("\r\n");
 	const [method = "", target = "", version = "", ...rest] = lines[0]!.split(" ");
@@ -100,8 +123,9 @@ function parseHead(head: string): Req {
 	if (method !== "GET" && method !== "HEAD") return bad(405);
 	if (get("transfer-encoding") || Number(get("content-length") ?? 0) > 0) return bad(400);
 	// Absolute form (a proxy request): keep the path.
-	const path = /^https?:\/\//i.test(target) ? target.replace(/^https?:\/\/[^/]*/i, "") || "/" : target;
-	if (!path.startsWith("/")) return bad(400);
+	const rawPath = /^https?:\/\//i.test(target) ? target.replace(/^https?:\/\/[^/]*/i, "") || "/" : target;
+	const path = normalizeRoutePath(rawPath);
+	if (!path) return bad(400);
 	return { method, path, headers, close };
 }
 
@@ -130,7 +154,12 @@ export function fetchRoutes(inner: NetBackend | undefined, routes: Record<string
 			return route(new Request(`http://${host}${req.path}`, { method: req.method, headers, signal }));
 		}
 		const headers: [string, string][] = req.headers.filter(([k]) => FORWARD_HEADERS.includes(k));
-		return fetch(route.replace(/\/+$/, "") + req.path, { method: req.method, headers, signal });
+		const base = new URL(route.replace(/\/+$/, "") + "/");
+		const resolved = new URL(route.replace(/\/+$/, "") + req.path);
+		if (resolved.origin !== base.origin || !(resolved.pathname === base.pathname.slice(0, -1) || resolved.pathname.startsWith(base.pathname))) {
+			throw new Error(`fetchRoutes: path escapes route base (${req.path})`);
+		}
+		return fetch(resolved.href, { method: req.method, headers, signal });
 	}
 
 	function serve(host: string, route: FetchRoute, ev: NetConnectionEvents): NetConnection {

@@ -76,6 +76,8 @@ const HDR = 7;
 const WINDOW = 16;
 /** Requests parsed and waiting for a slot before the connection stops reading. */
 const QUEUE = 16;
+/** Maximum live fids per 9p session to bound host memory and open descriptors. */
+const MAX_FIDS = 4096;
 
 // Message types (9P2000.L); a reply is the request's type + 1.
 const Rlerror = 7, Tstatfs = 8, Tlopen = 12, Tlcreate = 14, Tsymlink = 16, Tmknod = 18, Trename = 20,
@@ -491,6 +493,14 @@ class Server implements P9Server {
 		Promise.resolve().then(() => e.fs.close?.()).catch((err) => this.log(`[9p] close: ${(err as Error)?.message ?? err}`));
 	}
 
+	/** Notify every other session serving the same `Fs` instance that `path`/`id` was removed or replaced. */
+	invalidateFs(fs: Fs, path: string, id: string, except: Session): void {
+		for (const c of this.#conns) {
+			const s = c.session;
+			if (s && s !== except && s.exp.fs === fs) s.invalidateExternal(path, id);
+		}
+	}
+
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
@@ -524,6 +534,10 @@ class Connection {
 		this.#asm = new P9FrameAssembler(MSIZE);
 		this.#session = session;
 		void conn.closed.then(() => { this.#gone = true; });
+	}
+
+	get session(): Session | undefined {
+		return this.#session;
 	}
 
 	/** At the snapshot point: why it cannot be saved now, or undefined (nothing in flight either way). */
@@ -890,6 +904,15 @@ class Session {
 	 */
 	#invalidate(path: string, id = ""): void {
 		for (const f of this.#fids.values()) if (under(f.path, path) || (id && f.ids.includes(id))) f.pathGone = true;
+		this.exp.server.invalidateFs(this.#fs, path, id, this);
+	}
+
+	/** Mark fids affected by a remove/rename through another mount of the same backend. */
+	invalidateExternal(path: string, id = ""): void {
+		for (const f of this.#fids.values()) {
+			if (f.file && f.path === path) f.orphan = true;
+			if (under(f.path, path) || (id && f.ids.includes(id))) f.pathGone = true;
+		}
 	}
 
 	/** Remove `path`, then mark the fids there: by path, and by the directory it was (its other spellings). */
@@ -1083,7 +1106,12 @@ class Session {
 			if (r.str() !== this.exp.name) throw new FsError("ENOENT", "an attach to another file system on this connection");
 			const a = await fs.getattr("/");
 			if (a.type !== "dir") throw new FsError("ENOTDIR", "the file system's root is not a directory");
-			if (!state.dead) this.#fids.set(fid, { path: "/", type: "dir", chain: Promise.resolve(), ids: [dirId(a)] });
+			if (!state.dead) {
+				const old = this.#fids.get(fid);
+				if (!old && this.#fids.size >= MAX_FIDS) throw new FsError("EMFILE", "too many open fids");
+				if (old) this.#closeFile(old);
+				this.#fids.set(fid, { path: "/", type: "dir", chain: old?.chain ?? Promise.resolve(), ids: [dirId(a)] });
+			}
 			return new Writer(HDR + 13).qid(qidOf("/", a, this.exp.byPath));
 		}
 		case Twalk: {
@@ -1113,6 +1141,7 @@ class Session {
 			if (qids.length === n && !state.dead) {
 				// A fid replaced here (newfid in use, or walked in place) closes its open file.
 				const old = this.#fids.get(newfid);
+				if (!old && this.#fids.size >= MAX_FIDS) throw new FsError("EMFILE", "too many open fids");
 				if (old) this.#closeFile(old);
 				this.#fids.set(newfid, { path, type: ftype, chain: old?.chain ?? Promise.resolve(), ids });
 			}

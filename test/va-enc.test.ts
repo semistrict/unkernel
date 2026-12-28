@@ -649,3 +649,24 @@ test("VaHost: on the GPU path a decoded picture's held frame is encoded (cloned,
 		assert.equal(dec.frames.twice, 0);
 	}, gpu);
 });
+
+test("encode: rejects blank inputs exceeding context size or 4096x4096 bounds", async () => {
+	const fake = fakeEnc();
+	await withHost(fake, async (g) => {
+		await g.call({ op: "hello", version: 5 });
+		// Context > 4096 rejected
+		const badCtx = await g.call({ op: "ctx", id: 1, profile: "vp9.0", width: 8192, height: 8192, entry: "enc", rc: "cqp" });
+		assert.match(String(badCtx.json.err), /bad size/);
+		// Valid 64x64 context
+		await g.call({ op: "ctx", id: 2, profile: "vp9.0", width: 64, height: 64, entry: "enc", rc: "cqp" });
+		// Blank input larger than context 64x64 rejected
+		const bigBlank = encMsg(2, 1, [[23, vp9Pic({ w: 128, h: 128, key: true })]], {});
+		g.send(bigBlank.m, bigBlank.bin);
+		assert.match((await codedOf(g, bigBlank.m.pic)).json.err, /exceeds context/);
+		// Blank input within context bounds succeeds
+		const okBlank = encMsg(2, 1, [[23, vp9Pic({ w: 64, h: 64, key: true })]], {});
+		g.send(okBlank.m, okBlank.bin);
+		const res = await codedOf(g, okBlank.m.pic);
+		assert.equal(res.json.err, undefined);
+	});
+});

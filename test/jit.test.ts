@@ -99,3 +99,46 @@ test("nudges: halving after an allocation failure at 2 GiB or 4 GiB stays positi
 		}
 	}
 });
+
+test("compile: rejects Wasm modules importing Object.prototype properties or disallowed kinds", () => {
+	// Helper to build a minimal Wasm module importing one function (mod, name) and exporting `f`
+	const strBytes = (s: string) => [s.length, ...Array.from(new TextEncoder().encode(s))];
+	const section = (id: number, body: number[]) => [id, body.length, ...body];
+	const makeModule = (impMod: string, impName: string, kind: number, desc: number[]) => Uint8Array.from([
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+		...section(1, [1, 0x60, 0, 0]), // type 0: () -> ()
+		...section(2, [1, ...strBytes(impMod), ...strBytes(impName), kind, ...desc]),
+		...section(3, [1, 0]), // 1 defined func of type 0
+		...section(7, [1, ...strBytes("f"), 0x00, kind === 0 ? 1 : 0]), // export "f"
+		...section(10, [1, 2, 0, 0x0b]), // body: end
+	]);
+
+	const mem = new WebAssembly.Memory({ initial: 1 });
+	const tbl = new WebAssembly.Table({ element: "anyfunc", initial: 4 });
+	// Put a dummy function into slot 1 so #validSlot(1) is true
+	const dummyMod = new WebAssembly.Module(Uint8Array.from([
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+		1, 4, 1, 0x60, 0, 0,
+		3, 2, 1, 0,
+		7, 5, 1, 1, 0x66, 0, 0,
+		10, 4, 1, 2, 0, 0x0b,
+	]));
+	tbl.set(1, new WebAssembly.Instance(dummyMod).exports.f as Function);
+
+	const logs: string[] = [];
+	const jit = new JitHost({ memory: () => mem, memory64: () => false, log: (m) => logs.push(m) });
+	jit.attach({ __indirect_function_table: tbl });
+
+	const cases: Array<[string, Uint8Array]> = [
+		["env.constructor", makeModule("env", "constructor", 0x00, [0])],
+		["env.toString", makeModule("env", "toString", 0x00, [0])],
+		["constructor.toString", makeModule("constructor", "toString", 0x00, [0])],
+		["env.memory as function", makeModule("env", "memory", 0x00, [0])],
+	];
+	const u8 = new Uint8Array(mem.buffer);
+	for (const [label, mod] of cases) {
+		u8.set(mod, 0);
+		assert.equal(jit.compile(0, mod.length, 1), -1, `${label} must be rejected`);
+	}
+	assert.ok(logs.every((l) => l.includes("disallowed JIT import")), `expected disallowed JIT import logs, got ${JSON.stringify(logs)}`);
+});

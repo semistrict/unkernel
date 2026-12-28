@@ -189,6 +189,11 @@ async function relay(event, vmId, port, path) {
 			}
 			headers.set("cross-origin-embedder-policy", COEP);
 			headers.set("cross-origin-resource-policy", "same-origin");
+			// Isolate guest documents in an opaque origin even if opened in a top-level tab so guest
+			// scripts cannot access parent DOM, localStorage (e.g. Tailscale keys), or OPFS disks.
+			if (req.mode === "navigate") {
+				headers.append("content-security-policy", "sandbox allow-scripts allow-forms allow-downloads allow-popups");
+			}
 			let stream = null;
 			if (!NULL_BODY.has(d.status) && req.method !== "HEAD") {
 				stream = new ReadableStream({

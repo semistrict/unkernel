@@ -1158,3 +1158,66 @@ test("exit node: a RemoteTunnel claims 0.0.0.0/0, routes it only while the exit 
 	assert.equal(rt.routesIPv4(ip4("93.184.215.14")), false);
 	assert.equal(rt.exitDNS, null);
 });
+
+test("TCP SYN with MSS=0 clamps MSS and flushes data without infinite loop", async () => {
+	let srvEv: NetConnectionEvents | undefined;
+	const { stack, out } = mkStack({
+		connect(_addr, ev) {
+			srvEv = ev;
+			queueMicrotask(() => ev.onConnect());
+			return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+		},
+	});
+	const dst = ip4("93.184.215.14");
+	// Guest sends SYN with TCP MSS option = 0 ([2, 4, 0, 0])
+	stack.send(tcp(42000, dst, 80, 100, 0, 2, undefined, [2, 4, 0, 0]));
+	await until(() => out.length === 1);
+	const synack = out.shift()!;
+	assert.equal(synack.flags, 2 | 16);
+	// Complete handshake
+	stack.send(tcp(42000, dst, 80, 101, (synack.seq! + 1) >>> 0, 16));
+	// Backend sends data — with MSS=0 bug this would infinite-loop in flush()
+	const payload = new Uint8Array(1200).fill(0x41);
+	srvEv!.onData(payload);
+	assert.ok(out.length >= 1 && out.length <= 4, `expected bounded segments, got ${out.length}`);
+	assert.equal(out.reduce((n, p) => n + p.payload.length, 0), 1200);
+	stack.close();
+});
+
+test("fetchRoutes rejects path traversal (.., %2e%2e, //, backslash) with 400", async () => {
+	const fetched: string[] = [];
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = (async (input: RequestInfo | URL) => {
+		fetched.push(String(input));
+		return new Response("ok", { status: 200 });
+	}) as typeof fetch;
+	try {
+		const fr = fetchRoutes(undefined, { "mirror.test": "https://mirror.example/deb" });
+		const [ip] = await fr.lookup("mirror.test");
+		const sendReq = async (rawPath: string) => {
+			let resp = "";
+			let closed = false;
+			const c = fr.connect({ host: ip!, port: 80 }, {
+				onConnect() {},
+				onData: (u8) => { resp += new TextDecoder().decode(u8); },
+				onEnd() {},
+				onDrain() {},
+				onClose: () => { closed = true; },
+			});
+			await new Promise((r) => setTimeout(r, 0));
+			c.write(new TextEncoder().encode(`GET ${rawPath} HTTP/1.1\r\nHost: mirror.test\r\nConnection: close\r\n\r\n`));
+			await until(() => closed);
+			return resp;
+		};
+		for (const badPath of ["/../secret", "/a/../../secret", "/%2e%2e/secret", "/%2E%2e/secret", "/a%2fb", "//evil.example/x", "/foo\\bar"]) {
+			const r = await sendReq(badPath);
+			assert.match(r, /^HTTP\/1\.1 400 Bad Request/, `expected 400 for ${badPath}, got ${r.split("\r\n")[0]}`);
+		}
+		assert.deepEqual(fetched, [], "no traversal request reached fetch()");
+		const good = await sendReq("/dists/bookworm/InRelease");
+		assert.match(good, /^HTTP\/1\.1 200 OK/);
+		assert.deepEqual(fetched, ["https://mirror.example/deb/dists/bookworm/InRelease"]);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});

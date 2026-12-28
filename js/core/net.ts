@@ -51,6 +51,7 @@
 
 import type { Kernel, NetDevice } from "./kernel.ts";
 import { fold, sum16 } from "./net-checksum.ts";
+import { isPrivateIPv4 } from "./net-policy.ts";
 import { FRAG_NEEDED, RewrittenFlows, TUNNEL_MTU, newTunnelStats, tunnelEgress, tunnelIngress, tunnelPass, type NetTunnelStats } from "./net-tunnel.ts";
 import { errorText } from "./output.ts";
 
@@ -181,6 +182,8 @@ export interface NetStackOptions {
 	log?: (msg: string) => void;
 	/** TCP and UDP to the gateway (10.0.2.2) go to 127.0.0.1. Default false. */
 	hostLoopback?: boolean;
+	/** Allow TCP/UDP/DNS to private/link-local/metadata IPv4 ranges (RFC1918, CGNAT, 169.254.0.0/16). Default true for SDK compatibility; CLI defaults to false. */
+	allowPrivate?: boolean;
 	/** MTU advertised by DHCP (option 26). */
 	mtu?: number;
 	/** The guest's MAC address, default 52:54:00:12:34:56. */
@@ -251,7 +254,13 @@ class ByteQueue {
 }
 
 const RCVBUF = 256 * 1024;      // guest -> backend bytes we accept before closing the window
+const RCVBUF_MAX = 4 * RCVBUF;  // hard cap if guest ignores zero window
 const SNDBUF_HIGH = 512 * 1024; // backend -> guest bytes queued before pausing the backend
+const SNDBUF_MAX = 4 * 1024 * 1024; // hard per-connection backend -> guest queue cap
+const TCP_MAX_CONNS = 1024;     // maximum concurrent TCP connections
+const TCP_MAX_TOTAL_SNDBUF = 64 * 1024 * 1024; // maximum total queued bytes across all TCP connections
+const MIN_TCP_MSS = 536;        // RFC 879 / 6691 minimum safe TCP MSS
+const FLUSH_MIN_MSS = 64;       // hard floor in flush() to guarantee forward progress
 const RTO_MS = 1000, RTO_MAX_MS = 8000, MAX_RETRIES = 8;
 /** A UDP flow without a datagram either way for this long is closed. */
 export const UDP_IDLE_MS = 60_000;
@@ -334,7 +343,8 @@ class TcpConn implements TcpEndpoint {
 		this.iss = (Math.random() * 0x100000000) >>> 0;
 		this.sndUna = this.iss;
 		this.sndNxt = this.iss;  // SYN not sent yet
-		this.mss = seg.mss ?? 536;
+		const maxMss = Math.max(1460, (stack.mtu ?? 1500) - 40);
+		this.mss = seg.mss !== undefined ? Math.max(MIN_TCP_MSS, Math.min(seg.mss, maxMss)) : MIN_TCP_MSS;
 		this.sndWscale = seg.wscale ?? 0;
 		this.rcvWscale = seg.wscale !== undefined ? 4 : 0;
 		this.sndWl = seqAdd(this.iss + 1, seg.win); // right edge of the guest's window
@@ -377,13 +387,14 @@ class TcpConn implements TcpEndpoint {
 	/** Send whatever the guest's window allows, then FIN if due. */
 	flush(): void {
 		if (this.state !== "established") return;
+		const mss = Math.max(FLUSH_MIN_MSS, this.mss);
 		let sent = false;
 		for (;;) {
 			const off = seqDiff(this.sndNxt, this.sndUna);
 			const unsent = this.sendq.length - off;
 			const room = seqDiff(this.sndWl, this.sndNxt);
 			if (unsent <= 0 || room <= 0) break;
-			const n = Math.min(unsent, room, this.mss);
+			const n = Math.min(unsent, room, mss);
 			this.send(ACK | PSH, this.sndNxt, n);
 			this.sndNxt = seqAdd(this.sndNxt, n);
 			sent = true;
@@ -448,6 +459,12 @@ class TcpConn implements TcpEndpoint {
 			},
 			onData: (u8) => {
 				if (this.state === "closed") return;
+				if (this.sendq.length + u8.length > SNDBUF_MAX || this.stack.totalTcpSendq() + u8.length > TCP_MAX_TOTAL_SNDBUF) {
+					this.stack.log?.(`[net] tcp ${ip4str(this.ip)}:${this.port}: send buffer limit exceeded, resetting`);
+					this.send(RST | ACK, this.sndNxt);
+					this.close();
+					return;
+				}
 				this.sendq.push(u8);
 				if (!this.paused && this.sendq.length >= SNDBUF_HIGH) {
 					this.paused = true;
@@ -539,6 +556,11 @@ class TcpConn implements TcpEndpoint {
 				return;
 			}
 			if (data.length && !this.guestFin) {
+				if ((this.handle?.buffered ?? 0) + data.length > RCVBUF_MAX) {
+					// Guest ignored zero receive window; drop excess and re-advertise window 0.
+					this.ack();
+					return;
+				}
 				this.handle!.write(data);
 				this.rcvNxt = seqAdd(this.rcvNxt, data.length);
 			}
@@ -582,6 +604,7 @@ export class NetStack implements NetDevice {
 	rewritten = new RewrittenFlows();
 	log: ((msg: string) => void) | undefined;
 	hostLoopback: boolean;
+	allowPrivate: boolean;
 	mtu: number | undefined;
 	/** The guest's MAC. */
 	mac: Uint8Array;
@@ -612,6 +635,7 @@ export class NetStack implements NetDevice {
 		this.tunnel = opts.tunnel;
 		this.log = opts.log;
 		this.hostLoopback = opts.hostLoopback ?? false;
+		this.allowPrivate = opts.allowPrivate ?? true;
 		this.mtu = opts.mtu;
 		this.mac = parseMac(opts.mac ?? "52:54:00:12:34:56");   // the guest's
 		this.gwMac = parseMac("52:55:0a:00:02:02");
@@ -677,11 +701,18 @@ export class NetStack implements NetDevice {
 			|| ip === QUAD100 || ip === 0x0a000301 || ip >>> 17 === 0x6309 || ip >>> 8 === 0xc63364;
 	}
 
+	totalTcpSendq(): number {
+		let total = 0;
+		for (const c of this.tcp.values()) total += c.sendq.length;
+		return total;
+	}
+
 	backendHost(ip: number): string | null {
 		if (ip === this.gw) return this.hostLoopback ? "127.0.0.1" : null;
 		if (ip === QUAD100 && this.tunnel) return null; // the tunnel's resolver: DNS only, answered here
 		if (((ip & this.mask) >>> 0) === this.net) return null;
 		if (ip === 0xffffffff || ip >>> 28 === 14 || ip >>> 24 === 0 || ip >>> 24 === 127) return null;
+		if (!this.allowPrivate && isPrivateIPv4(ip)) return null;
 		return ip4str(ip);
 	}
 
@@ -1127,7 +1158,7 @@ export class NetStack implements NetDevice {
 		} else if (qtype === 1 && qclass === 1) {
 			try {
 				addrs = await this.backend.lookup(name);
-				addrs = addrs.filter((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a));
+				addrs = addrs.filter((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a) && (this.allowPrivate || !isPrivateIPv4(ip4(a))));
 				if (!addrs.length) rcode = 3;
 			} catch (e) {
 				const err = e as { code?: string; message?: string };
@@ -1166,13 +1197,21 @@ export class NetStack implements NetDevice {
 		if ((seg.flags & (SYN | ACK)) === SYN) {
 			if (c && c.irs === seg.seq) return c.input(seg, payload);
 			c?.close();
+			if (this.tcp.size >= TCP_MAX_CONNS) {
+				const fake: TcpEndpoint = { ip: dst, port: seg.dport, gport: seg.sport, rcvNxt: seqAdd(seg.seq, 1), sndUna: 0, sendq: null };
+				this.sendTcp(fake, RST | ACK, 0, 0, null, 0);
+				return;
+			}
 			for (let i = l4 + 20; i < l4 + hl;) {
 				const kind = f[i];
 				if (kind === 0) break;
 				if (kind === 1) { i++; continue; }
-				if (kind === 2) seg.mss = dv.getUint16(i + 2);
-				if (kind === 3) seg.wscale = Math.min(f[i + 2]!, 14);
-				i += Math.max(2, f[i + 1]!);
+				if (i + 1 >= l4 + hl) break;
+				const optLen = f[i + 1]!;
+				if (optLen < 2 || i + optLen > l4 + hl) break;
+				if (kind === 2 && optLen >= 4) seg.mss = dv.getUint16(i + 2);
+				if (kind === 3 && optLen >= 3) seg.wscale = Math.min(f[i + 2]!, 14);
+				i += optLen;
 			}
 			c = new TcpConn(this, key, seg.sport, dst, seg.dport, seg);
 			this.tcp.set(key, c);

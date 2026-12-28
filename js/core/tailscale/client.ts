@@ -711,7 +711,7 @@ export class TailscaleClient implements NetTunnel {
 			privateKey: this.#nodePriv,
 			mtu: TAILSCALE_MTU,
 			send: (peer, dg) => this.#toDerp(peer, dg),
-			onPacket: (_peer, ip) => this.#fromPeer(ip),
+			onPacket: (peer, ip) => this.#fromPeer(peer, ip),
 			log: (m) => this.#log(`[tailscale] ${m}`),
 		});
 	}
@@ -967,6 +967,8 @@ export class TailscaleClient implements NetTunnel {
 
 	#fromDerp(region: Region, src: Uint8Array, data: Uint8Array): void {
 		region.lastUsed = Date.now();
+		// Drop DERP packets from unknown sender public keys before passing to WireGuard or disco.
+		if (!this.#table.peers.has(hex(src))) return;
 		if (looksLikeDisco(data)) return this.#onDisco(region, src, data);
 		this.#wg?.receive(src, data);
 	}
@@ -995,7 +997,7 @@ export class TailscaleClient implements NetTunnel {
 
 	// ---- Packets from peers ----
 
-	#fromPeer(ip: Uint8Array): void {
+	#fromPeer(peerKey: Uint8Array, ip: Uint8Array): void {
 		this.stats.rxPackets++;
 		this.stats.rxBytes += ip.length;
 		if (ip[0]! >> 4 !== 4) {
@@ -1008,8 +1010,13 @@ export class TailscaleClient implements NetTunnel {
 			this.stats.filtered++;
 			return;
 		}
-		if (ip[9] === PROTO_TSMP && u32(ip, 16) === this.#ipv4) return this.#tsmp(ip, ihl);
-		if (!this.#filter.allowIn(ip)) return;
+		const peer = this.#table.peers.get(hex(peerKey));
+		const jailed = !!peer?.jailed;
+		if (!jailed && ip[9] === PROTO_TSMP && u32(ip, 16) === this.#ipv4) return this.#tsmp(ip, ihl);
+		if (!this.#filter.allowIn(ip, jailed)) {
+			this.stats.filtered++;
+			return;
+		}
 		const consumer = this.onPacket;
 		if (ip[9] === PROTO_ICMP && ip[ihl] === 8 && (this.#opts.answerPings ?? !consumer)) return this.#echoReply(ip, ihl);
 		consumer?.(ip);
