@@ -69,8 +69,10 @@ export function useSerial(): SerialView {
 	}, snapshot);
 }
 
-/** The machine runs: its ports follow vm.serial, and the ports allowed before are attached. */
-export function attachSerial(machine: KernelHandle, hostLog: (msg: string) => void): void {
+let connectListenerBound = false;
+
+/** The machine runs: its ports follow vm.serial, and (when scoped to this guest session) ports allowed before are attached. */
+export function attachSerial(machine: KernelHandle, hostLog: (msg: string) => void, opts: { autoAttach?: boolean } = {}): void {
 	const s = machine.serial;
 	if (!s) return;
 	vm = machine;
@@ -86,17 +88,24 @@ export function attachSerial(machine: KernelHandle, hostLog: (msg: string) => vo
 		KW.ui?.toast(`A program wants a serial device on /dev/ttyACM${slot}`, { action: "Connect…", run: connectSerial, ms: 15000 });
 	});
 	void machine.exited.then(() => {
-		if (vm === machine) vm = undefined;
+		if (vm === machine) {
+			vm = undefined;
+			backends.clear();
+		}
 		publish();
 	});
 	publish();
 	const ns = webSerial();
 	if (webSerialBlocker() || !ns) return;
-	ns.addEventListener("connect", (e) => {
-		const port = e.target as WebSerialPort;
-		const slot = attachPort(port);
-		if (slot !== undefined) KW.ui?.toast(`${backends.get(port)!.info.label} plugged in: /dev/ttyACM${slot}`);
-	});
+	if (!connectListenerBound) {
+		connectListenerBound = true;
+		ns.addEventListener("connect", (e) => {
+			const port = e.target as WebSerialPort;
+			const slot = attachPort(port);
+			if (slot !== undefined) KW.ui?.toast(`${backends.get(port)!.info.label} plugged in: /dev/ttyACM${slot}`);
+		});
+	}
+	if (opts.autoAttach === false) return;
 	void ns.getPorts().then((ports) => {
 		for (const p of ports) {
 			// A port granted before but not plugged in now (Chrome 124+ says): its "connect" attaches it.

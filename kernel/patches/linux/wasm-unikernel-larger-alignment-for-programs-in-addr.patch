@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 09:47:13 +0200
+Subject: [PATCH] wasm: unikernel: larger alignment for programs in address
+ spaces
+
+A program whose data asks for more than the alignment of a page did not run, as
+the kernel's memory for it is only that. But one with an address space of its
+own has its data always at the same address, which is a multiple of 1 MiB.
+---
+ arch/wasm/kernel/uk_exec.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
+--- a/arch/wasm/kernel/uk_exec.c
++++ b/arch/wasm/kernel/uk_exec.c
+@@ -177,8 +177,9 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
+ 	cpumask_clear(&image->shared_cpus);
+ 	uk_program_init(prog, image);
+ 
++	/* In an address space of its own, the data is at UK_MMU_DATA_BASE. */
+ 	ret = -ENOEXEC;
+-	if (info.mem_align > PAGE_SIZE)
++	if (info.mem_align > (info.flags & WASM_PROG_MMU ? UK_MMU_DATA_BASE : PAGE_SIZE))
+ 		goto free_space;
+ 
+ 	if (info.flags & WASM_PROG_MMU) {

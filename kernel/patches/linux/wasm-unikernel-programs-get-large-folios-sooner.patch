@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 27 Dec 2026 04:07:34 +0200
+Subject: [PATCH] wasm: unikernel: programs get large folios sooner
+
+A folio could be a sixteenth of what the program had, so the first 32 MiB of
+each were in smaller ones than the host's large pages. With a half that is 4 MiB.
+In a build with 16 compilers the CPUs miss a third fewer addresses in their TLBs,
+and the programs have as much memory as before.
+
+A machine with 48 MiB would run out of memory sooner, though: there a folio is
+at most a 64th of what is available.
+---
+ arch/wasm/kernel/uk_mmu.c | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -229,13 +229,15 @@ static unsigned int uk_data_order(struct mm_struct *mm, unsigned long addr)
+ }
+ 
+ /*
+- * A small program should stay small: 64 KiB at a time, and from 1 MiB up a
+- * sixteenth of what the program has. But its data is written as it starts, and
+- * is there in as few faults as can be.
++ * A small program should stay small: 64 KiB at a time, and then up to half of
++ * what the program has. But its data is written as it starts, and is there in
++ * as few faults as can be. Where the machine has little memory left, others may
++ * need what this program might never use.
+  */
+ unsigned long uk_anon_orders(struct vm_fault *vmf, unsigned long orders)
+ {
+ 	struct mm_struct *mm = vmf->vma->vm_mm;
++	const unsigned long least = SZ_64K >> PAGE_SHIFT;
+ 	unsigned long pages;
+ 
+ 	if (!uk_mm_in_window(mm))
+@@ -243,8 +245,8 @@ unsigned long uk_anon_orders(struct vm_fault *vmf, unsigned long orders)
+ 	/* The generic code takes a folio as large as a PMD for one that a PMD maps. */
+ 	if (get_order(UK_MMU_LARGEST_FOLIO) == PMD_ORDER && (orders & BIT(PMD_ORDER - 1)))
+ 		orders |= BIT(PMD_ORDER);
+-	pages = max(get_mm_counter(mm, MM_ANONPAGES) / 16, SZ_64K >> PAGE_SHIFT);
+-	pages = max(pages, 1UL << uk_data_order(mm, vmf->address));
++	pages = max(get_mm_counter(mm, MM_ANONPAGES) / 2, 1UL << uk_data_order(mm, vmf->address));
++	pages = clamp(pages, least, max_t(unsigned long, si_mem_available() / 64, least));
+ 	return orders & (BIT(ilog2(pages) + 1) - 1);
+ }
+ 

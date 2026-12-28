@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 18:30:37 +0000
+Subject: [PATCH] wasm: stop_machine(): block while the host runs the CPU
+ waited for
+
+All online CPUs spin through the states of stop_machine() in step. With
+more of them than host cores, each state lasts until the host deschedules a
+spinning CPU for the one that has not seen it yet: 25 ms to take one of 29
+CPUs down on 16 cores, and 0.06 ms with 6 CPUs. Block after kw_spin_us= as
+the other waits do; the CPU that starts the next state kicks the blocked.
+---
+ arch/wasm/include/asm/barrier.h |  8 ++++++++
+ arch/wasm/kernel/wait.c         | 29 +++++++++++++++++++++++++++++
+ kernel/stop_machine.c           | 12 +++++++++++-
+ 3 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/arch/wasm/include/asm/barrier.h b/arch/wasm/include/asm/barrier.h
+--- a/arch/wasm/include/asm/barrier.h
++++ b/arch/wasm/include/asm/barrier.h
+@@ -59,6 +59,14 @@ struct kw_spin {
+ };
+ void kw_spin_step(struct kw_spin *s);
+ 
++/* kernel/stop_machine.c */
++#define arch_stop_machine_spin kw_spin
++#define arch_stop_machine_wait(spin, state, cur, cpumask)	\
++	((void)(cpumask), kw_stop_machine_wait(spin, state, cur))
++#define arch_stop_machine_kick(state)	kw_stop_machine_kick(state)
++void kw_stop_machine_wait(struct kw_spin *s, void *state, unsigned int cur);
++void kw_stop_machine_kick(void *state);
++
+ #define smp_cond_load_relaxed(ptr, cond_expr) ({		\
+ 	typeof(ptr) __PTR = (ptr);				\
+ 	__unqual_scalar_typeof(*ptr) VAL;			\
+diff --git a/arch/wasm/kernel/wait.c b/arch/wasm/kernel/wait.c
+--- a/arch/wasm/kernel/wait.c
++++ b/arch/wasm/kernel/wait.c
+@@ -270,3 +270,32 @@ void kw_spin_step(struct kw_spin *s)
+ 	kw_block(word);
+ }
+ EXPORT_SYMBOL(kw_spin_step);
++
++/*
++ * stop_machine(): every online CPU spins through the same few states, each of
++ * which ends when the last of them has seen it. With more CPUs than the host
++ * runs at once, that one waits for the host to deschedule a CPU that spins for
++ * it, at every state: 25 ms for 29 CPUs on 16 host cores, where 6 CPUs took
++ * 60 us. The CPU that begins the next state kicks those that block.
++ */
++static int kw_stop_sleepers;
++static DEFINE_PER_CPU(void *, kw_stop_waiting);
++
++static bool kw_stop_busy(void *key, unsigned long cur)
++{
++	return __atomic_load_n((unsigned int *)key, __ATOMIC_SEQ_CST) == (unsigned int)cur;
++}
++
++void notrace kw_stop_machine_wait(struct kw_spin *s, void *state, unsigned int cur)
++{
++	if (kw_spun_out(s))
++		kw_block_on(&kw_stop_waiting, &kw_stop_sleepers, state, kw_stop_busy, cur);
++}
++
++void notrace kw_stop_machine_kick(void *state)
++{
++	/* After the new state: a waiter that this misses sees it (kw_block_on()). */
++	smp_mb();
++	if (READ_ONCE(kw_stop_sleepers))
++		kw_kick(&kw_stop_waiting, state);
++}
+diff --git a/kernel/stop_machine.c b/kernel/stop_machine.c
+--- a/kernel/stop_machine.c
++++ b/kernel/stop_machine.c
+@@ -152,6 +152,13 @@ int stop_one_cpu(unsigned int cpu, cpu_stop_fn_t fn, void *arg)
+ 	return done.ret;
+ }
+ 
++#ifndef arch_stop_machine_wait
++/* One step of a wait until *@state is not @cur, and what ends such waits. */
++struct arch_stop_machine_spin { };
++#define arch_stop_machine_wait(spin, state, cur, cpumask)	stop_machine_yield(cpumask)
++#define arch_stop_machine_kick(state)				do { } while (0)
++#endif
++
+ /* This controls the threads on each CPU. */
+ enum multi_stop_state {
+ 	/* Dummy starting state for thread. */
+@@ -184,6 +191,7 @@ static void set_state(struct multi_stop_data *msdata,
+ 	atomic_set(&msdata->thread_ack, msdata->num_threads);
+ 	smp_wmb();
+ 	WRITE_ONCE(msdata->state, newstate);
++	arch_stop_machine_kick(&msdata->state);
+ }
+ 
+ /* Last one to ack a state moves to the next state. */
+@@ -203,6 +211,7 @@ static int multi_cpu_stop(void *data)
+ {
+ 	struct multi_stop_data *msdata = data;
+ 	enum multi_stop_state newstate, curstate = MULTI_STOP_NONE;
++	struct arch_stop_machine_spin spin = { };
+ 	int cpu = smp_processor_id(), err = 0;
+ 	const struct cpumask *cpumask;
+ 	unsigned long flags;
+@@ -225,10 +234,11 @@ static int multi_cpu_stop(void *data)
+ 	/* Simple state machine */
+ 	do {
+ 		/* Chill out and ensure we re-read multi_stop_state. */
+-		stop_machine_yield(cpumask);
++		arch_stop_machine_wait(&spin, &msdata->state, curstate, cpumask);
+ 		newstate = READ_ONCE(msdata->state);
+ 		if (newstate != curstate) {
+ 			curstate = newstate;
++			spin = (struct arch_stop_machine_spin){ };
+ 			switch (curstate) {
+ 			case MULTI_STOP_DISABLE_IRQ:
+ 				local_irq_disable();

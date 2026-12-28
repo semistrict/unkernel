@@ -59,6 +59,8 @@ export interface FileDiskSpec extends SpecCommon {
 	readOnly?: boolean;
 	/** Writes go to an in-memory overlay and are lost at exit (the CLI's --snapshot). */
 	snapshot?: boolean;
+	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
+	sha256?: string;
 }
 
 /** An image served over HTTP with Range support, read lazily, under a copy-on-write overlay. */
@@ -73,6 +75,12 @@ export interface HttpDiskSpec extends SpecCommon {
 	readOnly?: boolean;
 	/** Bytes to fetch ahead at open, in one streaming request (HttpBaseOptions.prefetch); default: what the image's distro header says; false: none. */
 	prefetch?: number | false;
+	/** Check every range against the image's size only, not its ETag or Last-Modified (HttpBaseOptions.ignoreValidator): for hosts whose edge nodes disagree on them, such as GitHub Pages. */
+	ignoreValidator?: boolean;
+	/** Take turns on the browser's HTTP cache (HttpBaseOptions.cacheTurns); default: on in browsers (js/web), off elsewhere. */
+	cacheTurns?: boolean;
+	/** As the distro image (CreateKernelOptions.distro): its SHA-256 (hex), the stamp a snapshot records (distro.ts); other disks ignore it. */
+	sha256?: string;
 }
 
 /** The persistent data disk (browsers: IndexedDB or OPFS; see js/web/disk.ts openDataDisk()). */
@@ -99,6 +107,7 @@ export interface NetSpec extends SpecCommon {
 	kind: "net";
 	backend:
 		| { kind: "direct" }
+		| { kind: "none" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
@@ -106,6 +115,8 @@ export interface NetSpec extends SpecCommon {
 		};
 	/** TCP and UDP to the gateway (10.0.2.2) go to the host's 127.0.0.1 (direct only). */
 	hostLoopback?: boolean;
+	/** Allow guest connections to private/link-local/metadata IP ranges (RFC1918, CGNAT, 169.254.0.0/16). */
+	allowPrivate?: boolean;
 	mtu?: number;
 	mac?: string;
 	/**
@@ -178,7 +189,7 @@ export interface DeviceRegistry {
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
-			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, log: ctx.log };
+			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }));
 			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
 		},
@@ -219,45 +230,74 @@ export interface SkippedDisk {
 	reason: string;
 }
 
+/** Close a disk built from a spec: its close() (OpfsDisk, DistroDisk, FileDisk) or its store's (a CowDisk). Errors are ignored. */
+export async function closeDisk(d: BlockDevice): Promise<void> {
+	try {
+		const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
+		if (typeof c.close === "function") c.close();
+		else await c.store?.close?.();
+	} catch {}
+}
+
 /**
  * Build the disks: objects are passed through, specs built by `registry`
- * in order. Returns the devices and the optional specs left out.
+ * all at once (an `http` disk's open waits for the image's first chunk),
+ * and returned in the given order with the optional specs left out. Once
+ * every open has settled, the first spec in order that failed and is not
+ * optional fails the build, and the disks built from the others are closed.
  */
 export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, registry: DeviceRegistry | undefined,
 	ctx: Omit<DeviceContext, "index">): Promise<{ disks: BlockDevice[]; skipped: SkippedDisk[] }> {
+	const results = await Promise.allSettled(items.map(async (item, index) => {
+		if (!isDiskSpec(item)) return item;
+		const make = registry?.disks[item.kind] as ((s: DiskSpec, c: DeviceContext) => Promise<BlockDevice> | BlockDevice) | undefined;
+		checkVersion(item, "disk kind");
+		if (!make) throw new BootError("support", `disk kind "${item.kind}" is not available on this platform`);
+		return await make(item, { ...ctx, index });
+	}));
 	const disks: BlockDevice[] = [], skipped: SkippedDisk[] = [];
 	for (let index = 0; index < items.length; index++) {
-		const item = items[index]!;
-		if (!isDiskSpec(item)) {
-			disks.push(item);
+		const r = results[index]!;
+		if (r.status === "fulfilled") {
+			disks.push(r.value);
 			continue;
 		}
-		const make = registry?.disks[item.kind] as ((s: DiskSpec, c: DeviceContext) => Promise<BlockDevice> | BlockDevice) | undefined;
-		try {
-			checkVersion(item, "disk kind");
-			if (!make) throw new BootError("support", `disk kind "${item.kind}" is not available on this platform`);
-			disks.push(await make(item, { ...ctx, index }));
-		} catch (e) {
-			const reason = (e as Error)?.message ?? String(e);
-			if (!item.optional) throw e instanceof BootError ? e : new BootError("boot", `disk ${index} (${item.kind}): ${reason}`, { cause: e });
-			ctx.log(`[host] disk ${index} (${item.kind}) left out: ${reason}`);
-			skipped.push({ index, kind: item.kind, reason });
+		const item = items[index] as DiskSpec, e: unknown = r.reason;
+		const reason = (e as Error)?.message ?? String(e);
+		if (!item.optional) {
+			await Promise.all(results.map((o, i) => o.status === "fulfilled" && o.value !== items[i] ? closeDisk(o.value) : undefined));
+			throw e instanceof BootError ? e : new BootError("boot", `disk ${index} (${item.kind}): ${reason}`, { cause: e });
 		}
+		ctx.log(`[host] disk ${index} (${item.kind}) left out: ${reason}`);
+		skipped.push({ index, kind: item.kind, reason });
 	}
 	return { disks, skipped };
 }
 
+/** A no-op backend for tunnel-only (e.g. Tailscale-only) networking with zero fallback proxy. */
+const noneBackend: NetBackend = {
+	connect(_target, ev) {
+		queueMicrotask(() => ev.onClose(new Error("direct network disabled (tunnel-only mode)")));
+		return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+	},
+	lookup() {
+		return Promise.reject(Object.assign(new Error("direct DNS disabled (tunnel-only mode)"), { code: "ENOTFOUND" }));
+	},
+};
+
 /** Build the network device of a spec; `tunnel` is the spec's `tailscale` (or a worker's RemoteTunnel), built by the caller. */
 export function buildNet(spec: NetSpec, registry: DeviceRegistry | undefined, ctx: Omit<DeviceContext, "index">, tunnel?: NetTunnel): NetStack | undefined {
 	checkVersion(spec, "net");
-	const make = registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined;
+	const make = spec.backend.kind === "none"
+		? (() => noneBackend)
+		: (registry?.backends[spec.backend.kind] as ((s: NetBackendSpec, c: DeviceContext) => NetBackend) | undefined);
 	try {
 		if (!make) throw new BootError("support", `network backend "${spec.backend.kind}" is not available on this platform`);
 		if (spec.tailscale && !tunnel) throw new BootError("support", "net.tailscale: this platform cannot load the Tailscale client (Platform.tailscale)");
 		const inner = make(spec.backend, { ...ctx, index: 0 });
 		const routes = spec.backend.kind === "wisp" ? spec.backend.routes : undefined;
 		const backend = routes && Object.keys(routes).length ? fetchRoutes(inner, routes, { log: ctx.log }) : inner;
-		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, mtu: spec.mtu, mac: spec.mac, log: ctx.log });
+		return new NetStack({ backend, tunnel, hostLoopback: spec.hostLoopback, allowPrivate: spec.allowPrivate, mtu: spec.mtu, mac: spec.mac, log: ctx.log });
 	} catch (e) {
 		if (!spec.optional) throw e;
 		ctx.log(`[host] network left out: ${(e as Error)?.message ?? e}`);

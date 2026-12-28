@@ -1,0 +1,595 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 07:57:36 +0200
+Subject: [PATCH] wasm: unikernel: programs in windows of the host's addresses
+
+An isolated program looked every address up in a table: a software MMU, for
+hosts that cannot map memory. A native host can. It gives each address space
+a window, a range of its own addresses whose pages are pages of the RAM, and
+its MMU does the rest. The host says with WASM_PROG_WINDOW that a program is
+in one.
+
+Its CPUs are threads of one process, which share the windows and have every
+program. So a window belongs to no CPU: any changes it, and tasks go to an
+idle CPU, threads and vfork() children too, not to where their program is.
+
+A fault costs such a host as much for a page as for a megabyte: it changes
+its own page tables for each. So new memory comes in folios of 64 KiB up to
+1 MiB, by the size of the program, at the first read already, and the heap
+is mapped in steps that these fit into. Where the window lost pages that
+Linux still allows, to the flush of a fork(), a fault brings back all of a
+run at once.
+
+Programs do not poll there. wasm_cpu_kick() has the host stop the one that a
+CPU runs when that has interrupts.
+---
+ arch/wasm/Kconfig                            |   2 +
+ arch/wasm/configs/kw_unikernel_smp_defconfig |   2 +
+ arch/wasm/include/asm/page.h                 |   5 +
+ arch/wasm/include/asm/pgtable.h              |  42 +++++++
+ arch/wasm/include/asm/unikernel.h            |  13 ++-
+ arch/wasm/include/asm/wasm.h                 |   8 +-
+ arch/wasm/kernel/irq.c                       |   1 +
+ arch/wasm/kernel/uk_exec.c                   |   8 +-
+ arch/wasm/kernel/uk_mmu.c                    | 114 +++++++++++++++----
+ arch/wasm/kernel/unikernel.c                 |  38 +++++--
+ arch/wasm/mm/tlb.c                           |   7 +-
+ mm/memory.c                                  |   6 +
+ mm/mmap.c                                    |  15 ++-
+ 13 files changed, 223 insertions(+), 38 deletions(-)
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -40,6 +40,8 @@ config WASM
+ 	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
+ 	select ARCH_HAS_PTE_SPECIAL
+ 	select HAVE_PAGE_SIZE_4KB
++	# For folios smaller than a PMD. No entry of a PMD is ever a page itself.
++	select HAVE_ARCH_TRANSPARENT_HUGEPAGE if KW_UNIKERNEL
+ 	select ARCH_ENABLE_MEMORY_HOTPLUG
+ 	select VMALLOC_FLAT
+ 	select CMA
+diff --git a/arch/wasm/configs/kw_unikernel_smp_defconfig b/arch/wasm/configs/kw_unikernel_smp_defconfig
+--- a/arch/wasm/configs/kw_unikernel_smp_defconfig
++++ b/arch/wasm/configs/kw_unikernel_smp_defconfig
+@@ -75,3 +75,5 @@ CONFIG_DEVTMPFS=y
+ CONFIG_DEVTMPFS_MOUNT=y
+ CONFIG_PRINTK=y
+ CONFIG_FRAME_WARN=3072
++CONFIG_TRANSPARENT_HUGEPAGE=y
++CONFIG_TRANSPARENT_HUGEPAGE_NEVER=y
+diff --git a/arch/wasm/include/asm/page.h b/arch/wasm/include/asm/page.h
+--- a/arch/wasm/include/asm/page.h
++++ b/arch/wasm/include/asm/page.h
+@@ -22,6 +22,11 @@
+ #define PAGE_OFFSET		(0UL)
+ #define ARCH_PFN_OFFSET		(0UL)
+ 
++/* One page table of the last level: no block is mapped at once, but folios can be this large. */
++#define HPAGE_SHIFT		PMD_SHIFT
++#define HPAGE_SIZE		(_AC(1, UL) << HPAGE_SHIFT)
++#define HPAGE_MASK		(~(HPAGE_SIZE - 1))
++
+ #ifndef __ASSEMBLER__
+ 
+ #include <linux/personality.h> /* for READ_IMPLIES_EXEC */
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -490,6 +490,48 @@ static inline void ptep_set_wrprotect(struct mm_struct *mm,
+ }
+ #endif
+ 
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++/*
++ * Only for folios smaller than a PMD (uk_mmu.c): the page tables always go
++ * down to the PTEs. What the generic code needs to compile:
++ */
++#define pmdp_establish generic_pmdp_establish
++static inline int pmd_trans_huge(pmd_t pmd) { return 0; }
++static inline pmd_t pmd_mkhuge(pmd_t pmd) { return pmd; }
++#define pmd_write pmd_write
++static inline int pmd_write(pmd_t pmd) { return pte_write(pmd_pte(pmd)); }
++#define pmd_dirty pmd_dirty
++static inline int pmd_dirty(pmd_t pmd) { return pte_dirty(pmd_pte(pmd)); }
++#define pmd_young pmd_young
++static inline int pmd_young(pmd_t pmd) { return pte_young(pmd_pte(pmd)); }
++static inline pmd_t pmd_mkold(pmd_t pmd) { return pte_pmd(pte_mkold(pmd_pte(pmd))); }
++static inline pmd_t pmd_mkyoung(pmd_t pmd) { return pte_pmd(pte_mkyoung(pmd_pte(pmd))); }
++static inline pmd_t pmd_mkwrite_novma(pmd_t pmd) { return pte_pmd(pte_mkwrite_novma(pmd_pte(pmd))); }
++static inline pmd_t pmd_wrprotect(pmd_t pmd) { return pte_pmd(pte_wrprotect(pmd_pte(pmd))); }
++static inline pmd_t pmd_mkclean(pmd_t pmd) { return pte_pmd(pte_mkclean(pmd_pte(pmd))); }
++static inline pmd_t pmd_mkdirty(pmd_t pmd) { return pte_pmd(pte_mkdirty(pmd_pte(pmd))); }
++static inline pmd_t pmd_mkinvalid(pmd_t pmd) { return __pmd(pmd_val(pmd) & ~(_PAGE_PRESENT | _PAGE_PROT_NONE)); }
++static inline pmd_t pmd_modify(pmd_t pmd, pgprot_t prot) { return pte_pmd(pte_modify(pmd_pte(pmd), prot)); }
++static inline void set_pmd_at(struct mm_struct *mm, unsigned long addr, pmd_t *pmdp, pmd_t pmd) { set_pmd(pmdp, pmd); }
++static inline void update_mmu_cache_pmd(struct vm_area_struct *vma, unsigned long addr, pmd_t *pmdp) { }
++#endif
++
++#ifdef CONFIG_KW_UNIKERNEL
++/*
++ * A program in a window (uk_mmu.c). A fault costs its host as much for one
++ * page as for a megabyte, and more than to clear either. So it gets memory at
++ * the first read already, in large folios, and its heap is mapped in steps
++ * that these fit into: malloc() grows it by a page at a time.
++ */
++bool uk_mm_in_window(struct mm_struct *mm);
++#define mm_forbids_zeropage uk_mm_in_window
++unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders);
++#define arch_anon_orders uk_anon_orders
++#define UK_MMU_BRK_STEP		SZ_1M
++#define arch_brk_align(mm, brk)	\
++	(uk_mm_in_window(mm) ? ALIGN(brk, UK_MMU_BRK_STEP) : PAGE_ALIGN(brk))
++#endif
++
+ /* --- swap entries (riscv layout) --------------------------------------- */
+ /*
+  *	bit            0:	_PAGE_PRESENT (zero)
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -74,6 +74,9 @@ struct uk_space {
+ 	struct list_head list;		/* of all spaces */
+ };
+ 
++/* Not one CPU's host thread has a program, but all have it: it is in a window (uk_mmu.c). */
++#define UK_ANY_CPU	(-1)
++
+ /*
+  * A module that the host instantiated on the kernel's memory. fork() leaves the
+  * program's memory at its address, so the child uses its parent's instance.
+@@ -81,7 +84,7 @@ struct uk_space {
+ struct uk_image {
+ 	refcount_t users;		/* programs */
+ 	int handle;			/* the host's (wasm_program_open()) */
+-	int cpu;			/* whose instance and function table have it */
++	int cpu;			/* whose instance and function table have it, or UK_ANY_CPU */
+ 	u64 id;				/* immutable per-exec id for cross-CPU module sharing */
+ 	bool shared;			/* published at least once from image->cpu */
+ 	cpumask_t shared_cpus;		/* CPUs already online when image->cpu published */
+@@ -103,7 +106,7 @@ struct uk_program {
+ 	long (*entry)(void *);
+ 	unsigned long sp;		/* argc, argv, envp and auxv, as for ELF */
+ 	bool mmu;			/* isolated 4 GiB VA space (uk_mmu.c) */
+-	int cpu;			/* CPU owning this program's host instance & pt */
++	int cpu;			/* CPU owning this program's host instance & pt, or UK_ANY_CPU */
+ 	int pt_handle;			/* host memory 1 page table (wasm_mmu_create()) */
+ 	int mmu_handle;			/* per-process host instance handle (MMU only) */
+ 	void (*init_data)(void);
+@@ -124,6 +127,11 @@ static inline bool uk_current_is_mmu(void)
+ 	return prog && prog->mmu;
+ }
+ 
++static inline bool uk_in_window(const struct uk_program *prog)
++{
++	return prog && prog->mmu && prog->cpu == UK_ANY_CPU;
++}
++
+ void uk_space_init(struct uk_space *space);
+ void *uk_space_alloc(struct uk_space *space, size_t size);
+ void uk_space_free(struct uk_space *space);
+@@ -160,6 +168,7 @@ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write);
+ bool kw_mmu_walk(unsigned long addr, bool write, pte_t *pte);
+ int kw_mmu_fault(unsigned long addr, bool write);
+ void uk_mmu_map_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsigned int nr);
++void uk_mmu_remap(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
+ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start,
+ 			unsigned long end);
+ long uk_call_on(int cpu, long (*fn)(void *), void *arg);
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -147,12 +147,13 @@ int wasm_uk_cpu_is_dead(int cpu)
+  * negative errno if they fail.
+  */
+ #define WASM_PROG_MMU		(1U << 0)
++#define WASM_PROG_WINDOW	(1U << 1)	/* with it: in a window (uk_mmu.c) */
+ 
+ struct wasm_program_info {
+ 	u64 mem_size;		/* bytes at __memory_base: data and bss */
+ 	u64 mem_align;		/* its alignment */
+ 	u32 loaded;		/* the host has the module: no need to write it */
+-	u32 flags;		/* WASM_PROG_MMU */
++	u32 flags;		/* WASM_PROG_* */
+ };
+ 
+ struct wasm_mmu_exports {
+@@ -210,6 +211,8 @@ void wasm_mmu_destroy(int pt_handle)
+ /*
+  * The @count pages from @vpn are those of the RAM from @pfn, to read or to
+  * write too. A page is 4 KiB here (WASM_MMU_SHIFT), whatever the kernel's are.
++ * As all of these, on the CPU that has the program, or on any for a program in
++ * a window.
+  */
+ #define WASM_MMU_SHIFT		12
+ void wasm_mmu_map_range(int pt_handle, unsigned int vpn, unsigned int count,
+@@ -230,6 +233,9 @@ long wasm_hnet_send(int hfd, const void *buf, unsigned long len, unsigned int fl
+ int wasm_hnet_poll(const int *hfds, const unsigned int *events,
+ 		   unsigned int *revents, unsigned int nfds, int timeout_ms)
+ 	__unkernel_import(wasm_hnet_poll);
++/* CPU @cpu has interrupts: stop the program that it may be running in a window. */
++void wasm_cpu_kick(unsigned int cpu)
++	__unkernel_import(wasm_cpu_kick);
+ void wasm_hnet_wake(unsigned int cpu)
+ 	__unkernel_import(wasm_hnet_wake);
+ int wasm_hnet_shutdown(int hfd, int how)
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -64,6 +64,7 @@ void kw_irq_raise(int cpu, u32 bits)
+ 	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
+ #ifdef CONFIG_KW_UNIKERNEL
+ 	if ((unsigned int)cpu < NR_CPUS) {
++		wasm_cpu_kick((unsigned int)cpu);
+ 		WRITE_ONCE(kw_hnet_cpu[cpu].guest_dirty, 1);
+ 		if (unlikely(READ_ONCE(kw_hnet_cpu[cpu].polling)))
+ 			wasm_hnet_wake((unsigned int)cpu);
+diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
+--- a/arch/wasm/kernel/uk_exec.c
++++ b/arch/wasm/kernel/uk_exec.c
+@@ -183,6 +183,8 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
+ 
+ 	if (info.flags & WASM_PROG_MMU) {
+ 		prog->mmu = true;
++		if (info.flags & WASM_PROG_WINDOW)
++			image->cpu = prog->cpu = UK_ANY_CPU;
+ 		prog->data_size = PAGE_ALIGN(max_t(size_t, info.mem_size, PAGE_SIZE));
+ 		prog->stack_size = max_t(size_t, UK_STACK_SIZE,
+ 					 PAGE_ALIGN(UK_STACK_MIN + uk_strings_len(bprm) +
+@@ -223,11 +225,13 @@ free_prog:
+ 	return ERR_PTR(ret);
+ }
+ 
+-/* Call @fn on CPU @cpu, whose host thread has what it is about. */
++/* Call @fn on CPU @cpu, whose host thread has what it is about, or on any. */
+ long uk_call_on(int cpu, long (*fn)(void *), void *arg)
+ {
+ 	/* Pinned there, as the tasks of a program are, or not of one at all. */
+-	return cpu == raw_smp_processor_id() ? fn(arg) : work_on_cpu(cpu, fn, arg);
++	if (cpu == UK_ANY_CPU || cpu == raw_smp_processor_id())
++		return fn(arg);
++	return work_on_cpu(cpu, fn, arg);
+ }
+ 
+ static long uk_close_image(void *arg)
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -1,27 +1,36 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Software-MMU isolated wasm64 programs and Copy-on-Write fork()
+- * (CONFIG_KW_UNIKERNEL).
++ * Isolated wasm64 programs, each in an address space of its own, and their
++ * Copy-on-Write fork() (CONFIG_KW_UNIKERNEL).
+  *
+- * Each MMU program runs in its own 4 GiB virtual address space backed by real
+- * Linux Sv48 page tables (arch/wasm/mm/fault.c), mirrored into a per-mm host
+- * 8 MiB shared 32-bit WebAssembly.Memory (`env.pt`: 4 MiB pt_read + 4 MiB
+- * pt_write, 32-bit PFN entries = pa >> 12) on `prog->cpu`.
++ * Linux keeps the 4 GiB of each in its own Sv48 page tables
++ * (arch/wasm/mm/fault.c). The host has a copy of them (wasm_mmu_*()), in one
++ * of two forms:
+  *
+- * Page misses and CoW write faults enter `__uk_kstack_mmu_fault()`, which
+- * invokes Linux's `handle_mm_fault()` and updates `pt_read`/`pt_write`.
+- * `flush_tlb_*` clears the corresponding entries in `pt_mem` synchronously on
+- * `prog->cpu` before any page is freed or write-protected.
++ * - A table that the program's code looks every address up in (a software MMU,
++ *   rekernel's wasm_mmu.zig). It and the program's instance belong to the
++ *   host thread of one CPU, prog->cpu: the program's tasks stay there, and the
++ *   other CPUs ask it for every change.
++ * - A window (WASM_PROG_WINDOW): a range of the host's own addresses, whose
++ *   pages are pages of the RAM, so that the host's MMU does the work. The
++ *   host's CPUs are threads that share the windows. The tasks run on all of
++ *   them, each CPU changes any window, and prog->cpu is UK_ANY_CPU.
+  *
+- * On `fork()`, Linux's `dup_mmap()` write-protects private PTEs and flushes
+- * the parent's `pt_mem`, and `uk_mmu_fork()` creates a fresh `pt_mem` + Wasm
+- * instance for the child with zero memory copying.
++ * What the copy lacks is a fault, a Copy-on-Write store too: it enters
++ * __uk_kstack_mmu_fault(), which has Linux's handle_mm_fault() allow the
++ * access and add it to the copy. flush_tlb_*() takes pages out of it before
++ * they are freed or write-protected.
++ *
++ * On fork(), Linux's dup_mmap() write-protects private PTEs and flushes the
++ * parent's copy, and uk_mmu_fork() gives the child an empty one and an
++ * instance of the program, with nothing copied.
+  */
+ 
+ #include <linux/binfmts.h>
+ #include <linux/cred.h>
+ #include <linux/elf.h>
+ #include <linux/err.h>
++#include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+@@ -39,10 +48,7 @@
+ 
+ #define UK_MMU_AUXV_PAIRS	13
+ 
+-/*
+- * A change to what the host has the program see. The host thread of one CPU
+- * has the table of it.
+- */
++/* A change to the host's copy of a program's page tables. */
+ struct uk_mmu_change {
+ 	int pt_handle;
+ 	unsigned long addr;
+@@ -66,12 +72,13 @@ static void uk_mmu_change_here(void *arg)
+ static void uk_mmu_change(struct uk_program *prog, struct uk_mmu_change *c)
+ {
+ 	int cpu = get_cpu();
++	bool here = prog->cpu == cpu || prog->cpu == UK_ANY_CPU;
+ 
+ 	c->pt_handle = prog->pt_handle;
+-	if (prog->cpu == cpu)
++	if (here)
+ 		uk_mmu_change_here(c);
+ 	put_cpu();
+-	if (prog->cpu != cpu)
++	if (!here)
+ 		smp_call_function_single(prog->cpu, uk_mmu_change_here, c, 1);
+ }
+ 
+@@ -124,6 +131,32 @@ void uk_mmu_map_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsi
+ 	}
+ }
+ 
++/*
++ * A fault of a program in a window at an entry, whose lock is held, that
++ * allowed the access already: the window had lost the page, to the flush of a
++ * fork() for one. Add it with its neighbours in the page table that are alike
++ * and side by side in the RAM.
++ */
++void uk_mmu_remap(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep)
++{
++	unsigned long low = max(addr & PMD_MASK, vma->vm_start);
++	unsigned long high = min((addr & PMD_MASK) + PMD_SIZE, vma->vm_end);
++	unsigned int before = 0, after = 1;
++	unsigned long pfn = pte_pfn(ptep_get(ptep));
++	unsigned int access = uk_mmu_access(ptep_get(ptep));
++
++	addr &= PAGE_MASK;
++	while (addr - low > before * PAGE_SIZE &&
++	       uk_mmu_access(ptep_get(ptep - before - 1)) == access &&
++	       pte_pfn(ptep_get(ptep - before - 1)) == pfn - before - 1)
++		before++;
++	while (high - addr > after * PAGE_SIZE &&
++	       uk_mmu_access(ptep_get(ptep + after)) == access &&
++	       pte_pfn(ptep_get(ptep + after)) == pfn + after)
++		after++;
++	uk_mmu_map_ptes(vma->vm_mm, addr - before * PAGE_SIZE, ptep - before, before + after);
++}
++
+ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start, unsigned long end)
+ {
+ 	struct uk_program *prog = mm->context.program;
+@@ -142,6 +175,35 @@ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start, unsigned long
+ 	uk_mmu_change(prog, &c);
+ }
+ 
++bool uk_mm_in_window(struct mm_struct *mm)
++{
++	return uk_in_window(mm->context.program);
++}
++
++/*
++ * A small program should stay small: 64 KiB at a time, and from 1 MiB up a
++ * sixteenth of what the program has.
++ */
++unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders)
++{
++	unsigned long pages;
++
++	if (!uk_mm_in_window(vma->vm_mm))
++		return 0;
++	pages = max(get_mm_counter(vma->vm_mm, MM_ANONPAGES) / 16, SZ_64K >> PAGE_SHIFT);
++	return orders & (BIT(ilog2(pages) + 1) - 1);
++}
++
++#ifdef CONFIG_TRANSPARENT_HUGEPAGE
++/* From four pages, the smallest folio, to 1 MiB, which still fits into most mappings. */
++static int __init uk_mmu_init_orders(void)
++{
++	huge_anon_orders_always |= GENMASK(get_order(SZ_1M), 2);
++	return 0;
++}
++late_initcall(uk_mmu_init_orders);
++#endif
++
+ /*
+  * Linux allows the running program an access, and so does the host's copy
+  * then. On its own CPU, which has @prog's table: @pfn is what that says now.
+@@ -153,6 +215,9 @@ static int uk_mmu_allow(struct uk_program *prog, unsigned long addr, bool write,
+ 	pte_t pte;
+ 	int err;
+ 
++	/* The fault adds to a window what that lacks, even where Linux's entry has it. */
++	if (uk_in_window(prog))
++		return kw_mmu_fault(addr, write);
+ 	while (!kw_mmu_walk(addr, write, &pte)) {
+ 		cond_resched();
+ 		err = kw_mmu_fault(addr, write);
+@@ -168,8 +233,9 @@ static int uk_mmu_allow(struct uk_program *prog, unsigned long addr, bool write,
+ 
+ /*
+  * Called via kw_uk_mmu_fault_pfn(va, write) on a page-table miss or CoW store.
+- * Returns the 32-bit physical page frame number (pa >> 12), or terminates the
+- * process with SIGSEGV/SIGBUS on an invalid access.
++ * Returns the 32-bit physical page frame number (pa >> 12), which nobody wants
++ * for a window, or terminates the process with SIGSEGV/SIGBUS on an invalid
++ * access.
+  */
+ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write)
+ {
+@@ -233,7 +299,9 @@ int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog)
+ 	mm->mmap_base = UK_MMU_MMAP_BASE;
+ 	mm->mmap_legacy_base = 0x40000000UL;
+ 
+-	data_addr = vm_mmap(NULL, UK_MMU_DATA_BASE, prog->data_size,
++	/* The heap follows the data, in the same mapping. */
++	data_addr = vm_mmap(NULL, UK_MMU_DATA_BASE,
++			    arch_brk_align(mm, UK_MMU_DATA_BASE + prog->data_size) - UK_MMU_DATA_BASE,
+ 			    PROT_READ | PROT_WRITE,
+ 			    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
+ 	if (IS_ERR_VALUE(data_addr))
+@@ -440,7 +508,7 @@ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
+ 	int target_cpu = current->thread.uk_mmu_fork_cpu;
+ 	int ret;
+ 
+-	if (target_cpu < 0 || !cpu_online(target_cpu))
++	if (uk_in_window(parent) || target_cpu < 0 || !cpu_online(target_cpu))
+ 		target_cpu = parent->cpu;
+ 
+ 	prog = kzalloc(sizeof(*prog), GFP_KERNEL);
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -38,6 +38,7 @@
+ #include <linux/route.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
++#include <linux/sched/stat.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/signal.h>
+@@ -2097,6 +2098,31 @@ static int uk_thread_entry(void *p)
+ 	BUG();
+ }
+ 
++#ifdef CONFIG_SMP
++/* The online CPUs in turn. */
++static int uk_next_cpu(void)
++{
++	static atomic_t rotor = ATOMIC_INIT(0);
++	unsigned int n = num_online_cpus();
++	unsigned int cpu = cpumask_nth((unsigned int)atomic_inc_return(&rotor) % n,
++				       cpu_online_mask);
++
++	return cpu < nr_cpu_ids ? (int)cpu : (int)raw_smp_processor_id();
++}
++
++/* An idle one is worth looking for: the new task stays there. */
++static int uk_idle_cpu(void)
++{
++	int next = uk_next_cpu(), cpu;
++
++	for_each_cpu_wrap(cpu, cpu_online_mask, next)
++		if (idle_cpu(cpu))
++			return cpu;
++	/* Whoever starts tasks for all CPUs is about to wait for them. */
++	return single_task_running() ? (int)raw_smp_processor_id() : next;
++}
++#endif
++
+ /*
+  * The CPU a new program thread runs on, for good: its stack is a fiber of that CPU's host thread,
+  * which can't move. The online CPUs in turn, so that a program's threads run in parallel, each
+@@ -2104,7 +2130,8 @@ static int uk_thread_entry(void *p)
+  * with the program's data private to each after a fork(), and keep a thread on its creator's.)
+  *
+  * A program from a file is in the function table of the one CPU that ran its exec, so its
+- * threads stay there, and so does a vfork() child, which returns into its parent's code.
++ * threads stay there, and so does a vfork() child, which returns into its parent's code. One in a
++ * window (uk_mmu.c) is in those of all CPUs.
+  */
+ static int uk_clone_cpu(unsigned long flags)
+ {
+@@ -2117,18 +2144,15 @@ static int uk_clone_cpu(unsigned long flags)
+ 	 * hosts leave __uk_cow_start undefined and spread threads across all
+ 	 * online CPUs.
+ 	 */
++	if (uk_in_window(uk_current_program()))
++		return uk_idle_cpu();
+ 	if (uk_current_program()) {
+ 		if (!uk_current_is_mmu() || (flags & CLONE_VM))
+ 			return (int)raw_smp_processor_id();
+ 	} else if (__uk_cow_start || !(flags & CLONE_THREAD)) {
+ 		return (int)raw_smp_processor_id();
+ 	}
+-	static atomic_t rotor = ATOMIC_INIT(0);
+-	unsigned int n = num_online_cpus();
+-	unsigned int cpu = cpumask_nth((unsigned int)atomic_inc_return(&rotor) % n,
+-				       cpu_online_mask);
+-
+-	return cpu < nr_cpu_ids ? (int)cpu : (int)raw_smp_processor_id();
++	return uk_next_cpu();
+ #else
+ 	return 0;
+ #endif
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -503,8 +503,13 @@ int ptep_set_access_flags(struct vm_area_struct *vma, unsigned long address,
+ 
+ 	do {
+ 		new = pte_val(entry) | (old & _PAGE_DIRTY);
+-		if (old == new)
++		if (old == new) {
++#ifdef CONFIG_KW_UNIKERNEL
++			if (uk_in_window(vma->vm_mm->context.program))
++				uk_mmu_remap(vma, address, ptep);
++#endif
+ 			return 0;
++		}
+ 	} while (!try_cmpxchg(&pte_val(*ptep), &old, new));
+ 	kw_flush_tlb_fix_spurious_fault(vma, address);
+ 	return 1;
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5422,6 +5422,11 @@ static bool pte_range_none(pte_t *pte, int nr_pages)
+ 	return true;
+ }
+ 
++#ifndef arch_anon_orders
++/* Those of @orders that a fault on new memory of @vma may use. */
++#define arch_anon_orders(vma, orders)	(orders)
++#endif
++
+ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+@@ -5447,6 +5452,7 @@ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
+ 	 */
+ 	orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT,
+ 					  BIT(PMD_ORDER) - 1);
++	orders = arch_anon_orders(vma, orders);
+ 	orders = thp_vma_suitable_orders(vma, vmf->address, orders);
+ 
+ 	if (!orders)
+diff --git a/mm/mmap.c b/mm/mmap.c
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -114,6 +114,11 @@ static int check_brk_limits(unsigned long addr, unsigned long len)
+ 	return mlock_future_ok(mm, is_def_locked, len) ? 0 : -EAGAIN;
+ }
+ 
++#ifndef arch_brk_align
++/* Where the mapping of a heap that ends at @brk does. */
++#define arch_brk_align(mm, brk)	PAGE_ALIGN(brk)
++#endif
++
+ SYSCALL_DEFINE1(brk, unsigned long, brk)
+ {
+ 	unsigned long newbrk, oldbrk, origbrk;
+@@ -152,8 +157,14 @@ SYSCALL_DEFINE1(brk, unsigned long, brk)
+ 			      mm->end_data, mm->start_data))
+ 		goto out;
+ 
+-	newbrk = PAGE_ALIGN(brk);
+-	oldbrk = PAGE_ALIGN(mm->brk);
++	newbrk = arch_brk_align(mm, brk);
++	oldbrk = arch_brk_align(mm, mm->brk);
++	/* What stays mapped above the new end is to be new memory again. */
++	if (PAGE_ALIGN(brk) < min(newbrk, PAGE_ALIGN(mm->brk))) {
++		brkvma = find_vma(mm, PAGE_ALIGN(brk));
++		if (brkvma && brkvma->vm_start <= PAGE_ALIGN(brk) && brkvma->vm_end >= newbrk)
++			zap_vma_range(brkvma, PAGE_ALIGN(brk), newbrk - PAGE_ALIGN(brk));
++	}
+ 	if (oldbrk == newbrk) {
+ 		mm->brk = brk;
+ 		goto success;

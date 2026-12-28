@@ -1,0 +1,11 @@
+{
+  "name": "hello-manifest",
+  "sources": ["hello.c"],
+  "cmdline": "console=hvc0 quiet",
+  "env": {
+    "GREETING": "from-manifest"
+  },
+  "args": ["manifest-arg"],
+  "memoryMiB": 64,
+  "wrapper": "node"
+}

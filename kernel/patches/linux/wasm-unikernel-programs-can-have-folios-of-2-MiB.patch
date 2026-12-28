@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 27 Dec 2026 02:44:32 +0200
+Subject: [PATCH] wasm: unikernel: programs can have folios of 2 MiB
+
+The host can have those on large pages of its own, which the programs find with
+fewer reads of the page tables: one compiler alone took 10% longer without.
+
+A folio as large as a PMD, that the PTEs map, is one that the generic code did
+not know: it took each such for one that the PMD maps, as those have a fault of
+their own. An architecture can say now that its PMDs map nothing. That keeps
+madvise(MADV_COLLAPSE), khugepaged and files with such folios from entries in a
+PMD too, which this one cannot have.
+---
+ arch/wasm/include/asm/pgtable.h | 7 ++++---
+ arch/wasm/kernel/uk_mmu.c       | 6 +++++-
+ include/linux/huge_mm.h         | 7 ++++++-
+ mm/huge_memory.c                | 2 ++
+ 4 files changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -497,9 +497,10 @@ static inline void ptep_set_wrprotect(struct mm_struct *mm,
+ 
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ /*
+- * Only for folios smaller than a PMD (uk_mmu.c): the page tables always go
+- * down to the PTEs. What the generic code needs to compile:
++ * For large folios only (uk_mmu.c): the page tables always go down to the
++ * PTEs. What the generic code needs to compile:
+  */
++#define arch_has_pmd_leaves() false
+ #define pmdp_establish generic_pmdp_establish
+ static inline int pmd_trans_huge(pmd_t pmd) { return 0; }
+ static inline pmd_t pmd_mkhuge(pmd_t pmd) { return pmd; }
+@@ -535,7 +536,7 @@ unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders);
+ #define arch_reuses_folios uk_mm_in_window
+ pte_t uk_ptep_clear_flush_for_copy(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
+ #define ptep_clear_flush_for_copy uk_ptep_clear_flush_for_copy
+-#define UK_MMU_LARGEST_FOLIO	SZ_1M	/* which still fits into most mappings */
++#define UK_MMU_LARGEST_FOLIO	SZ_2M	/* what a large page of the host is */
+ #define HAVE_ARCH_UNMAPPED_AREA_TOPDOWN
+ #define arch_brk_align(mm, brk)	\
+ 	(uk_mm_in_window(mm) ? ALIGN(brk, UK_MMU_LARGEST_FOLIO) : PAGE_ALIGN(brk))
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -224,6 +224,9 @@ unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders)
+ 
+ 	if (!uk_mm_in_window(vma->vm_mm))
+ 		return 0;
++	/* The generic code takes a folio as large as a PMD for one that a PMD maps. */
++	if (get_order(UK_MMU_LARGEST_FOLIO) == PMD_ORDER && (orders & BIT(PMD_ORDER - 1)))
++		orders |= BIT(PMD_ORDER);
+ 	pages = max(get_mm_counter(vma->vm_mm, MM_ANONPAGES) / 16, SZ_64K >> PAGE_SHIFT);
+ 	return orders & (BIT(ilog2(pages) + 1) - 1);
+ }
+@@ -231,7 +234,8 @@ unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders)
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ static int __init uk_mmu_init_orders(void)
+ {
+-	huge_anon_orders_always |= GENMASK(get_order(UK_MMU_LARGEST_FOLIO), UK_MMU_SMALLEST_ORDER);
++	huge_anon_orders_always |= GENMASK(min(get_order(UK_MMU_LARGEST_FOLIO), PMD_ORDER - 1),
++					   UK_MMU_SMALLEST_ORDER);
+ 	return 0;
+ }
+ late_initcall(uk_mmu_init_orders);
+diff --git a/include/linux/huge_mm.h b/include/linux/huge_mm.h
+--- a/include/linux/huge_mm.h
++++ b/include/linux/huge_mm.h
+@@ -534,6 +534,11 @@ static inline spinlock_t *pud_trans_huge_lock(pud_t *pud,
+ 		return NULL;
+ }
+ 
++/* Whether a PMD can map a folio, or only the PTEs below it. */
++#ifndef arch_has_pmd_leaves
++#define arch_has_pmd_leaves()	true
++#endif
++
+ /**
+  * folio_test_pmd_mappable - Can we map this folio with a PMD?
+  * @folio: The folio to test
+@@ -542,7 +547,7 @@ static inline spinlock_t *pud_trans_huge_lock(pud_t *pud,
+  */
+ static inline bool folio_test_pmd_mappable(struct folio *folio)
+ {
+-	return folio_order(folio) >= HPAGE_PMD_ORDER;
++	return arch_has_pmd_leaves() && folio_order(folio) >= HPAGE_PMD_ORDER;
+ }
+ 
+ vm_fault_t do_huge_pmd_numa_page(struct vm_fault *vmf);
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -188,6 +188,8 @@ unsigned long __thp_vma_allowable_orders(struct vm_area_struct *vma,
+ 		supported_orders = THP_ORDERS_ALL_SPECIAL_DAX;
+ 	else
+ 		supported_orders = THP_ORDERS_ALL_FILE_DEFAULT;
++	if (!arch_has_pmd_leaves())
++		supported_orders &= BIT(PMD_ORDER) - 1;
+ 
+ 	orders &= supported_orders;
+ 	if (!orders)

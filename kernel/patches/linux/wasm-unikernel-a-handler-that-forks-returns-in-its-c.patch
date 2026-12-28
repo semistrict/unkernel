@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 00:01:38 +0000
+Subject: [PATCH] wasm: unikernel: a handler that forks returns in its child
+ too
+
+The kernel calls a program's signal handlers and the function of a clone(),
+and these may fork(): then they return in two tasks. The compiler reads
+`current` once in a function, so in the child what comes after the call was
+done for the parent. It ran on the parent's kernel stack, where the parent
+waits in a system call, and cleared the parent's mark that it runs its own
+code, so that the parent's next system call ran on a CPU which RCU and
+stop_machine() leave out.
+
+Do it in a function of its own, on the kernel stack of the task that returned.
+The function of a clone() ends its task there, and does not go back to where
+it was called from: that is on the stack of the first task.
+---
+ arch/wasm/kernel/unikernel.c | 67 +++++++++++++++++++++++++-----------
+ 1 file changed, 47 insertions(+), 20 deletions(-)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -1809,20 +1809,34 @@ static long uk_end_handler(void *arg)
+ 	return uk_setup_handler(frame, frame->ret, frame->restart);
+ }
+ 
++/*
++ * A handler may fork(), and returns in the child as well: as another task, so
++ * what comes after it is a function of its own, as uk_sys_fork() explains.
++ */
++static noinline void uk_call_handler(struct uk_signal_frame *frame)
++{
++	uk_leave_kernel(1);
++	/* Functions of two types, which Wasm calls only as what they are. */
++	if (frame->siginfo)
++		((void (*)(int, siginfo_t *, void *))(void *)frame->handler)
++			(frame->sig, &frame->info, &frame->uc);
++	else
++		frame->handler(frame->sig);
++}
++
++static noinline long uk_handler_returned(struct uk_signal_frame *frame)
++{
++	uk_enter_kernel();
++	return kw_uk_call_on_stack(uk_end_handler, frame, uk_kstack_top());
++}
++
+ static long uk_run_handlers(void *arg)
+ {
+ 	struct uk_signal_frame *frame = arg;
+ 
+-	do {
+-		uk_leave_kernel(1);
+-		/* Functions of two types, which Wasm calls only as what they are. */
+-		if (frame->siginfo)
+-			((void (*)(int, siginfo_t *, void *))(void *)frame->handler)
+-				(frame->sig, &frame->info, &frame->uc);
+-		else
+-			frame->handler(frame->sig);
+-		uk_enter_kernel();
+-	} while (kw_uk_call_on_stack(uk_end_handler, frame, uk_kstack_top()));
++	do
++		uk_call_handler(frame);
++	while (uk_handler_returned(frame));
+ 
+ 	if (!uk_call_interrupted(frame->ret))
+ 		return frame->ret;
+@@ -2002,22 +2016,37 @@ struct uk_thread_ctx {
+ 	int flags;
+ };
+ 
++static void __noreturn uk_do_process_exit(long code);
++
++static long uk_end_clone(void *code)
++{
++	if (thread_group_leader(current))
++		uk_do_process_exit((long)code);
++	kw_uk_finish_thread(NULL, 0);
++}
++
++/*
++ * The function of a clone() returned, or in a child that it forked, as after
++ * uk_call_handler(): the task ends on its own kernel stack, whichever it is.
++ */
++static noinline void __noreturn uk_clone_returned(long code)
++{
++	uk_enter_kernel();
++	kw_uk_call_on_stack(uk_end_clone, (void *)code, uk_kstack_top());
++	BUG();
++}
++
+ static long uk_thread_call_adapter(void *p)
+ {
+ 	struct uk_thread_ctx *ctx = p;
+ 	int (*fn)(void *) = ctx->fn;
+ 	void *arg = ctx->arg;
+-	long ret;
+ 
+ 	kfree(ctx);
+ 	uk_leave_kernel(1);
+-	ret = fn(arg);
+-	uk_enter_kernel();
+-	return ret;
++	uk_clone_returned(fn(arg));
+ }
+ 
+-static void __noreturn uk_do_process_exit(long code);
+-
+ static int uk_thread_entry(void *p)
+ {
+ 	struct uk_thread_ctx *ctx = p;
+@@ -2064,10 +2093,8 @@ static int uk_thread_entry(void *p)
+ 	if ((ctx->flags & CLONE_CHILD_SETTID) && !(ctx->flags & CLONE_VM) && ctx->ctid)
+ 		*ctx->ctid = task_pid_vnr(current);
+ 
+-	ret = kw_uk_call_on_stack(uk_thread_call_adapter, ctx, stack_top & ~15UL);
+-	if (!is_thread)
+-		uk_do_process_exit(ret);
+-	kw_uk_finish_thread(NULL, 0);
++	kw_uk_call_on_stack(uk_thread_call_adapter, ctx, stack_top & ~15UL);
++	BUG();
+ }
+ 
+ /*

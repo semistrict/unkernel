@@ -73,27 +73,36 @@ export function useUsb(): UsbView {
 	}, snapshot);
 }
 
-/** The machine runs: its ports follow vm.usb, and the devices allowed before are attached. */
-export function attachUsb(machine: KernelHandle, hostLog: (msg: string) => void): void {
+let connectListenerBound = false;
+
+/** The machine runs: its ports follow vm.usb, and (when scoped to this guest session) devices allowed before are attached. */
+export function attachUsb(machine: KernelHandle, hostLog: (msg: string) => void, opts: { autoAttach?: boolean } = {}): void {
 	const u = machine.usb;
 	if (!u) return;
 	vm = machine;
 	log = hostLog;
 	u.onChange(() => publish());
 	void machine.exited.then(() => {
-		if (vm === machine) vm = undefined;
+		if (vm === machine) {
+			vm = undefined;
+			backends.clear();
+		}
 		publish();
 	});
 	publish();
 	const nu = webUsb();
 	if (webUsbBlocker() || !nu) return;
-	nu.addEventListener("connect", (e) => {
-		const device = (e as Event & { device?: WebUsbDevice }).device;
-		if (!device) return;
-		void attachDevice(device).then((slot) => {
-			if (slot !== undefined) KW.ui?.toast(`${backends.get(device)!.info.label} plugged in: USB port ${slot + 1} of the guest`);
+	if (!connectListenerBound) {
+		connectListenerBound = true;
+		nu.addEventListener("connect", (e) => {
+			const device = (e as Event & { device?: WebUsbDevice }).device;
+			if (!device) return;
+			void attachDevice(device).then((slot) => {
+				if (slot !== undefined) KW.ui?.toast(`${backends.get(device)!.info.label} plugged in: USB port ${slot + 1} of the guest`);
+			});
 		});
-	});
+	}
+	if (opts.autoAttach === false) return;
 	void nu.getDevices().then(async (devices) => {
 		for (const d of devices) {
 			const slot = await attachDevice(d, true);

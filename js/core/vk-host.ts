@@ -190,9 +190,71 @@ const NO_FLIP_ENGINES = new Set(["wgpu-hal"]);
 
 /** Limits on what one guest stream may make the host hold (the guest is untrusted). */
 export const VK_MAX_FRAME = 1 << 28;
-export const VK_MAX_OBJECTS = 1 << 20;
+export const VK_MAX_OBJECTS = 65536;
+export const VK_MAX_HOST_BYTES = 64 << 20;
+export const VK_MAX_GPU_BYTES = 2 * 1024 * 1024 * 1024;
+export const VK_MAX_PENDING_FRAMES = 4096;
+export const VK_MAX_PENDING_BYTES = 128 << 20;
+export const VK_MAX_LAYOUT_BINDINGS = 256;
+export const VK_MAX_LAYOUT_DESCRIPTORS = 4096;
+export const VK_MAX_BINDING_NUMBER = 65535;
+export const VK_MAX_DESCRIPTOR_UPDATES = 4096;
+export const VK_MAX_FB_ATTACHMENTS = 32;
+export const VK_MAX_RP_ATTACHMENTS = 32;
+export const VK_MAX_RP_SUBPASSES = 32;
+export const VK_MAX_RP_SUBPASS_REFS = 32;
+export const VK_MAX_RP_DEPENDENCIES = 128;
+export const VK_MAX_PIPELINE_VARIANTS = 256;
+export const VK_MAX_BGL_CACHE = 512;
+export const VK_MAX_HELPERS = 256;
+export const VK_MAX_SHADER_BYTES = 4 << 20;
+export const VK_MAX_SPEC_ENTRIES = 256;
+export const VK_MAX_SPEC_DATA = 65536;
+const CTRL_RE = /[\x00-\x1f\x7f]/;
 /** Frames above this get a buffer of their own while they arrive. */
 const BIG_FRAME = 1 << 20;
+
+const CORE_HELPERS = new Set(["nop", "fanlists", "bytecopy"]);
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+	const v = map.get(key);
+	if (v !== undefined) {
+		map.delete(key);
+		map.set(key, v);
+	}
+	return v;
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, max: number, pinned?: Set<K>): void {
+	if (map.has(key)) map.delete(key);
+	else {
+		while (map.size >= max) {
+			let victim: K | undefined;
+			for (const k of map.keys()) {
+				if (!pinned?.has(k)) {
+					victim = k;
+					break;
+				}
+			}
+			if (victim === undefined) break;
+			map.delete(victim);
+		}
+	}
+	map.set(key, value);
+}
+
+function assertArray(v: unknown, name: string, max: number): any[] {
+	if (v === undefined || v === null) return [];
+	if (!Array.isArray(v)) throw new Error(`${name} must be an array`);
+	if (v.length > max) throw new Error(`${name} length ${v.length} exceeds limit ${max}`);
+	return v;
+}
+
+function checkInt(v: unknown, name: string, min: number, max: number): number {
+	if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max)
+		throw new Error(`${name} (${String(v)}) out of range (${min}..${max})`);
+	return v;
+}
 
 export interface VkConnection {
 	feed(bytes: Uint8Array): void;
@@ -416,6 +478,16 @@ export class VkRenderer {
 		this.liveGpu++;
 	}
 
+	/** Lookup a cached helper pipeline (LRU). */
+	getHelper(key: string): any {
+		return lruGet(this.helpers, key);
+	}
+
+	/** Store a cached helper pipeline with bounded LRU eviction. */
+	setHelper(key: string, value: any): void {
+		lruSet(this.helpers, key, value, VK_MAX_HELPERS, CORE_HELPERS);
+	}
+
 	/** Destroy a guest GPU buffer/texture once the work submitted so far is done. */
 	gpuDestroy(gpu: any): void {
 		const done = () => {
@@ -549,6 +621,12 @@ export class Conn implements VkConnection {
 	checked: Promise<unknown> = Promise.resolve();
 	/** a timestamp read earlier than the one before it was raised (logged once) */
 	tsRaised = false;
+	/** inbound async frame queue accounting */
+	queuedFrames = 0;
+	queuedBytes = 0;
+	/** per-connection tracked CPU metadata and GPU memory budgets */
+	hostBytes = 0;
+	gpuBytes = 0;
 
 	constructor(r: VkRenderer, send: (bytes: Uint8Array) => void, id: number, close?: () => void) {
 		this.r = r;
@@ -679,7 +757,21 @@ export class Conn implements VkConnection {
 		}
 		const rest = body.subarray(Math.min(padded, body.length));
 		const bin = owned ? rest : rest.slice();
-		this.chain = this.chain.then(() => this.run(msg, bin));
+		const binLen = bin.byteLength;
+		if (this.queuedFrames + 1 > VK_MAX_PENDING_FRAMES || this.queuedBytes + binLen > VK_MAX_PENDING_BYTES) {
+			this.lose(`too many queued frames (${this.queuedFrames + 1} frames / ${this.queuedBytes + binLen} bytes)`);
+			return;
+		}
+		this.queuedFrames++;
+		this.queuedBytes += binLen;
+		this.chain = this.chain.then(async () => {
+			try {
+				await this.run(msg, bin);
+			} finally {
+				this.queuedFrames--;
+				this.queuedBytes -= binLen;
+			}
+		});
 	}
 
 	close(): void {
@@ -692,8 +784,12 @@ export class Conn implements VkConnection {
 		this.buf = new Uint8Array(0);
 		this.big = undefined;
 		this.len = 0;
+		this.placeholders.clear();
+		this.unwritten.clear();
 		// not through the queue: a closed connection runs nothing more, and the GPU objects go now (deferred past in-flight work)
 		for (const id of [...this.objs.keys()]) this.destroyOne(id);
+		this.hostBytes = 0;
+		this.gpuBytes = 0;
 		this.stats.liveObjects = 0;
 	}
 
@@ -807,10 +903,29 @@ export class Conn implements VkConnection {
 		return o;
 	}
 
+	chargeHostBytes(delta: number): void {
+		if (delta > 0 && this.hostBytes + delta > VK_MAX_HOST_BYTES)
+			throw new Error(`host object memory budget exceeded (${this.hostBytes + delta} > ${VK_MAX_HOST_BYTES})`);
+		this.hostBytes = Math.max(0, this.hostBytes + delta);
+	}
+
 	put(id: number, o: any): void {
 		if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw new Error(`bad id ${id}`);
-		if (this.objs.has(id)) this.destroyOne(id);
-		else if (this.objs.size >= VK_MAX_OBJECTS) throw new Error("too many objects");
+		const addHost = o.hostBytes ?? 128;
+		const addGpu = o.gpuBytes ?? 0;
+		const prev = this.objs.get(id);
+		const prevHost = prev ? (prev.hostBytes ?? 128) : 0;
+		const prevGpu = prev ? (prev.gpuBytes ?? 0) : 0;
+		if (!prev && this.objs.size >= VK_MAX_OBJECTS) throw new Error("too many objects");
+		if (this.hostBytes - prevHost + addHost > VK_MAX_HOST_BYTES)
+			throw new Error(`host object memory budget exceeded (${this.hostBytes - prevHost + addHost} > ${VK_MAX_HOST_BYTES})`);
+		if (this.gpuBytes - prevGpu + addGpu > VK_MAX_GPU_BYTES)
+			throw new Error(`GPU memory budget exceeded (${this.gpuBytes - prevGpu + addGpu} > ${VK_MAX_GPU_BYTES})`);
+		if (prev) this.destroyOne(id);
+		o.hostBytes = addHost;
+		o.gpuBytes = addGpu;
+		this.hostBytes += addHost;
+		this.gpuBytes += addGpu;
 		this.objs.set(id, o);
 		this.stats.liveObjects = this.objs.size;
 	}
@@ -819,6 +934,8 @@ export class Conn implements VkConnection {
 		const o = this.objs.get(id);
 		if (!o) return;
 		this.objs.delete(id);
+		this.hostBytes = Math.max(0, this.hostBytes - (o.hostBytes ?? 128));
+		this.gpuBytes = Math.max(0, this.gpuBytes - (o.gpuBytes ?? 0));
 		this.stats.liveObjects = this.objs.size;
 		const gpu = o.t === "buffer" ? o.buf : o.t === "image" ? o.tex : undefined;
 		if (gpu) this.r.gpuDestroy(gpu);
@@ -836,7 +953,7 @@ export class Conn implements VkConnection {
 	/** A GPUTextureView of an image view for binding ("bind"), attachment ("att") or storage ("storage"). */
 	viewFor(v: any, use: string, sampleType?: string, dimension?: string): any {
 		const key = `${use}:${sampleType || ""}:${dimension || ""}`;
-		let gv = v.cache.get(key);
+		let gv = lruGet(v.cache, key);
 		if (gv) return gv;
 		const img = v.image;
 		const r = v.range;
@@ -863,7 +980,7 @@ export class Conn implements VkConnection {
 			}
 		}
 		gv = img.tex.createView(desc);
-		v.cache.set(key, gv);
+		lruSet(v.cache, key, gv, 32);
 		return gv;
 	}
 
@@ -874,7 +991,7 @@ export class Conn implements VkConnection {
 		const m = typeof mod === "number" ? this.get(mod, "shader") : mod;
 		const moduleId = m.id;
 		const key = JSON.stringify(opts);
-		let t = m.cache.get(key);
+		let t: any = lruGet(m.cache, key);
 		if (!t) {
 			const t0 = performance.now();
 			let res: VkShaderResult;
@@ -933,7 +1050,7 @@ export class Conn implements VkConnection {
 					)
 				: Promise.resolve(undefined);
 			t = { module, res, check };
-			m.cache.set(key, t);
+			lruSet(m.cache, key, t, 64);
 		}
 		return t;
 	}
@@ -941,10 +1058,10 @@ export class Conn implements VkConnection {
 	bgl(entries: any[]): { key: string; layout: any } {
 		entries.sort((a, b) => a.binding - b.binding);
 		const key = JSON.stringify(entries);
-		let layout = this.bglCache.get(key);
+		let layout = lruGet(this.bglCache, key);
 		if (!layout) {
 			layout = entries.length ? this.dev.createBindGroupLayout({ entries }) : this.emptyBGL;
-			this.bglCache.set(key, layout);
+			lruSet(this.bglCache, key, layout, VK_MAX_BGL_CACHE);
 		}
 		return { key, layout };
 	}
@@ -1064,12 +1181,12 @@ export class Conn implements VkConnection {
 	 * that the draw goes on; logged once per set.
 	 */
 	placeholderBindGroup(s: number, slot: any): any {
-		let bg = this.placeholders.get(slot.key);
+		let bg = lruGet(this.placeholders, slot.key);
 		if (bg) return bg;
 		this.log(`kwvk: descriptor set ${s} not bound but declared by the pipeline's shaders: placeholder resources bound`);
 		const entries = slot.entries.map((e: any) => ({ binding: e.binding, resource: this.placeholderResource(e) }));
 		bg = this.dev.createBindGroup({ layout: slot.layout, entries });
-		this.placeholders.set(slot.key, bg);
+		lruSet(this.placeholders, slot.key, bg, 128);
 		return bg;
 	}
 
@@ -1077,7 +1194,7 @@ export class Conn implements VkConnection {
 	bindGroup(set: any, slot: any, override?: Map<number, any>): any {
 		if (!slot.entries.length) return this.emptyBG;
 		if (!set) throw new Error("descriptor set not bound");
-		let bg = override ? undefined : set.cache.get(slot.key);
+		let bg = override ? undefined : lruGet(set.cache, slot.key);
 		if (bg) return bg;
 		const entries: any[] = [];
 		for (const e of slot.entries) {
@@ -1098,11 +1215,11 @@ export class Conn implements VkConnection {
 				// alias in a dispatch; logged once per connection.
 				const own = e.buffer || e.storageTexture;
 				const key = `${own ? e.binding : ""}:${JSON.stringify(e.buffer || e.sampler || e.texture || e.storageTexture)}:${e.buffer ? "b" : e.sampler ? "s" : e.texture ? "t" : "st"}`;
-				let res = this.unwritten.get(key);
+				let res = lruGet(this.unwritten, key);
 				if (!res) {
 					if (!this.unwritten.size) this.log(`kwvk: set binding ${vkb}${el ? `[${el}]` : ""} not written: a placeholder ${e.buffer ? "buffer" : e.sampler ? "sampler" : "texture"} bound (logged once)`);
 					res = this.placeholderResource(e);
-					this.unwritten.set(key, res);
+					lruSet(this.unwritten, key, res, 128);
 				}
 				entries.push({ binding: e.binding, resource: res });
 				continue;
@@ -1143,7 +1260,7 @@ export class Conn implements VkConnection {
 			}
 		}
 		bg = this.dev.createBindGroup({ layout: slot.layout, entries });
-		if (!override) set.cache.set(slot.key, bg);
+		if (!override) lruSet(set.cache, slot.key, bg, 64);
 		return bg;
 	}
 
@@ -1169,7 +1286,7 @@ export class Conn implements VkConnection {
 			}
 		});
 		if (!key) return undefined;
-		let r = pl.refined?.get(key);
+		let r = pl.refined ? lruGet(pl.refined, key) : undefined;
 		if (r) return r;
 		const marks = new Set(key.split(",").filter(Boolean));
 		const sl = pl.sets.map((slot: any, s: number) => {
@@ -1192,7 +1309,7 @@ export class Conn implements VkConnection {
 		const groups = sl.map((x: any) => x.layout);
 		if (pl.pushGroup >= 0) groups.push(this.pushBGL);
 		r = { ...pl, sets: sl, layout: this.dev.createPipelineLayout({ bindGroupLayouts: groups }), refineKey: key, refined: undefined };
-		(pl.refined ||= new Map()).set(key, r);
+		lruSet((pl.refined ||= new Map()), key, r, 64);
 		return r;
 	}
 
@@ -1220,7 +1337,7 @@ export class Conn implements VkConnection {
 		});
 		if (!key) return p;
 		const root = p.root || p;
-		let v = root.storageVariants?.get(key);
+		let v: any = root.storageVariants ? lruGet(root.storageVariants, key) : undefined;
 		if (v) return v;
 		const stages = root.stages.map((st: any) => {
 			const opts = { ...st.opts, storageFormats: formats };
@@ -1233,7 +1350,7 @@ export class Conn implements VkConnection {
 			v.stage = stages[0];
 			v.gpu = this.dev.createComputePipeline({ label: "kwvk pipeline (storage formats)", layout: layout.layout, compute: { module: stages[0].module, entryPoint: stages[0].res.entryPoint } });
 		}
-		(root.storageVariants ||= new Map()).set(key, v);
+		lruSet((root.storageVariants ||= new Map()), key, v, 64);
 		return v;
 	}
 
@@ -1245,10 +1362,15 @@ export class Conn implements VkConnection {
 			const dsl = id ? this.objs.get(id) : undefined;
 			for (const b in dsl?.arrays || {}) (arrays ||= {})[`${s}.${b}`] = dsl.arrays[b];
 		});
-		for (const st of msg.stages || []) {
+		const stageList = assertArray(msg.stages, "stages", 8);
+		for (const st of stageList) {
+			if (!st || typeof st !== "object") throw new Error("bad shader stage");
 			const kind = st.stage === 1 ? "vertex" : st.stage === 0x10 ? "fragment" : st.stage === 0x20 ? "compute" : "";
 			if (!kind) throw new Error(`unsupported shader stage ${st.stage}`);
-			const opts: VkShaderOpts = { stage: kind as any, entryPoint: st.name || "main", pushGroup: pushGroupOf };
+			const entryPoint = st.name ?? "main";
+			if (typeof entryPoint !== "string" || entryPoint.length === 0 || entryPoint.length > 1024 || CTRL_RE.test(entryPoint))
+				throw new Error("invalid shader stage entry point name");
+			const opts: VkShaderOpts = { stage: kind as any, entryPoint, pushGroup: pushGroupOf };
 			if (keepReadOnly && kind === "compute") (opts as any).keepReadOnly = true;
 			// "shader-f16" keeps float16_t native; without it 16-bit storage is emulated (vk-shader.ts)
 			if (this.dev.features?.has?.("shader-f16")) opts.features = ["shader-f16"];
@@ -1488,22 +1610,41 @@ function specTypes(code: Uint8Array): Map<number, string> {
 }
 
 /** Specialization constants as constantID -> value, typed by the SPIR-V's declarations. */
-function specValues(info: any, types: Map<number, string>): Record<number, number | boolean> | undefined {
-	if (!info || !info.mapEntries?.length) return undefined;
-	const data = Uint8Array.from(info.data || []);
-	const dv = new DataView(data.buffer);
+export function specValues(info: any, types: Map<number, string>): Record<number, number | boolean> | undefined {
+	if (!info) return undefined;
+	if (typeof info !== "object" || Array.isArray(info)) throw new Error("bad specializationInfo");
+	const entries = assertArray(info.mapEntries, "specializationInfo.mapEntries", VK_MAX_SPEC_ENTRIES);
+	if (!entries.length) return undefined;
+	const raw = info.data;
+	let data: Uint8Array;
+	if (raw === undefined || raw === null) {
+		data = new Uint8Array(0);
+	} else if (ArrayBuffer.isView(raw)) {
+		if (raw.byteLength > VK_MAX_SPEC_DATA) throw new Error(`specializationInfo.data exceeds ${VK_MAX_SPEC_DATA} bytes`);
+		data = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+	} else if (Array.isArray(raw)) {
+		if (raw.length > VK_MAX_SPEC_DATA) throw new Error(`specializationInfo.data exceeds ${VK_MAX_SPEC_DATA} bytes`);
+		data = Uint8Array.from(raw);
+	} else {
+		throw new Error("specializationInfo.data must be an array");
+	}
+	const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
 	const out: Record<number, number | boolean> = {};
-	for (const m of info.mapEntries) {
-		const size = m.size || 4;
-		if (m.offset + Math.min(size, 4) > data.length) continue;
-		const t = types.get(m.constantID) || "u";
-		if (size === 1) out[m.constantID] = t === "b" ? dv.getUint8(m.offset) !== 0 : dv.getUint8(m.offset);
-		else if (size === 2) out[m.constantID] = dv.getUint16(m.offset, true);
-		else if (size === 8) out[m.constantID] = t === "f" ? dv.getFloat64(m.offset, true) : Number(dv.getBigInt64(m.offset, true));
-		else if (t === "f") out[m.constantID] = dv.getFloat32(m.offset, true);
-		else if (t === "i") out[m.constantID] = dv.getInt32(m.offset, true);
-		else if (t === "b") out[m.constantID] = dv.getUint32(m.offset, true) !== 0;
-		else out[m.constantID] = dv.getUint32(m.offset, true);
+	for (const m of entries) {
+		if (!m || typeof m !== "object") throw new Error("bad specialization map entry");
+		const cid = checkInt(m.constantID, "constantID", 0, 0xffffffff);
+		const offset = checkInt(m.offset ?? 0, "specialization offset", 0, VK_MAX_SPEC_DATA);
+		const size = m.size === undefined ? 4 : checkInt(m.size, "specialization size", 1, 8);
+		if (size !== 1 && size !== 2 && size !== 4 && size !== 8) throw new Error(`unsupported specialization size ${size}`);
+		if (offset + size > data.byteLength) continue;
+		const t = types.get(cid) || "u";
+		if (size === 1) out[cid] = t === "b" ? dv.getUint8(offset) !== 0 : dv.getUint8(offset);
+		else if (size === 2) out[cid] = dv.getUint16(offset, true);
+		else if (size === 8) out[cid] = t === "f" ? dv.getFloat64(offset, true) : Number(dv.getBigInt64(offset, true));
+		else if (t === "f") out[cid] = dv.getFloat32(offset, true);
+		else if (t === "i") out[cid] = dv.getInt32(offset, true);
+		else if (t === "b") out[cid] = dv.getUint32(offset, true) !== 0;
+		else out[cid] = dv.getUint32(offset, true);
 	}
 	return out;
 }
@@ -1586,14 +1727,54 @@ function entriesFromVk(binding: number, d: any, visibility: number): any[] {
 	return [];
 }
 
-function makeTexture(c: Conn, msg: any, info: VkFormatInfo): any {
-	const ext = msg.extent || { width: 1, height: 1, depth: 1 };
-	const samples = msg.samples || 1;
-	const dim = msg.imageType === 0 ? "1d" : msg.imageType === 2 ? "3d" : "2d";
+interface ValidatedImage {
+	dim: "1d" | "2d" | "3d";
+	is3D: boolean;
+	width: number;
+	height: number;
+	depth: number;
+	mipLevels: number;
+	layers: number;
+	samples: number;
+	gpuBytes: number;
+}
+
+function validateImageSpec(c: Conn, msg: any, info: VkFormatInfo): ValidatedImage {
+	const imageType = msg.imageType === undefined ? 1 : checkInt(msg.imageType, "imageType", 0, 2);
+	const dim: "1d" | "2d" | "3d" = imageType === 0 ? "1d" : imageType === 2 ? "3d" : "2d";
+	const ext = msg.extent ?? { width: 1, height: 1, depth: 1 };
+	if (typeof ext !== "object" || Array.isArray(ext)) throw new Error("bad image extent");
+	const lim = c.dev.limits || {};
+	const max1D = Math.min(lim.maxTextureDimension1D || 8192, 16384);
+	const max2D = Math.min(lim.maxTextureDimension2D || 8192, 16384);
+	const max3D = Math.min(lim.maxTextureDimension3D || 2048, 4096);
+	const maxLayers = Math.min(lim.maxTextureArrayLayers || 2048, 2048);
+	const width = checkInt(ext.width ?? 1, "extent.width", 1, dim === "1d" ? max1D : dim === "3d" ? max3D : max2D);
+	const rawHeight = ext.height ?? 1;
+	const height = dim === "1d" ? (checkInt(rawHeight, "extent.height", 1, max2D), 1) : checkInt(rawHeight, "extent.height", 1, dim === "3d" ? max3D : max2D);
+	const rawDepth = ext.depth ?? 1;
+	const depth = dim === "3d" ? checkInt(rawDepth, "extent.depth", 1, max3D) : (checkInt(rawDepth, "extent.depth", 1, max3D), 1);
+	const mipLevels = checkInt(msg.mipLevels ?? 1, "mipLevels", 1, 16);
+	const maxMip = Math.floor(Math.log2(Math.max(width, height, depth))) + 1;
+	if (mipLevels > maxMip) throw new Error(`mipLevels ${mipLevels} exceeds max ${maxMip} for ${width}x${height}x${depth}`);
+	const layers = checkInt(msg.arrayLayers ?? 1, "arrayLayers", 1, dim === "3d" ? 1 : maxLayers);
+	const samples = checkInt(msg.samples ?? 1, "samples", 1, 64);
+	if ((samples & (samples - 1)) !== 0) throw new Error(`samples ${samples} must be a power of two`);
+	if (samples > 1 && (dim !== "2d" || mipLevels !== 1)) throw new Error(`multisampled image requires 2D and mipLevels=1`);
+	const bx = Math.ceil(width / (info.bw || 1));
+	const by = Math.ceil(height / (info.bh || 1));
+	const base = bx * by * info.bpb * depth * layers * samples;
+	const gpuBytes = Math.ceil(base * (mipLevels > 1 ? 1.5 : 1));
+	if (!Number.isFinite(gpuBytes) || gpuBytes > VK_MAX_GPU_BYTES)
+		throw new Error(`image memory footprint ${gpuBytes} exceeds limit`);
+	return { dim, is3D: dim === "3d", width, height, depth, mipLevels, layers, samples, gpuBytes };
+}
+
+function makeTexture(c: Conn, msg: any, info: VkFormatInfo, spec: ValidatedImage): any {
 	const tex = info.tex!;
 	let usage = TU.TEXTURE_BINDING;
-	const renderable = (info.caps & 20) !== 0 && dim === "2d";
-	if (samples > 1) usage |= TU.RENDER_ATTACHMENT;
+	const renderable = (info.caps & 20) !== 0 && spec.dim === "2d";
+	if (spec.samples > 1) usage |= TU.RENDER_ATTACHMENT;
 	else {
 		usage |= TU.COPY_SRC | TU.COPY_DST;
 		if (renderable) usage |= TU.RENDER_ATTACHMENT;
@@ -1601,15 +1782,15 @@ function makeTexture(c: Conn, msg: any, info: VkFormatInfo): any {
 	}
 	const desc: any = {
 		label: `kwvk image ${msg.id}`,
-		size: [ext.width, dim === "1d" ? 1 : ext.height, dim === "3d" ? ext.depth : msg.arrayLayers || 1],
-		mipLevelCount: msg.mipLevels || 1,
-		sampleCount: samples,
-		dimension: dim,
+		size: [spec.width, spec.height, spec.is3D ? spec.depth : spec.layers],
+		mipLevelCount: spec.mipLevels,
+		sampleCount: spec.samples,
+		dimension: spec.dim,
 		format: tex,
 		usage,
 	};
 	const twin = srgbTwin(tex);
-	if (twin && samples === 1) desc.viewFormats = [twin];
+	if (twin && spec.samples === 1) desc.viewFormats = [twin];
 	const texture = c.dev.createTexture(desc);
 	c.r.gpuCreated();
 	return texture;
@@ -1684,12 +1865,12 @@ const handlers: Record<string, Handler> = {
 	},
 
 	destroy(c, msg) {
-		for (const id of msg.ids || []) c.destroyOne(id);
+		for (const id of assertArray(msg.ids, "ids", VK_MAX_OBJECTS)) c.destroyOne(id);
 		return undefined;
 	},
 
 	vkCreateBuffer(c, msg) {
-		if (!(msg.size >= 0)) throw new Error(`bad buffer size ${msg.size}`);
+		if (!Number.isInteger(msg.size) || msg.size < 0) throw new Error(`bad buffer size ${msg.size}`);
 		let size = Math.max(4, alignUp(msg.size, 4));
 		// a uniform buffer's GPU buffer ends on a 16-byte boundary, so that a
 		// uniform binding of it can grow to the 16-byte multiple WebGPU
@@ -1709,9 +1890,12 @@ const handlers: Record<string, Handler> = {
 		if (u & 0x100) usage |= BU.INDIRECT;
 		// texel buffers (0x4 uniform, 0x8 storage) are bound as storage buffers of words
 		if (!(size <= c.dev.limits.maxBufferSize)) throw new Error(`buffer size ${msg.size} over maxBufferSize`);
+		const prevGpu = c.objs.get(msg.id)?.gpuBytes ?? 0;
+		if (c.gpuBytes - prevGpu + size > VK_MAX_GPU_BYTES)
+			throw new Error(`GPU memory budget exceeded (${c.gpuBytes - prevGpu + size} > ${VK_MAX_GPU_BYTES})`);
 		const buf = c.dev.createBuffer({ size, usage, label: `kwvk buffer ${msg.id}` });
 		c.r.gpuCreated();
-		c.put(msg.id, { t: "buffer", buf, size: msg.size });
+		c.put(msg.id, { t: "buffer", buf, size: msg.size, gpuBytes: size });
 		return undefined;
 	},
 
@@ -1769,19 +1953,24 @@ const handlers: Record<string, Handler> = {
 		const info = vkFormat(msg.format);
 		if (!info?.tex) throw new Error(`unsupported image format ${msg.format}`);
 		if (msg.tiling === 1) c.log("kwvk: vkCreateImage: linear tiling is unsupported (treated as optimal)");
-		const tex = makeTexture(c, msg, info);
+		const spec = validateImageSpec(c, msg, info);
+		const prevGpu = c.objs.get(msg.id)?.gpuBytes ?? 0;
+		if (c.gpuBytes - prevGpu + spec.gpuBytes > VK_MAX_GPU_BYTES)
+			throw new Error(`GPU memory budget exceeded (${c.gpuBytes - prevGpu + spec.gpuBytes} > ${VK_MAX_GPU_BYTES})`);
+		const tex = makeTexture(c, msg, info, spec);
 		c.put(msg.id, {
 			t: "image",
 			tex,
 			info,
 			format: info.tex,
-			width: msg.extent?.width || 1,
-			height: msg.extent?.height || 1,
-			depth: msg.imageType === 2 ? msg.extent?.depth || 1 : 1,
-			is3D: msg.imageType === 2,
-			mipLevels: msg.mipLevels || 1,
-			layers: msg.arrayLayers || 1,
-			samples: msg.samples || 1,
+			width: spec.width,
+			height: spec.height,
+			depth: spec.depth,
+			is3D: spec.is3D,
+			mipLevels: spec.mipLevels,
+			layers: spec.layers,
+			samples: spec.samples,
+			gpuBytes: spec.gpuBytes,
 		});
 		return undefined;
 	},
@@ -1795,6 +1984,15 @@ const handlers: Record<string, Handler> = {
 			tex = image.format;
 		}
 		const r = msg.subresourceRange || {};
+		if (typeof r !== "object" || Array.isArray(r)) throw new Error("bad subresourceRange");
+		const baseMipLevel = checkInt(r.baseMipLevel ?? 0, "baseMipLevel", 0, image.mipLevels - 1);
+		const baseArrayLayer = checkInt(r.baseArrayLayer ?? 0, "baseArrayLayer", 0, image.layers - 1);
+		const levelCount = r.levelCount === undefined || isWhole(r.levelCount) || r.levelCount === UNUSED
+			? -1
+			: checkInt(r.levelCount, "levelCount", 1, image.mipLevels - baseMipLevel);
+		const layerCount = r.layerCount === undefined || isWhole(r.layerCount) || r.layerCount === UNUSED
+			? -1
+			: checkInt(r.layerCount, "layerCount", 1, image.layers - baseArrayLayer);
 		// VkComponentSwizzle -> WebGPU's view swizzle ("texture-component-swizzle"): IDENTITY, ZERO, ONE, R, G, B, A
 		const sw = msg.components || {};
 		const letter = (v: number, own: string) => (!v ? own : ["", "0", "1", "r", "g", "b", "a"][v] || own);
@@ -1810,7 +2008,7 @@ const handlers: Record<string, Handler> = {
 			tex,
 			swizzle,
 			viewType: msg.viewType ?? 1,
-			range: { aspectMask: r.aspectMask ?? 1, baseMipLevel: r.baseMipLevel || 0, levelCount: r.levelCount ?? -1, baseArrayLayer: r.baseArrayLayer || 0, layerCount: r.layerCount ?? -1 },
+			range: { aspectMask: (r.aspectMask ?? 1) & 0x7, baseMipLevel, levelCount, baseArrayLayer, layerCount },
 			cache: new Map(),
 		});
 		return undefined;
@@ -1841,16 +2039,36 @@ const handlers: Record<string, Handler> = {
 
 	vkCreateShaderModule(c, msg, bin) {
 		let code = bin;
-		if (!code.length && Array.isArray(msg.code)) code = Uint8Array.from(msg.code);
+		if (code.byteLength > VK_MAX_SHADER_BYTES)
+			throw new Error(`shader module too large (${code.byteLength} > ${VK_MAX_SHADER_BYTES} bytes)`);
+		if (!code.length && msg.code !== undefined) {
+			if (!Array.isArray(msg.code)) throw new Error("shader module code must be an array");
+			if (msg.code.length > VK_MAX_SHADER_BYTES)
+				throw new Error(`shader module too large (${msg.code.length} > ${VK_MAX_SHADER_BYTES} bytes)`);
+			code = Uint8Array.from(msg.code);
+		}
 		code = code.slice();
-		c.put(msg.id, { t: "shader", id: msg.id, code, cache: new Map(), baseBuiltins: usesBaseBuiltins(code) });
+		c.put(msg.id, { t: "shader", id: msg.id, code, cache: new Map(), baseBuiltins: usesBaseBuiltins(code), hostBytes: code.byteLength + 256 });
 		return undefined;
 	},
 
 	vkCreateDescriptorSetLayout(c, msg) {
+		const rawBindings = assertArray(msg.bindings, "bindings", VK_MAX_LAYOUT_BINDINGS);
 		const bindings = new Map<number, any>();
-		for (const b of msg.bindings || []) {
-			bindings.set(b.binding, { type: b.descriptorType, count: b.descriptorCount ?? 1, stages: b.stageFlags, immutable: b.immutableSamplers });
+		let totalDescriptors = 0;
+		for (const b of rawBindings) {
+			if (!b || typeof b !== "object") throw new Error("bad descriptor set layout binding");
+			const binding = checkInt(b.binding, "binding", 0, VK_MAX_BINDING_NUMBER);
+			if (bindings.has(binding)) throw new Error(`duplicate descriptor binding ${binding}`);
+			const count = checkInt(b.descriptorCount ?? 1, "descriptorCount", 0, VK_MAX_LAYOUT_DESCRIPTORS);
+			totalDescriptors += count;
+			if (totalDescriptors > VK_MAX_LAYOUT_DESCRIPTORS)
+				throw new Error(`total descriptors per layout (${totalDescriptors}) exceeds limit ${VK_MAX_LAYOUT_DESCRIPTORS}`);
+			let immutable: any[] | undefined;
+			if (b.immutableSamplers !== undefined && b.immutableSamplers !== null) {
+				immutable = assertArray(b.immutableSamplers, "immutableSamplers", VK_MAX_LAYOUT_DESCRIPTORS);
+			}
+			bindings.set(binding, { type: b.descriptorType, count, stages: b.stageFlags, immutable });
 		}
 		const order = [...bindings.keys()].sort((a, b) => a - b);
 		// dynamic offsets come in binding order, one per array element
@@ -1870,23 +2088,33 @@ const handlers: Record<string, Handler> = {
 			}
 		}
 		if (next > 1000) c.log("kwvk: vkCreateDescriptorSetLayout: descriptor arrays past WebGPU's binding numbers (1000)");
-		c.put(msg.id, { t: "setLayout", bindings, dynamic, order, arrays });
+		const hostBytes = 256 + bindings.size * 128 + dynamic.length * 32 + totalDescriptors * 16;
+		c.put(msg.id, { t: "setLayout", bindings, dynamic, order, arrays, hostBytes });
 		return undefined;
 	},
 
 	vkCreatePipelineLayout(c, msg) {
-		const setLayouts: number[] = msg.setLayouts || [];
+		const setLayouts: number[] = assertArray(msg.setLayouts, "setLayouts", 32).slice();
+		const ranges = assertArray(msg.pushConstantRanges, "pushConstantRanges", 64);
 		let pushSize = 0;
-		for (const r of msg.pushConstantRanges || []) pushSize = Math.max(pushSize, r.offset + r.size);
+		for (const r of ranges) {
+			if (!r || typeof r !== "object") throw new Error("bad pushConstantRange");
+			const off = checkInt(r.offset ?? 0, "pushConstantRange.offset", 0, 65536);
+			const sz = checkInt(r.size ?? 0, "pushConstantRange.size", 0, 65536);
+			if (off + sz > 65536) throw new Error("pushConstantRange out of bounds");
+			pushSize = Math.max(pushSize, off + sz);
+		}
 		if (pushSize && setLayouts.length > 3) c.log("kwvk: vkCreatePipelineLayout: push constants with more than 3 sets are unsupported");
 		c.put(msg.id, { t: "pipelineLayout", setLayouts, pushSize });
 		return undefined;
 	},
 
 	vkAllocateDescriptorSets(c, msg) {
-		for (const s of msg.sets || []) {
+		const sets = assertArray(msg.sets, "sets", 1024);
+		for (const s of sets) {
+			if (!s || typeof s !== "object") throw new Error("bad descriptor set allocation");
 			const layout = c.get(s.layout, "setLayout");
-			c.put(s.id, { t: "set", layout, desc: new Map(), cache: new Map() });
+			c.put(s.id, { t: "set", layout, desc: new Map(), cache: new Map(), hostBytes: 256 });
 		}
 		return undefined;
 	},
@@ -1895,7 +2123,12 @@ const handlers: Record<string, Handler> = {
 		// past a binding's last element a write or copy goes on at element 0 of the next binding
 		// that has descriptors (Vulkan's consecutive binding updates; the ICD numbers them the same)
 		const settle = (layout: any, b: number, el: number, what: string): [number, number] => {
-			while (el >= (layout.bindings.get(b)?.count ?? 1)) {
+			if (!Number.isInteger(b) || b < 0 || !Number.isInteger(el) || el < 0)
+				throw new Error(`invalid descriptor ${what} binding/element (${b}/${el})`);
+			const maxSteps = layout.order.length + 1;
+			let steps = 0;
+			while (el >= (layout.bindings.get(b)?.count ?? 0)) {
+				if (++steps > maxSteps) throw new Error(`descriptor ${what} exceeded layout bindings`);
 				const nb = layout.order.find((x: number) => x > b);
 				if (nb === undefined) throw new Error(`descriptor ${what} past the last binding`);
 				b = nb;
@@ -1903,23 +2136,42 @@ const handlers: Record<string, Handler> = {
 			}
 			return [b, el];
 		};
-		for (const w of msg.descriptorWrites || []) {
+		const writes = assertArray(msg.descriptorWrites, "descriptorWrites", VK_MAX_DESCRIPTOR_UPDATES);
+		const copies = assertArray(msg.descriptorCopies, "descriptorCopies", VK_MAX_DESCRIPTOR_UPDATES);
+		let totalOps = 0;
+		for (const w of writes) {
+			if (!w || typeof w !== "object") throw new Error("bad descriptor write");
 			const set = c.get(w.dstSet, "set");
 			set.cache.clear();
-			const infos: any[] = w.imageInfo?.length ? w.imageInfo : w.bufferInfo?.length ? w.bufferInfo : w.texelBufferView || [];
-			const n = Math.min(w.descriptorCount ?? infos.length, infos.length);
-			let b = w.dstBinding | 0;
-			let el = w.dstArrayElement | 0;
+			const imgInfos = w.imageInfo !== undefined && w.imageInfo !== null ? assertArray(w.imageInfo, "imageInfo", VK_MAX_DESCRIPTOR_UPDATES) : [];
+			const bufInfos = w.bufferInfo !== undefined && w.bufferInfo !== null ? assertArray(w.bufferInfo, "bufferInfo", VK_MAX_DESCRIPTOR_UPDATES) : [];
+			const texelInfos = w.texelBufferView !== undefined && w.texelBufferView !== null ? assertArray(w.texelBufferView, "texelBufferView", VK_MAX_DESCRIPTOR_UPDATES) : [];
+			const infos: any[] = imgInfos.length ? imgInfos : bufInfos.length ? bufInfos : texelInfos;
+			const reqCount = checkInt(w.descriptorCount ?? infos.length, "descriptorCount", 0, VK_MAX_DESCRIPTOR_UPDATES);
+			const n = Math.min(reqCount, infos.length);
+			totalOps += n;
+			if (totalOps > VK_MAX_DESCRIPTOR_UPDATES)
+				throw new Error(`descriptor updates (${totalOps}) exceed limit ${VK_MAX_DESCRIPTOR_UPDATES}`);
+			let b = checkInt(w.dstBinding ?? 0, "dstBinding", 0, VK_MAX_BINDING_NUMBER);
+			let el = checkInt(w.dstArrayElement ?? 0, "dstArrayElement", 0, VK_MAX_LAYOUT_DESCRIPTORS);
 			for (let i = 0; i < n; i++) {
 				[b, el] = settle(set.layout, b, el, "write");
 				const info = infos[i];
 				const d: any = { type: w.descriptorType };
-				if (w.imageInfo?.length) Object.assign(d, { sampler: info.sampler, imageView: info.imageView });
-				else if (w.bufferInfo?.length) Object.assign(d, { buffer: info.buffer, offset: info.offset || 0, range: info.range });
-				else if (w.texelBufferView?.length) {
+				if (imgInfos.length) {
+					if (!info || typeof info !== "object") throw new Error("bad imageInfo");
+					Object.assign(d, { sampler: info.sampler, imageView: info.imageView });
+				} else if (bufInfos.length) {
+					if (!info || typeof info !== "object") throw new Error("bad bufferInfo");
+					Object.assign(d, { buffer: info.buffer, offset: info.offset || 0, range: info.range });
+				} else if (texelInfos.length) {
 					if (!info) {
 						// a null view: as if unwritten (a placeholder if the shader reaches it)
-						set.desc.delete(dkey(b, el));
+						const k = dkey(b, el);
+						if (set.desc.delete(k)) {
+							set.hostBytes = Math.max(256, set.hostBytes - 64);
+							c.chargeHostBytes(-64);
+						}
 						el++;
 						continue;
 					}
@@ -1927,24 +2179,41 @@ const handlers: Record<string, Handler> = {
 				}
 				const k = dkey(b, el);
 				const prev = set.desc.get(k);
+				if (!prev) {
+					if (set.desc.size >= VK_MAX_LAYOUT_DESCRIPTORS) throw new Error("descriptor set capacity exceeded");
+					c.chargeHostBytes(64);
+					set.hostBytes += 64;
+				}
 				// a sampler-only write keeps a combined binding's view and vice versa
 				set.desc.set(k, prev && w.descriptorType === DT.SAMPLER ? { ...prev, sampler: d.sampler } : d);
 				el++;
 			}
 		}
-		for (const cp of msg.descriptorCopies || []) {
+		for (const cp of copies) {
+			if (!cp || typeof cp !== "object") throw new Error("bad descriptor copy");
 			const src = c.get(cp.srcSet, "set");
 			const dst = c.get(cp.dstSet, "set");
-			const n = Math.min(cp.descriptorCount ?? 1, 4096);
-			let sb = cp.srcBinding | 0;
-			let se = cp.srcArrayElement | 0;
-			let db = cp.dstBinding | 0;
-			let de = cp.dstArrayElement | 0;
+			const n = checkInt(cp.descriptorCount ?? 1, "descriptorCount", 0, VK_MAX_DESCRIPTOR_UPDATES);
+			totalOps += n;
+			if (totalOps > VK_MAX_DESCRIPTOR_UPDATES)
+				throw new Error(`descriptor updates (${totalOps}) exceed limit ${VK_MAX_DESCRIPTOR_UPDATES}`);
+			let sb = checkInt(cp.srcBinding ?? 0, "srcBinding", 0, VK_MAX_BINDING_NUMBER);
+			let se = checkInt(cp.srcArrayElement ?? 0, "srcArrayElement", 0, VK_MAX_LAYOUT_DESCRIPTORS);
+			let db = checkInt(cp.dstBinding ?? 0, "dstBinding", 0, VK_MAX_BINDING_NUMBER);
+			let de = checkInt(cp.dstArrayElement ?? 0, "dstArrayElement", 0, VK_MAX_LAYOUT_DESCRIPTORS);
 			for (let i = 0; i < n; i++) {
 				[sb, se] = settle(src.layout, sb, se, "copy source");
 				[db, de] = settle(dst.layout, db, de, "copy");
 				const d = src.desc.get(dkey(sb, se));
-				if (d) dst.desc.set(dkey(db, de), { ...d });
+				if (d) {
+					const dk = dkey(db, de);
+					if (!dst.desc.has(dk)) {
+						if (dst.desc.size >= VK_MAX_LAYOUT_DESCRIPTORS) throw new Error("descriptor set capacity exceeded");
+						c.chargeHostBytes(64);
+						dst.hostBytes += 64;
+					}
+					dst.desc.set(dk, { ...d });
+				}
 				se++;
 				de++;
 			}
@@ -1954,13 +2223,27 @@ const handlers: Record<string, Handler> = {
 	},
 
 	vkCreateRenderPass(c, msg) {
-		const atts = (msg.attachments || []).map((a: any) => ({ ...a, tex: vkFormat(a.format)?.tex }));
-		const subpasses = (msg.subpasses || []).map((s: any) => ({
-			colors: (s.colorAttachments || []).map((r: any) => r.attachment),
-			resolves: (s.resolveAttachments || []).map((r: any) => r.attachment),
-			depth: s.depthStencilAttachment ? s.depthStencilAttachment.attachment : UNUSED,
-			inputs: (s.inputAttachments || []).map((r: any) => r.attachment),
-		}));
+		const rawAtts = assertArray(msg.attachments, "attachments", VK_MAX_RP_ATTACHMENTS);
+		const rawSubpasses = assertArray(msg.subpasses, "subpasses", VK_MAX_RP_SUBPASSES);
+		assertArray(msg.dependencies, "dependencies", VK_MAX_RP_DEPENDENCIES);
+		const atts = rawAtts.map((a: any) => {
+			if (!a || typeof a !== "object") throw new Error("bad renderPass attachment");
+			return { ...a, tex: vkFormat(a.format)?.tex };
+		});
+		const checkAttRef = (r: any, name: string): number => {
+			if (!r || typeof r !== "object") throw new Error(`bad ${name} reference`);
+			const idx = r.attachment;
+			if (idx === UNUSED || idx === undefined) return UNUSED;
+			return checkInt(idx, name, 0, Math.max(0, atts.length - 1));
+		};
+		const subpasses: any[] = rawSubpasses.map((s: any) => {
+			if (!s || typeof s !== "object") throw new Error("bad renderPass subpass");
+			const colors = assertArray(s.colorAttachments, "colorAttachments", VK_MAX_RP_SUBPASS_REFS).map((r: any) => checkAttRef(r, "colorAttachment"));
+			const resolves = assertArray(s.resolveAttachments, "resolveAttachments", VK_MAX_RP_SUBPASS_REFS).map((r: any) => checkAttRef(r, "resolveAttachment"));
+			const inputs = assertArray(s.inputAttachments, "inputAttachments", VK_MAX_RP_SUBPASS_REFS).map((r: any) => checkAttRef(r, "inputAttachment"));
+			const depth = s.depthStencilAttachment ? checkAttRef(s.depthStencilAttachment, "depthStencilAttachment") : UNUSED;
+			return { colors, resolves, depth, inputs };
+		});
 		const first = new Map<number, number>();
 		const last = new Map<number, number>();
 		subpasses.forEach((s: any, i: number) => {
@@ -1969,7 +2252,8 @@ const handlers: Record<string, Handler> = {
 				if (!first.has(a)) first.set(a, i);
 				last.set(a, i);
 			}
-			if (s.inputs?.some?.((a: number) => a !== UNUSED && (s.colors.includes(a) || s.depth === a))) {
+			const colorSet = new Set<number>(s.colors);
+			if (s.inputs.some((a: number) => a !== UNUSED && (colorSet.has(a) || s.depth === a))) {
 				c.log("kwvk: vkCreateRenderPass: an input attachment that is also written in the same subpass is unsupported");
 			}
 		});
@@ -1983,12 +2267,18 @@ const handlers: Record<string, Handler> = {
 			s.samples = samples;
 			s.key = `${colors.join(",")}|${depth}|${samples}`;
 		}
-		c.put(msg.id, { t: "renderPass", atts, subpasses, first, last });
+		const hostBytes = 256 + atts.length * 128 + subpasses.length * 256;
+		c.put(msg.id, { t: "renderPass", atts, subpasses, first, last, hostBytes });
 		return undefined;
 	},
 
 	vkCreateFramebuffer(c, msg) {
-		c.put(msg.id, { t: "framebuffer", views: msg.attachments || [], width: msg.width, height: msg.height, layers: msg.layers || 1 });
+		const raw = assertArray(msg.attachments, "attachments", VK_MAX_FB_ATTACHMENTS);
+		const views = raw.map((id: any) => checkInt(id, "framebuffer attachment", 0, 0xffffffff));
+		const width = checkInt(msg.width, "framebuffer width", 1, 16384);
+		const height = checkInt(msg.height, "framebuffer height", 1, 16384);
+		const layers = checkInt(msg.layers ?? 1, "framebuffer layers", 1, 2048);
+		c.put(msg.id, { t: "framebuffer", views, width, height, layers, hostBytes: 256 + views.length * 16 });
 		return undefined;
 	},
 
@@ -2203,13 +2493,15 @@ function graphicsPipeline(c: Conn, msg: any): any {
 	const stages = c.stages(msg, pl.setLayouts.length, pl.setLayouts);
 	const layout = c.pipelineLayout(msg.layout, stages);
 	const vi = msg.vertexInputState || {};
-	const bindings = (vi.vertexBindingDescriptions || []).slice().sort((a: any, b: any) => a.binding - b.binding);
+	const rawBindings = assertArray(vi.vertexBindingDescriptions, "vertexBindingDescriptions", 32);
+	const rawAttrs = assertArray(vi.vertexAttributeDescriptions, "vertexAttributeDescriptions", 64);
+	const bindings = rawBindings.slice().sort((a: any, b: any) => a.binding - b.binding);
 	const buffers = bindings.map((b: any) => ({
 		binding: b.binding,
 		desc: {
 			arrayStride: b.stride,
 			stepMode: b.inputRate === 1 ? "instance" : "vertex",
-			attributes: (vi.vertexAttributeDescriptions || [])
+			attributes: rawAttrs
 				.filter((a: any) => a.binding === b.binding)
 				.map((a: any) => {
 					const f = vkFormat(a.format)?.vtx;
@@ -2224,6 +2516,7 @@ function graphicsPipeline(c: Conn, msg: any): any {
 	const rs = msg.rasterizationState || {};
 	// fillModeNonSolid is false: drawn filled (visible, not silent), logged
 	if (rs.polygonMode) c.log("kwvk: vkCreateGraphicsPipelines: polygon modes other than FILL are unsupported (drawn filled)");
+	const dynStates = assertArray(msg.dynamicState?.dynamicStates, "dynamicStates", 64);
 	const p = {
 		t: "pipeline",
 		kind: "graphics",
@@ -2232,7 +2525,7 @@ function graphicsPipeline(c: Conn, msg: any): any {
 		stages,
 		buffers,
 		topology: topo,
-		dynamic: new Set<number>(msg.dynamicState?.dynamicStates || []),
+		dynamic: new Set<number>(dynStates),
 		variants: new Map<string, any>(),
 		// BaseVertex / BaseInstance / DrawIndex: WGSL has none, the translator reads 0
 		usesBase: stages.some((st: any) => st.mod.baseBuiltins),
@@ -2243,7 +2536,7 @@ function graphicsPipeline(c: Conn, msg: any): any {
 	if (!msg.renderPass && msg.rendering) {
 		// dynamic rendering: the formats come with the pipeline (same key as vkCmdBeginRendering's)
 		const r = msg.rendering;
-		const colorFormats = (r.colorAttachmentFormats || []).map((f: number) => (f ? vkFormat(f)?.tex || null : null));
+		const colorFormats = assertArray(r.colorAttachmentFormats, "colorAttachmentFormats", VK_MAX_RP_ATTACHMENTS).map((f: number) => (f ? vkFormat(f)?.tex || null : null));
 		const df = r.depthAttachmentFormat || r.stencilAttachmentFormat;
 		const depthFormat = df ? vkFormat(df)?.tex || null : null;
 		const samples = msg.multisampleState?.rasterizationSamples || 1;
@@ -2328,7 +2621,7 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 	const rm = p.dynamic.has(6) ? dyn.readMask : undefined;
 	const wm = p.dynamic.has(7) ? dyn.writeMask : undefined;
 	const key = `${sp.key}|${strip}|${useBias}|${rm}|${wm}|${refined?.refineKey || ""}|${dyn.noFlip ? 1 : 0}|${JSON.stringify(eff)}`;
-	let v = p.variants.get(key);
+	let v = lruGet(p.variants, key);
 	if (v) return v;
 	c.stats.pipelines++;
 	const m = p.msg;
@@ -2437,7 +2730,7 @@ export function pipelineVariant(c: Conn, p: any, sp: any, dyn: VariantDyn, strip
 		desc.depthStencil = ds;
 	}
 	v = c.dev.createRenderPipeline(desc);
-	p.variants.set(key, v);
+	lruSet(p.variants, key, v, VK_MAX_PIPELINE_VARIANTS);
 	return v;
 }
 
@@ -2450,10 +2743,10 @@ function formatFilterable(tex: string, features: { has(name: string): boolean })
 /** The GPUComputePipeline of a compute pipeline for a refined layout (or its own). */
 export function computeVariant(c: Conn, p: any, refined?: any): any {
 	if (!refined) return p.gpu;
-	let v = p.variants.get(refined.refineKey);
+	let v = lruGet(p.variants, refined.refineKey);
 	if (!v) {
 		v = c.dev.createComputePipeline({ label: `kwvk pipeline (refined)`, layout: refined.layout, compute: { module: p.stage.module, entryPoint: p.stage.res.entryPoint } });
-		p.variants.set(refined.refineKey, v);
+		lruSet(p.variants, refined.refineKey, v, VK_MAX_PIPELINE_VARIANTS);
 	}
 	return v;
 }

@@ -45,6 +45,12 @@ export interface WispBackendOptions {
 	 * the server.
 	 */
 	lookup?: (name: string) => Promise<string[]>;
+	/**
+	 * Optional HTTPS reverse-proxy base URL for the guest's `10.0.2.2:8080`
+	 * browser `fetch()` gateway (used by `REKERNEL_FETCH_PROXY`).
+	 * Defaults to deriving `https://<wisp-host>/proxy` from the first Wisp URL.
+	 */
+	fetchProxyUrl?: string;
 }
 
 /** Browsers (window or worker) cannot set WebSocket handshake headers. */
@@ -257,8 +263,221 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
 		if (st.open) ws?.send(packet(0x04, id, Uint8Array.of(0x02)));
 	}
 
+	const fetchProxyBase = (
+		opts.fetchProxyUrl ??
+		(urls[0] ? urls[0].replace(/^ws(s?):/, "http$1:").replace(/\/wisp\/?$/, "/proxy") : "")
+	).replace(/\/+$/, "");
+
+	/**
+	 * Streaming HTTP/1.1 -> browser `fetch()` gateway for guest connections to
+	 * `10.0.2.2:8080` (`METHOD /<targetHost><targetPath> HTTP/1.1`).
+	 * Streams both request bodies (Content-Length or chunked) and SSE responses.
+	 */
+	function openFetchProxy(ev: NetConnectionEvents): NetConnection {
+		const dec = new TextDecoder();
+		const ac = new AbortController();
+		let closed = false;
+		let dispatched = false;
+		let rxBuf = new Uint8Array(0);
+		let reqMethod = "";
+		let reqTarget = "";
+		let reqHeaders: [string, string][] = [];
+		let headerDone = false;
+		let isChunked = false;
+		let contentLength = 0;
+
+		const appendBuf = (chunk: Uint8Array) => {
+			if (chunk.length === 0) return;
+			const next = new Uint8Array(rxBuf.length + chunk.length);
+			next.set(rxBuf, 0);
+			next.set(chunk, rxBuf.length);
+			rxBuf = next;
+		};
+
+		const findSeq = (hay: Uint8Array, needle: number[]): number => {
+			outer: for (let i = 0; i <= hay.length - needle.length; i++) {
+				for (let j = 0; j < needle.length; j++) {
+					if (hay[i + j] !== needle[j]) continue outer;
+				}
+				return i;
+			}
+			return -1;
+		};
+
+		const decodeChunked = (src: Uint8Array): { done: boolean; body: Uint8Array } => {
+			const parts: Uint8Array[] = [];
+			let total = 0;
+			let pos = 0;
+			for (;;) {
+				const crlf = findSeq(src.subarray(pos), [13, 10]);
+				if (crlf < 0) return { done: false, body: new Uint8Array(0) };
+				const sizeLine = dec.decode(src.subarray(pos, pos + crlf)).split(";")[0]!.trim();
+				const sz = Number.parseInt(sizeLine, 16);
+				if (!Number.isFinite(sz) || sz < 0) return { done: false, body: new Uint8Array(0) };
+				pos += crlf + 2;
+				if (sz === 0) {
+					if (src.length < pos + 2) return { done: false, body: new Uint8Array(0) };
+					const out = new Uint8Array(total);
+					let o = 0;
+					for (const p of parts) { out.set(p, o); o += p.length; }
+					return { done: true, body: out };
+				}
+				if (src.length < pos + sz + 2) return { done: false, body: new Uint8Array(0) };
+				parts.push(src.subarray(pos, pos + sz));
+				total += sz;
+				pos += sz + 2;
+			}
+		};
+
+		const finish = (err: Error | null) => {
+			if (closed) return;
+			closed = true;
+			ac.abort();
+			ev.onClose(err);
+		};
+
+		const sendText = (s: string) => {
+			if (!closed) ev.onData(enc.encode(s));
+		};
+
+		const dispatch = (bodyBytes: Uint8Array) => {
+			if (dispatched || closed) return;
+			dispatched = true;
+			const targetPath = reqTarget.startsWith("/") ? reqTarget : "/" + reqTarget;
+			const targetUrl = fetchProxyBase + targetPath;
+			const headers = new Headers();
+			headers.set("X-Rekernel-Proxy", "1");
+			for (const [k, v] of reqHeaders) {
+				const lk = k.toLowerCase();
+				if (
+					lk === "host" ||
+					lk === "connection" ||
+					lk === "content-length" ||
+					lk === "transfer-encoding" ||
+					lk === "accept-encoding" ||
+					lk === "user-agent"
+				) {
+					if (lk === "user-agent" && !headers.has("x-rekernel-user-agent")) {
+						headers.set("x-rekernel-user-agent", v);
+					}
+					continue;
+				}
+				try { headers.append(k, v); } catch {}
+			}
+			const hasBody = reqMethod !== "GET" && reqMethod !== "HEAD" && bodyBytes.byteLength > 0;
+			const bodyCopy = hasBody ? bodyBytes.slice() : undefined;
+
+			fetch(targetUrl, {
+				method: reqMethod,
+				headers,
+				body: bodyCopy,
+				mode: "cors",
+				credentials: "omit",
+				signal: ac.signal,
+			})
+				.then(async (res) => {
+					if (closed) return;
+					let head = `HTTP/1.1 ${res.status} ${res.statusText || "OK"}\r\n`;
+					res.headers.forEach((v, k) => {
+						const lk = k.toLowerCase();
+						if (lk === "transfer-encoding" || lk === "content-length" || lk === "content-encoding" || lk === "connection") {
+							return;
+						}
+						head += `${k}: ${v}\r\n`;
+					});
+					head += "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+					sendText(head);
+					if (res.body && reqMethod !== "HEAD") {
+						const reader = res.body.getReader();
+						try {
+							for (;;) {
+								const { done, value } = await reader.read();
+								if (done || closed) break;
+								if (value && value.byteLength > 0) {
+									sendText(`${value.byteLength.toString(16)}\r\n`);
+									ev.onData(value);
+									sendText("\r\n");
+								}
+							}
+						} finally {
+							try { reader.releaseLock(); } catch {}
+						}
+					}
+					if (!closed) {
+						sendText("0\r\n\r\n");
+						ev.onEnd();
+						finish(null);
+					}
+				})
+				.catch((e) => {
+					if (closed) return;
+					const msg = e instanceof Error ? e.message : String(e);
+					const body = enc.encode(msg);
+					sendText(`HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: ${body.byteLength}\r\nConnection: close\r\n\r\n`);
+					ev.onData(body);
+					ev.onEnd();
+					finish(null);
+				});
+		};
+
+		const tryProcess = () => {
+			if (dispatched || closed) return;
+			if (!headerDone) {
+				const sep = findSeq(rxBuf, [13, 10, 13, 10]);
+				if (sep < 0) return;
+				const headStr = dec.decode(rxBuf.subarray(0, sep));
+				rxBuf = rxBuf.subarray(sep + 4);
+				const lines = headStr.split("\r\n");
+				const reqLine = (lines[0] ?? "").split(" ");
+				reqMethod = (reqLine[0] ?? "GET").toUpperCase();
+				reqTarget = reqLine[1] ?? "/";
+				reqHeaders = [];
+				for (let i = 1; i < lines.length; i++) {
+					const ln = lines[i]!;
+					const colon = ln.indexOf(":");
+					if (colon <= 0) continue;
+					const k = ln.slice(0, colon).trim();
+					const v = ln.slice(colon + 1).trim();
+					reqHeaders.push([k, v]);
+					const lk = k.toLowerCase();
+					if (lk === "content-length") contentLength = Number.parseInt(v, 10) || 0;
+					if (lk === "transfer-encoding" && v.toLowerCase().includes("chunked")) isChunked = true;
+				}
+				headerDone = true;
+			}
+			if (isChunked) {
+				const r = decodeChunked(rxBuf);
+				if (r.done) dispatch(r.body);
+			} else if (rxBuf.length >= contentLength) {
+				dispatch(rxBuf.subarray(0, contentLength));
+			}
+		};
+
+		queueMicrotask(() => { if (!closed) ev.onConnect(); });
+		return {
+			write(u8) {
+				if (closed || dispatched) return;
+				appendBuf(u8);
+				tryProcess();
+				ev.onDrain();
+			},
+			end() {
+				if (headerDone && !dispatched && !closed) {
+					dispatch(rxBuf);
+				}
+			},
+			destroy() { finish(null); },
+			pause() {},
+			resume() {},
+			get buffered() { return 0; },
+		};
+	}
+
 	return {
 		connect({ host, port }, ev): NetConnection {
+			if (fetchProxyBase && host === "10.0.3.1" && port === 8080) {
+				return openFetchProxy(ev);
+			}
 			const { id, st } = open(TYPE_TCP, host, port, ev);
 			return {
 				write(u8) {

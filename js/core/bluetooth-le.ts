@@ -1074,8 +1074,10 @@ export class VirtualLeController implements BluetoothController {
 			this.#attSend(link, [0x1b, ...le16(a.handle), ...v]);
 		} else if (cccd & 2) {
 			this.stats.notifications++;
-			link.indications.push(Uint8Array.from([0x1d, ...le16(a.handle), ...v]));
-			this.#nextIndication(link);
+			if (link.indications.length < 256) {
+				link.indications.push(Uint8Array.from([0x1d, ...le16(a.handle), ...v]));
+				this.#nextIndication(link);
+			}
 		}
 	}
 

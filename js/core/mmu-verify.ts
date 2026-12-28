@@ -1,0 +1,2997 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 unkernel contributors
+//
+// Load-time SFI verifier for untrusted software-MMU Wasm64 guest binaries
+// (`rekernel.mmu` ABI v2, emitted by `rekernel/src/wasm_mmu.zig`), which are
+// linked for the one address that they have in an address space of their own.
+//
+// Enforces before `WebAssembly.compile()` that NO execution path can:
+//   1. Read or write linear memory 0 outside a valid translated 4 KiB page
+//      from `env.pt` (memory 1) with matching read/write permissions and
+//      single-page bounds (no cross-page OOB, no >= 4 GiB, no 64-bit wrap,
+//      no CoW write-to-RO bypass, no stale cached PB across kernel/fault/call).
+//   2. Tamper with `env.pt` (memory 1), `env.kw_uk_tls`, or `$g_mmu_epoch`, or
+//      measure or grow linear memory / define extra memories / run active data or `start`.
+//   3. Escape indirect call isolation (`call_indirect`): table 0 is private,
+//      bounded, never imported/exported, and can ONLY ever hold defined
+//      (verified) module functions — never imported kernel/host functions.
+//   4. Import unauthorized kernel/host functions, tables, globals, or memories.
+//
+// Universal: no node: imports, no DOM.
+
+export const MMU_VERIFY_ABI_VERSION = 2;
+const MMU_SECTION_NAME = "rekernel.mmu";
+const DYLINK_SECTION_NAME = "dylink.0";
+const DYLINK_MEM_INFO = 1;
+/** Of `env.pt`, the page table of an address space: 4 MiB pt_read + 4 MiB pt_write. */
+export const PT_PAGES = 128;
+const PT_WRITE_OFFSET = 4 * 1024 * 1024;
+const PAGE_SIZE = 4096;
+const PAGE_MASK = 0xfff;
+const MAX_TABLE_SIZE = 1 << 20; // 1M slots max
+const MAX_LOCALS = 65536;
+/** How many parameters, or results, engines take. */
+const MAX_SIGNATURE = 1000;
+/** How many addresses a `chunk_bound` can be for: a few are enough for every program, and it is searched often. */
+const MAX_CHUNK_ADDRESSES = 32;
+
+const VAL_I32 = 0x7f;
+const VAL_I64 = 0x7e;
+const VAL_F32 = 0x7d;
+const VAL_F64 = 0x7c;
+const VAL_V128 = 0x7b;
+const VAL_FUNCREF = 0x70;
+const VAL_EXTERNREF = 0x6f;
+const VAL_EXNREF = 0x69;
+
+/** Exact allowlist of non-syscall runtime functions an MMU guest may import from `env`. */
+export const MMU_ALLOWED_ENV_FUNCS = new Set<string>([
+	"kw_uk_mmu_fault",
+	"kw_uk_preempt",
+	"kw_uk_syscall",
+	"kw_uk_clone",
+	"kw_uk_fork_stack",
+	"kw_uk_poll",
+	"kw_uk_tls_set",
+	"kw_uk_tls_get",
+	"kw_uk_unmap_exit",
+	"kw_uk_sigreturn",
+]);
+
+/** Exact allowlist of globals an MMU guest may import from `env`. */
+export const MMU_ALLOWED_ENV_GLOBALS = new Set<string>([
+	"__stack_pointer",
+	"kw_uk_tls",
+]);
+
+/** The functions of a program that the kernel calls, in the order of its `struct wasm_program_exports`. */
+export const PROGRAM_EXPORTS = [
+	"_rk_start", // its start code, which is called with a pointer to argc
+	"__rk_init_data",
+	"_rk_call_clone",
+	"_rk_call_sighandler",
+	"_rk_call_sigaction",
+] as const;
+
+export function isAllowedMmuEnvFunc(name: string): boolean {
+	return name.startsWith("kw_sys_") || MMU_ALLOWED_ENV_FUNCS.has(name);
+}
+
+export class MmuVerifyError extends Error {
+	constructor(message: string) {
+		super(`MMU verify failed: ${message}`);
+		this.name = "MmuVerifyError";
+	}
+}
+
+export interface MmuVerifyResult {
+	/** Bytes of its data and bss. */
+	memSize: number;
+	functionCount: number;
+}
+
+interface FuncType {
+	params: Uint8Array;
+	results: Uint8Array;
+}
+
+class Reader {
+	readonly buf: Uint8Array;
+	pos: number;
+	readonly end: number;
+
+	constructor(buf: Uint8Array, pos = 0, end = buf.length) {
+		this.buf = buf;
+		this.pos = pos;
+		this.end = end;
+	}
+
+	atEnd(): boolean {
+		return this.pos >= this.end;
+	}
+
+	byte(): number {
+		if (this.pos >= this.end) throw new MmuVerifyError("unexpected EOF");
+		return this.buf[this.pos++]!;
+	}
+
+	take(n: number): Uint8Array {
+		if (n < 0 || this.pos + n > this.end) throw new MmuVerifyError("truncated section/payload");
+		const out = this.buf.subarray(this.pos, this.pos + n);
+		this.pos += n;
+		return out;
+	}
+
+	uleb32(): number {
+		let v = 0;
+		let shift = 0;
+		for (;;) {
+			const b = this.byte();
+			if (shift >= 35) throw new MmuVerifyError("uleb32 overflow");
+			if (shift === 28 && (b & 0xf0) !== 0) throw new MmuVerifyError("uleb32 overflow");
+			v |= (b & 0x7f) << shift;
+			if ((b & 0x80) === 0) return v >>> 0;
+			shift += 7;
+		}
+	}
+
+	uleb64(): bigint {
+		let v = 0n;
+		let shift = 0n;
+		for (;;) {
+			const b = this.byte();
+			if (shift >= 70n) throw new MmuVerifyError("uleb64 overflow");
+			if (shift === 63n && (b & 0xfe) !== 0) throw new MmuVerifyError("uleb64 overflow");
+			v |= BigInt(b & 0x7f) << shift;
+			if ((b & 0x80) === 0) return v;
+			shift += 7n;
+		}
+	}
+
+	sleb32(): number {
+		let v = 0;
+		let shift = 0;
+		for (;;) {
+			const b = this.byte();
+			if (shift >= 35) throw new MmuVerifyError("sleb32 overflow");
+			v |= (b & 0x7f) << shift;
+			shift += 7;
+			if ((b & 0x80) === 0) {
+				if (shift < 32 && (b & 0x40) !== 0) v |= (~0) << shift;
+				return v | 0;
+			}
+		}
+	}
+
+	sleb64(): bigint {
+		let v = 0n;
+		let shift = 0n;
+		for (;;) {
+			const b = this.byte();
+			if (shift >= 70n) throw new MmuVerifyError("sleb64 overflow");
+			v |= BigInt(b & 0x7f) << shift;
+			shift += 7n;
+			if ((b & 0x80) === 0) {
+				if (shift < 64n && (b & 0x40) !== 0) v |= (~0n) << shift;
+				return v;
+			}
+		}
+	}
+
+	/** A number of at most `max` bytes, whatever it is. */
+	skipLeb(max: number): void {
+		for (let i = 0; i < max; i++) if ((this.byte() & 0x80) === 0) return;
+		throw new MmuVerifyError("leb overflow");
+	}
+
+	name(): string {
+		const len = this.uleb32();
+		const bytes = this.take(len);
+		return TEXT_DECODER.decode(bytes);
+	}
+}
+
+const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+function isNumericValType(t: number): boolean {
+	return t === VAL_I32 || t === VAL_I64 || t === VAL_F32 || t === VAL_F64 || t === VAL_V128;
+}
+
+function isValidValType(t: number): boolean {
+	return isNumericValType(t) || t === VAL_FUNCREF || t === VAL_EXTERNREF || t === VAL_EXNREF;
+}
+
+function readValType(r: Reader): number {
+	const t = r.byte();
+	if (t === 0x63 || t === 0x64) throw new MmuVerifyError("reference to a type of the module");
+	if (!isValidValType(t)) throw new MmuVerifyError(`invalid valtype 0x${t.toString(16)}`);
+	return t;
+}
+
+/** What `ref.null` is of. The type could be one of the module's too, by a number of any length. */
+function readRefType(r: Reader): void {
+	const t = r.byte();
+	if (t !== VAL_FUNCREF && t !== VAL_EXTERNREF && t !== VAL_EXNREF) throw new MmuVerifyError("reference to a type of the module");
+}
+
+function sigMatches(ft: FuncType, params: readonly number[], results: readonly number[]): boolean {
+	if (ft.params.length !== params.length || ft.results.length !== results.length) return false;
+	for (let i = 0; i < params.length; i++) if (ft.params[i] !== params[i]) return false;
+	for (let i = 0; i < results.length; i++) if (ft.results[i] !== results[i]) return false;
+	return true;
+}
+
+function scalarMemInfo(op: number): { isWrite: boolean; size: number; valType: number } | undefined {
+	switch (op) {
+		case 0x28: return { isWrite: false, size: 4, valType: VAL_I32 }; // i32.load
+		case 0x29: return { isWrite: false, size: 8, valType: VAL_I64 }; // i64.load
+		case 0x2a: return { isWrite: false, size: 4, valType: VAL_F32 }; // f32.load
+		case 0x2b: return { isWrite: false, size: 8, valType: VAL_F64 }; // f64.load
+		case 0x2c: case 0x2d: return { isWrite: false, size: 1, valType: VAL_I32 }; // i32.load8_s/u
+		case 0x2e: case 0x2f: return { isWrite: false, size: 2, valType: VAL_I32 }; // i32.load16_s/u
+		case 0x30: case 0x31: return { isWrite: false, size: 1, valType: VAL_I64 }; // i64.load8_s/u
+		case 0x32: case 0x33: return { isWrite: false, size: 2, valType: VAL_I64 }; // i64.load16_s/u
+		case 0x34: case 0x35: return { isWrite: false, size: 4, valType: VAL_I64 }; // i64.load32_s/u
+		case 0x36: return { isWrite: true, size: 4, valType: VAL_I32 }; // i32.store
+		case 0x37: return { isWrite: true, size: 8, valType: VAL_I64 }; // i64.store
+		case 0x38: return { isWrite: true, size: 4, valType: VAL_F32 }; // f32.store
+		case 0x39: return { isWrite: true, size: 8, valType: VAL_F64 }; // f64.store
+		case 0x3a: return { isWrite: true, size: 1, valType: VAL_I32 }; // i32.store8
+		case 0x3b: return { isWrite: true, size: 2, valType: VAL_I32 }; // i32.store16
+		case 0x3c: return { isWrite: true, size: 1, valType: VAL_I64 }; // i64.store8
+		case 0x3d: return { isWrite: true, size: 2, valType: VAL_I64 }; // i64.store16
+		case 0x3e: return { isWrite: true, size: 4, valType: VAL_I64 }; // i64.store32
+		default: return undefined;
+	}
+}
+
+function simdMemInfo(sub: number): { isWrite: boolean; size: number; isLane: boolean } | undefined {
+	if (sub === 0) return { isWrite: false, size: 16, isLane: false };
+	if (sub >= 1 && sub <= 6) return { isWrite: false, size: 8, isLane: false };
+	if (sub === 7) return { isWrite: false, size: 1, isLane: false };
+	if (sub === 8) return { isWrite: false, size: 2, isLane: false };
+	if (sub === 9) return { isWrite: false, size: 4, isLane: false };
+	if (sub === 10) return { isWrite: false, size: 8, isLane: false };
+	if (sub === 11) return { isWrite: true, size: 16, isLane: false };
+	if (sub === 84) return { isWrite: false, size: 1, isLane: true };
+	if (sub === 85) return { isWrite: false, size: 2, isLane: true };
+	if (sub === 86) return { isWrite: false, size: 4, isLane: true };
+	if (sub === 87) return { isWrite: false, size: 8, isLane: true };
+	if (sub === 88) return { isWrite: true, size: 1, isLane: true };
+	if (sub === 89) return { isWrite: true, size: 2, isLane: true };
+	if (sub === 90) return { isWrite: true, size: 4, isLane: true };
+	if (sub === 91) return { isWrite: true, size: 8, isLane: true };
+	if (sub === 92) return { isWrite: false, size: 4, isLane: false };
+	if (sub === 93) return { isWrite: false, size: 8, isLane: false };
+	return undefined;
+}
+
+function atomicOpInfo(sub: number): { isWrite: boolean; pops: number; pushes: number } | undefined {
+	if (sub === 0x00) return { isWrite: false, pops: 2, pushes: 1 }; // notify
+	if (sub === 0x01 || sub === 0x02) return { isWrite: false, pops: 3, pushes: 1 }; // wait32/64
+	if (sub === 0x03) return { isWrite: false, pops: 0, pushes: 0 }; // fence
+	if (sub >= 0x10 && sub <= 0x16) return { isWrite: false, pops: 1, pushes: 1 }; // loads
+	if (sub >= 0x17 && sub <= 0x1d) return { isWrite: true, pops: 2, pushes: 0 }; // stores
+	if (sub >= 0x1e && sub <= 0x47) return { isWrite: true, pops: 2, pushes: 1 }; // rmw
+	if (sub >= 0x48 && sub <= 0x4e) return { isWrite: true, pops: 3, pushes: 1 }; // cmpxchg
+	return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic abstract domain for MMU safety verification
+// ---------------------------------------------------------------------------
+
+/** Symbolic value on the operand stack or in a local variable. */
+type SymVal =
+	| { k: "unk" }
+	| { k: "const"; v: bigint; vaId?: number }
+	| { k: "va_sum"; vaId: number; baseId: number }
+	| { k: "va_or_base"; vaId: number; baseId: number }
+	| { k: "va32"; vaId: number }
+	| { k: "va_off"; vaId: number }
+	| { k: "va_hi"; vaId: number }
+	| { k: "va_hi_sum"; vaId: number; baseId: number }
+	| { k: "vpn_shift"; vaId: number }
+	| { k: "vpn_off"; vaId: number }
+	| { k: "pt_pfn"; vaId: number; write: boolean; nonZero: boolean; faultEpoch: number }
+	| { k: "pfn_shl"; vaId: number; write: boolean; nonZero: boolean; faultEpoch: number }
+	| { k: "pa"; vaId: number; write: boolean; nonZero: boolean; faultEpoch: number }
+	| { k: "pa_const_off"; vaId: number; write: boolean; nonZero: boolean; off: number; faultEpoch: number }
+	| { k: "off_plus"; vaId: number; addend: number } // (off + (size - 1))
+	| { k: "va_minus1"; vaId: number }
+	| { k: "va_minus1_off"; vaId: number }
+	| { k: "chunk_bound"; vaIds: number[]; backVaIds: number[] }
+	| { k: "pb"; write: boolean; span: number; srcLoc: number; srcVer: number; state: "valid" | "epoch_pending"; savedEpochLoc: number; pbEpochTag: number }
+	| { k: "epoch" }
+	| { k: "saved_epoch"; loc: number; locVer: number; tag: number }
+	| { k: "cond"; factsOnZero: Fact[]; factsOnNonZero: Fact[] };
+
+type Fact =
+	| { f: "pfn_nz"; vaId: number; write: boolean }
+	| { f: "va_lt4g"; vaId: number }
+	| { f: "max_size"; vaId: number; maxSize: number }
+	| { f: "pb_nz"; loc: number; ver: number }
+	| { f: "pb_zero"; loc: number; ver: number }
+	| { f: "epoch_eq"; savedLoc: number; savedVer: number; savedTag: number }
+	| { f: "chunk_min"; lhsLoc: number; lhsVer: number; rhsLoc: number; rhsVer: number };
+
+const UNK: SymVal = { k: "unk" };
+const CONST_SMALL: SymVal[] = Array.from({ length: 65 }, (_, i) => ({ k: "const", v: BigInt(i) }));
+const CONST_PAGE_SIZE: SymVal = { k: "const", v: BigInt(PAGE_SIZE) };
+const CONST_PAGE_MASK: SymVal = { k: "const", v: BigInt(PAGE_MASK) };
+
+function makeConst(v: number): SymVal {
+	if (v >= 0 && v <= 64) return CONST_SMALL[v]!;
+	if (v === PAGE_SIZE) return CONST_PAGE_SIZE;
+	if (v === PAGE_MASK) return CONST_PAGE_MASK;
+	return { k: "const", v: BigInt(v) };
+}
+
+function makeConst64(v: bigint): SymVal {
+	if (v >= 0n && v <= 64n) return CONST_SMALL[Number(v)]!;
+	if (v === BigInt(PAGE_SIZE)) return CONST_PAGE_SIZE;
+	if (v === BigInt(PAGE_MASK)) return CONST_PAGE_MASK;
+	return { k: "const", v };
+}
+
+/** Tracked per-local state in a basic block / control-flow frame. */
+interface LocalSlot {
+	val: SymVal;
+	vaId: number; // identity id assigned when local was last written (for linking va -> va32 -> pfn -> off)
+	ver: number;
+}
+
+interface ProvenState {
+	pfnNzR: number[];
+	pfnNzW: number[];
+	vaLt4G: number[];
+	maxSizeK: number[];
+	maxSizeV: number[];
+	pbNz: number[];
+}
+
+/** What is known at a place of a function. */
+interface State {
+	locals: LocalSlot[];
+	proven: ProvenState;
+	/** Changes with every call that may change the page table: translations from before are of no use then. */
+	faultEpoch: number;
+}
+
+function addUniq(arr: number[], v: number): void {
+	for (let i = 0; i < arr.length; i++) if (arr[i] === v) return;
+	arr.push(v);
+}
+
+function hasArr(arr: number[], v: number): boolean {
+	for (let i = 0; i < arr.length; i++) if (arr[i] === v) return true;
+	return false;
+}
+
+function delArr(arr: number[], v: number): void {
+	for (let i = 0; i < arr.length; i++) {
+		if (arr[i] === v) {
+			arr[i] = arr[arr.length - 1]!;
+			arr.pop();
+			return;
+		}
+	}
+}
+
+function getMap(keys: number[], vals: number[], k: number): number | undefined {
+	for (let i = 0; i < keys.length; i++) if (keys[i] === k) return vals[i];
+	return undefined;
+}
+
+function setMap(keys: number[], vals: number[], k: number, v: number): void {
+	for (let i = 0; i < keys.length; i++) {
+		if (keys[i] === k) { vals[i] = v; return; }
+	}
+	keys.push(k);
+	vals.push(v);
+}
+
+function cloneProven(p: ProvenState): ProvenState {
+	return {
+		pfnNzR: p.pfnNzR.length ? p.pfnNzR.slice() : [],
+		pfnNzW: p.pfnNzW.length ? p.pfnNzW.slice() : [],
+		vaLt4G: p.vaLt4G.length ? p.vaLt4G.slice() : [],
+		maxSizeK: p.maxSizeK.length ? p.maxSizeK.slice() : [],
+		maxSizeV: p.maxSizeV.length ? p.maxSizeV.slice() : [],
+		pbNz: p.pbNz.length ? p.pbNz.slice() : [],
+	};
+}
+
+/** How long it takes to copy, or to search it for something. */
+function provenSize(p: ProvenState): number {
+	return p.pfnNzR.length + p.pfnNzW.length + p.vaLt4G.length + p.maxSizeK.length + p.pbNz.length;
+}
+
+function emptyProven(): ProvenState {
+	return {
+		pfnNzR: [],
+		pfnNzW: [],
+		vaLt4G: [],
+		maxSizeK: [],
+		maxSizeV: [],
+		pbNz: [],
+	};
+}
+
+/** `translated`: the locals that may hold a translated address. */
+function applyFact(p: ProvenState, fact: Fact, locals: LocalSlot[], translated: readonly number[]): void {
+	switch (fact.f) {
+		case "pfn_nz":
+			if (fact.write) addUniq(p.pfnNzW, fact.vaId);
+			addUniq(p.pfnNzR, fact.vaId);
+			break;
+		case "va_lt4g":
+			addUniq(p.vaLt4G, fact.vaId);
+			break;
+		case "max_size": {
+			const prev = getMap(p.maxSizeK, p.maxSizeV, fact.vaId) ?? 1;
+			if (fact.maxSize > prev) setMap(p.maxSizeK, p.maxSizeV, fact.vaId, fact.maxSize);
+			break;
+		}
+		case "pb_nz": {
+			const ls = locals[fact.loc];
+			if (ls && ls.ver === fact.ver && ls.val.k === "pb") addUniq(p.pbNz, fact.loc);
+			break;
+		}
+		case "pb_zero": {
+			const ls = locals[fact.loc];
+			if (ls && ls.ver === fact.ver) {
+				delArr(p.pbNz, fact.loc);
+				locals[fact.loc] = { val: { k: "const", v: 0n, vaId: ls.vaId }, vaId: ls.vaId, ver: ls.ver + 1 };
+			}
+			break;
+		}
+		case "epoch_eq": {
+			const sl = locals[fact.savedLoc];
+			if (sl && sl.ver === fact.savedVer && sl.val.k === "saved_epoch" && sl.val.tag === fact.savedTag) {
+				for (const i of translated) {
+					const ls = locals[i]!;
+					if (ls.val.k === "pb" && ls.val.state === "epoch_pending" && ls.val.savedEpochLoc === fact.savedLoc && sl.val.tag <= ls.val.pbEpochTag) {
+						locals[i] = {
+							...ls,
+							val: { ...ls.val, state: "valid" },
+						};
+					}
+				}
+			}
+			break;
+		}
+		case "chunk_min":
+			break;
+	}
+}
+
+function cloneLocals(locals: LocalSlot[]): LocalSlot[] {
+	return locals.slice();
+}
+
+type Pb = Extract<SymVal, { k: "pb" }>;
+
+/** `a`, but saying no more than `b` does too of the bytes at the address, and of whether they may be written. */
+function weakerPb(a: Pb, b: Pb): Pb {
+	const span = Math.min(a.span, b.span), write = a.write && b.write;
+	return span === a.span && write === a.write ? a : { ...a, span, write };
+}
+
+function mergeLocalVal(a: SymVal, b: SymVal, aVaId: number, bVaId: number): SymVal {
+	if (a === b) return a;
+	// PB + const 0 => PB (0 is always guarded by if (PB == 0) before dereference!)
+	if (a.k === "pb" && b.k === "const" && b.v === 0n) return a;
+	if (b.k === "pb" && a.k === "const" && a.v === 0n) return b;
+	if (a.k === "pb" && b.k === "pb" && a.srcLoc === b.srcLoc) {
+		const weaker = weakerPb(a, b);
+		if (a.state === "valid" && b.state === "valid") {
+			const sameSe = a.savedEpochLoc >= 0 && a.savedEpochLoc === b.savedEpochLoc;
+			return {
+				...weaker,
+				savedEpochLoc: sameSe ? a.savedEpochLoc : -1,
+				pbEpochTag: sameSe ? Math.max(a.pbEpochTag, b.pbEpochTag) : 0,
+			};
+		}
+		if (a.savedEpochLoc >= 0 && a.savedEpochLoc === b.savedEpochLoc) {
+			return {
+				...weaker,
+				state: "epoch_pending",
+				pbEpochTag: Math.min(a.pbEpochTag, b.pbEpochTag),
+			};
+		}
+		return UNK;
+	}
+	// chunk_bound merge: keep intersection of proven vaIds/backVaIds (e.g. after `if (len < chunk) chunk = len`!)
+	if (a.k === "chunk_bound" && b.k === "chunk_bound") {
+		const vaIds = a.vaIds.filter((x) => b.vaIds.includes(x));
+		const backVaIds = a.backVaIds.filter((x) => b.backVaIds.includes(x));
+		if (vaIds.length || backVaIds.length) return { k: "chunk_bound", vaIds, backVaIds };
+	}
+	// saved_epoch merge: conservatively take the LATEST (max) save tag so a re-save after a call
+	// on one branch can never revalidate an older pending PB via `S.tag <= P.pbEpochTag`!
+	if (a.k === "saved_epoch" && b.k === "saved_epoch" && a.loc === b.loc) {
+		return { k: "saved_epoch", loc: a.loc, locVer: -1, tag: Math.max(a.tag, b.tag) };
+	}
+	// pt_pfn merge (e.g. after `if (p == 0 || va >= 4G) { p = f_fault_wrap(va, w) }`!)
+	if (a.k === "pt_pfn" && b.k === "pt_pfn" && a.vaId === b.vaId && a.write === b.write) {
+		return {
+			k: "pt_pfn",
+			vaId: a.vaId,
+			write: a.write,
+			nonZero: a.nonZero && b.nonZero,
+			faultEpoch: Math.min(a.faultEpoch, b.faultEpoch),
+		};
+	}
+	// Same vaId preserved if both sides identical const
+	if (a.k === "const" && b.k === "const" && a.v === b.v) return a;
+	void aVaId;
+	void bVaId;
+	return UNK;
+}
+
+/** How many elements both begin with: most, for what is merged was one state before a branch, and grew since. */
+function commonLength(a: readonly number[], b: readonly number[]): number {
+	const n = Math.min(a.length, b.length);
+	let i = 0;
+	while (i < n && a[i] === b[i]) i++;
+	return i;
+}
+
+/** Finds where in `array` something is, from the place `from` on; or -1. */
+function finder(array: readonly number[], from: number): (v: number) => number {
+	if (array.length - from <= 16) return (v) => array.indexOf(v, from);
+	const places = new Map<number, number>();
+	for (let i = from; i < array.length; i++) places.set(array[i]!, i);
+	return (v) => places.get(v) ?? -1;
+}
+
+/** What is in both. */
+function inBoth(a: readonly number[], b: readonly number[]): number[] {
+	const common = commonLength(a, b);
+	const out = a.slice(0, common), find = finder(b, common);
+	for (let i = common; i < a.length; i++) if (find(a[i]!) >= 0) out.push(a[i]!);
+	return out;
+}
+
+function mergeProven(a: ProvenState, b: ProvenState): ProvenState {
+	const out = emptyProven();
+	out.pfnNzR = inBoth(a.pfnNzR, b.pfnNzR);
+	out.pfnNzW = inBoth(a.pfnNzW, b.pfnNzW);
+	out.vaLt4G = inBoth(a.vaLt4G, b.vaLt4G);
+	out.pbNz = inBoth(a.pbNz, b.pbNz);
+	const common = commonLength(a.maxSizeK, b.maxSizeK), find = finder(b.maxSizeK, common);
+	for (let i = 0; i < a.maxSizeK.length; i++) {
+		const j = i < common ? i : find(a.maxSizeK[i]!);
+		if (j < 0) continue;
+		out.maxSizeK.push(a.maxSizeK[i]!);
+		out.maxSizeV.push(Math.min(a.maxSizeV[i]!, b.maxSizeV[j]!));
+	}
+	return out;
+}
+
+/** `translated`: the locals that may hold a translated address. */
+function mergeLocalsInPlace(target: LocalSlot[], incoming: LocalSlot[], translated: readonly number[], allocVaId: () => number): void {
+	for (let i = 0; i < target.length; i++) {
+		const t = target[i]!;
+		const inc = incoming[i]!;
+		if (t === inc) continue;
+		const merged = mergeLocalVal(t.val, inc.val, t.vaId, inc.vaId);
+		const sameVa = t.vaId === inc.vaId ? t.vaId : allocVaId();
+		if (merged === t.val && sameVa === t.vaId && t.ver === inc.ver) continue;
+		target[i] = { val: merged, vaId: sameVa, ver: Math.max(t.ver, inc.ver) + (t.ver === inc.ver ? 0 : 1) };
+	}
+	// Any PB that is `valid` on EVERY merged branch (`valid + valid` or `valid + const 0n`, never
+	// `epoch_pending`) is guaranteed 0-or-valid at this merge point, while every surviving `saved_epoch`
+	// local S satisfies `runtime_S <= current_epoch`. Sync `pbEpochTag` to `>= S.tag` so legitimate
+	// `if (epoch != S) { PB = 0; S = epoch }` patterns keep `S.tag <= PB.pbEpochTag`.
+	for (const i of translated) {
+		const ls = target[i]!;
+		if (ls.val.k === "pb" && ls.val.state === "valid" && ls.val.savedEpochLoc >= 0) {
+			const sl = target[ls.val.savedEpochLoc]?.val;
+			if (sl?.k === "saved_epoch" && ls.val.pbEpochTag < sl.tag) {
+				target[i] = { ...ls, val: { ...ls.val, pbEpochTag: sl.tag } };
+			}
+		}
+	}
+}
+
+interface CtrlFrame {
+	kind: "func" | "block" | "loop" | "if" | "try" | "try_table";
+	stackHeight: number;
+	paramCount: number;
+	resultCount: number;
+	/** For `if`: what is known where its condition is zero, unless that cannot be; and once at `else`. */
+	atElse?: State;
+	hasElse?: boolean;
+	/** For `if` with an `else`: what is known at the end of its first branch, if that is reached. */
+	atThenEnd?: State;
+	/** For `if (other < chunk) chunk = other` (min clamp preserves chunk_bound!). */
+	ifClampLocal?: number;
+	ifClampRhsLocal?: number;
+	ifClampRhsVaId?: number;
+	ifClampRhsVer?: number;
+	ifClampLhsVer?: number;
+	ifClampValid?: boolean;
+	ifClampExtra?: { vaIds: number[]; backVaIds: number[] };
+	/** What all branches to the end of a `block`/`if`/`try`/`try_table` have in common, if there are any. */
+	atEnd?: State;
+	/** For `loop`: entry bytecode pos and snapshot for 2-pass fixpoint if backedge degrades a PB local. */
+	loopStartPos?: number;
+	loopEntryLocals?: LocalSlot[];
+	loopBackedgeDegraded?: boolean;
+	/** True if a `try_table` targets this frame as a catch destination. */
+	isCatchTarget?: boolean;
+	/** Snapshot of locals that were ALREADY `saved_epoch` upon entering this frame (preserved across catch if untainted). */
+	entrySavedEpochs?: LocalSlot[];
+	/** Saved-epoch locals overwritten with a non-epoch value inside this frame (NEVER restored at catch). */
+	taintedEpochLocals?: Set<number>;
+	/** Number of live `LocalSlot[]` snapshots owned by this frame (released from `liveSnapshotSlots` on pop). */
+	snapshotCount: number;
+}
+
+interface ModuleCtx {
+	types: FuncType[];
+	impFuncTypes: number[];
+	defFuncTypes: number[];
+	nImpFuncs: number;
+	nTotalFuncs: number;
+	fFault: number;
+	gTlsSet: Set<number>;
+	gMmuEpoch: number;
+	nTotalGlobals: number;
+	nTables: number;
+	nDataSegs: number;
+	nElemSegs: number;
+	nTags: number;
+	leafNoKernel: Uint8Array;
+	faultWrappers: Set<number>;
+	xlateHelpers: Map<number, boolean>; // funcIdx -> isWrite (returns verified single-page PA for param 0!)
+	/** Module-wide work-unit budget proportional to module size to prevent multi-function CPU DoS. */
+	moduleWorkBudget: number;
+	moduleWorkUsed: number;
+}
+
+/** How many values a block takes and leaves, by the type that comes next: none, that of a value, or the number of one. */
+function readBlockArity(r: Reader, types: FuncType[]): { params: number; results: number } {
+	const b = r.byte();
+	if (b === 0x40) return { params: 0, results: 0 };
+	if (isValidValType(b)) return { params: 0, results: 1 };
+	r.pos--;
+	// In more than one byte, it can be what one of the above is
+	const index = r.sleb32();
+	const type = types[index];
+	if (!type) throw new MmuVerifyError(`invalid blocktype ${index}`);
+	return { params: type.params.length, results: type.results.length };
+}
+
+function readMemArg(r: Reader): { memIdx: number; offset: bigint } {
+	const flags = r.uleb32();
+	// The alignment is of 16 bytes at most, and one bit says that a memory is named
+	if ((flags & ~0x40) >>> 0 > 4) throw new MmuVerifyError(`invalid memarg flags 0x${flags.toString(16)}`);
+	const memIdx = (flags & 0x40) !== 0 ? r.uleb32() : 0;
+	const offset = r.uleb64();
+	if (memIdx > 1) throw new MmuVerifyError(`invalid memory index ${memIdx}`);
+	return { memIdx, offset };
+}
+
+/** Skip a constant expression while checking `ref.func` only targets defined functions. */
+function verifyConstExpr(r: Reader, nImpFuncs: number, nTotalFuncs: number): { isZeroI64: boolean } {
+	let ops = 0;
+	let isZeroI64 = false;
+	for (;;) {
+		const c = r.byte();
+		if (c === 0x0b) return { isZeroI64: ops === 1 && isZeroI64 };
+		ops++;
+		switch (c) {
+			case 0x41: r.sleb32(); break;
+			case 0x42: {
+				const v = r.sleb64();
+				if (ops === 1 && v === 0n) isZeroI64 = true;
+				break;
+			}
+			case 0x43: r.take(4); break;
+			case 0x44: r.take(8); break;
+			case 0x23: r.uleb32(); break; // global.get
+			case 0xd0: readRefType(r); break;
+			case 0xd2: { // ref.func
+				const fidx = r.uleb32();
+				if (fidx < nImpFuncs || fidx >= nTotalFuncs) {
+					throw new MmuVerifyError(`const expr ref.func ${fidx} references imported or invalid function`);
+				}
+				break;
+			}
+			case 0x6a: case 0x6b: case 0x6c: case 0x7c: case 0x7d: case 0x7e: break; // extended const
+			case 0xfd: {
+				const sub = r.uleb32();
+				if (sub !== 12) throw new MmuVerifyError(`unsupported SIMD const expr 0xfd ${sub}`);
+				r.take(16);
+				break;
+			}
+			default:
+				throw new MmuVerifyError(`unsupported const expr opcode 0x${c.toString(16)}`);
+		}
+	}
+}
+
+/**
+ * Check if a defined function body is a pure fault wrapper:
+ *   (param i64 i32) (result i32)
+ *   local.get 0; local.get 1; call fFault;
+ *   global.get gMmuEpoch; i64.const 1; i64.add; global.set gMmuEpoch;
+ *   [i32.const 0; if void; nop*; end]
+ *   end
+ */
+function isFaultWrapperBody(body: Uint8Array, ft: FuncType, fFault: number, gMmuEpoch: number): boolean {
+	if (!sigMatches(ft, [VAL_I64, VAL_I32], [VAL_I32])) return false;
+	try {
+		const r = new Reader(body);
+		const ng = r.uleb32();
+		if (ng !== 0) return false;
+		if (r.byte() !== 0x20 || r.uleb32() !== 0) return false;
+		if (r.byte() !== 0x20 || r.uleb32() !== 1) return false;
+		if (r.byte() !== 0x10 || r.uleb32() !== fFault) return false;
+		if (!readEpochBump(r, gMmuEpoch)) return false;
+		// Optional dead no-inline pad: i32.const 0; if void; nop*; end
+		if (!r.atEnd() && r.buf[r.pos] === 0x41) {
+			r.pos++;
+			if (r.sleb32() !== 0) return false;
+			if (r.byte() !== 0x04 || r.byte() !== 0x40) return false;
+			while (!r.atEnd() && r.buf[r.pos] === 0x01) r.pos++;
+			if (r.byte() !== 0x0b) return false;
+		}
+		return r.byte() === 0x0b && r.atEnd();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Check if a defined function body is a pure single-page translation helper (`f_xlate_r` / `f_xlate_w`):
+ *   (param i64) (result i64)
+ *   locals: 1 x i32 (loc 1)
+ *   local.get 0; i32.wrap_i64; i32.const 12; i32.shr_u; i32.const 2; i32.shl;
+ *   i32.load mem=1 offset=(0 | 0x400000); local.tee 1; i32.eqz;
+ *   local.get 0; i64.const 32; i64.shr_u; i32.wrap_i64; i32.or;
+ *   if void; local.get 0; i32.const (0|1); call <faultWrapper|fFault>; local.set 1; end;
+ *   local.get 1; i64.extend_i32_u; i64.const 12; i64.shl;
+ *   local.get 0; i32.wrap_i64; i32.const 0xfff; i32.and; i64.extend_i32_u; i64.or;
+ *   [i32.const 0; if void; nop*; end]
+ *   end
+ * Returns `true` (write), `false` (read), or `undefined` (not an xlate helper).
+ */
+function detectXlateHelperBody(body: Uint8Array, ft: FuncType, faultWrappers: Set<number>): boolean | undefined {
+	if (!sigMatches(ft, [VAL_I64], [VAL_I64])) return undefined;
+	try {
+		const r = new Reader(body);
+		if (r.uleb32() !== 1) return undefined; // 1 local group
+		if (r.uleb32() !== 1 || r.byte() !== VAL_I32) return undefined; // 1 x i32 (loc 1)
+		if (r.byte() !== 0x20 || r.uleb32() !== 0) return undefined; // local.get 0
+		if (r.byte() !== 0xa7) return undefined; // i32.wrap_i64
+		if (r.byte() !== 0x41 || r.sleb32() !== 12) return undefined; // i32.const 12
+		if (r.byte() !== 0x76) return undefined; // i32.shr_u
+		if (r.byte() !== 0x41 || r.sleb32() !== 2) return undefined; // i32.const 2
+		if (r.byte() !== 0x74) return undefined; // i32.shl
+		if (r.byte() !== 0x28) return undefined; // i32.load
+		const ma = readMemArg(r);
+		if (ma.memIdx !== 1 || (ma.offset !== 0n && ma.offset !== BigInt(PT_WRITE_OFFSET))) return undefined;
+		const isWrite = ma.offset === BigInt(PT_WRITE_OFFSET);
+		if (r.byte() !== 0x22 || r.uleb32() !== 1) return undefined; // local.tee 1
+		if (r.byte() !== 0x45) return undefined; // i32.eqz
+		if (r.byte() !== 0x20 || r.uleb32() !== 0) return undefined; // local.get 0
+		if (r.byte() !== 0x42 || r.sleb64() !== 32n) return undefined; // i64.const 32
+		if (r.byte() !== 0x88) return undefined; // i64.shr_u
+		if (r.byte() !== 0xa7) return undefined; // i32.wrap_i64
+		if (r.byte() !== 0x72) return undefined; // i32.or
+		if (r.byte() !== 0x04 || r.byte() !== 0x40) return undefined; // if void
+		if (r.byte() !== 0x20 || r.uleb32() !== 0) return undefined; // local.get 0
+		if (r.byte() !== 0x41 || r.sleb32() !== (isWrite ? 1 : 0)) return undefined; // i32.const write
+		if (r.byte() !== 0x10) return undefined; // call
+		const callee = r.uleb32();
+		if (!faultWrappers.has(callee)) return undefined;
+		if (r.byte() !== 0x21 || r.uleb32() !== 1) return undefined; // local.set 1
+		if (r.byte() !== 0x0b) return undefined; // end
+		if (r.byte() !== 0x20 || r.uleb32() !== 1) return undefined; // local.get 1
+		if (r.byte() !== 0xad) return undefined; // i64.extend_i32_u
+		if (r.byte() !== 0x42 || r.sleb64() !== 12n) return undefined; // i64.const 12
+		if (r.byte() !== 0x86) return undefined; // i64.shl
+		if (r.byte() !== 0x20 || r.uleb32() !== 0) return undefined; // local.get 0
+		if (r.byte() !== 0xa7) return undefined; // i32.wrap_i64
+		if (r.byte() !== 0x41 || r.sleb32() !== PAGE_MASK) return undefined; // i32.const 0xfff
+		if (r.byte() !== 0x71) return undefined; // i32.and
+		if (r.byte() !== 0xad) return undefined; // i64.extend_i32_u
+		if (r.byte() !== 0x84) return undefined; // i64.or
+		if (!r.atEnd() && r.buf[r.pos] === 0x41) {
+			r.pos++;
+			if (r.sleb32() !== 0) return undefined;
+			if (r.byte() !== 0x04 || r.byte() !== 0x40) return undefined;
+			while (!r.atEnd() && r.buf[r.pos] === 0x01) r.pos++;
+			if (r.byte() !== 0x0b) return undefined;
+		}
+		return (r.byte() === 0x0b && r.atEnd()) ? isWrite : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** What a function does, as far as its instructions say it without what their operands are. */
+interface FunctionScan {
+	/** Whether it reads or writes memory 0 itself, so that `verifyFunction` has to follow its addresses. */
+	accessesMemory: boolean;
+	/** Whether it calls an import, or a function from a table. */
+	callsOut: boolean;
+	/** Whether it has a `try` of any kind, so that an exception may land in it. */
+	catches: boolean;
+	/** The defined functions that it calls. */
+	callees: number[];
+}
+
+/** `g_mmu_epoch += 1`, as `wasm_mmu.zig` writes it. */
+function readEpochBump(r: Reader, gMmuEpoch: number): boolean {
+	return r.byte() === 0x23 && r.uleb32() === gMmuEpoch
+		&& r.byte() === 0x42 && r.sleb64() === 1n
+		&& r.byte() === 0x7c
+		&& r.byte() === 0x24 && r.uleb32() === gMmuEpoch;
+}
+
+/**
+ * Checks each instruction of a function by itself: that it is one that a program may have, and that
+ * what it names is there and is the program's. What `verifyFunction` checks comes on top of this.
+ *
+ * A mistake about where an instruction ends would hide what follows it from both, so that whatever
+ * is not decoded here exactly as an engine does is refused.
+ */
+function scanFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): FunctionScan {
+	const funcIdx = ctx.nImpFuncs + fi;
+	const r = new Reader(body);
+	const scan: FunctionScan = { accessesMemory: false, callsOut: false, catches: false, callees: [] };
+	let opPos = 0;
+	const refuse = (why: string): never => {
+		throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: ${why}`);
+	};
+	const check = (index: number, count: number, what: string): void => {
+		if (index >= count) refuse(`invalid ${what} ${index}`);
+	};
+	/** Memory 0, which only `verifyFunction` can allow it to use. */
+	const useMemory = (memIdx: number, what: string): void => {
+		if (memIdx !== 0) refuse(`forbidden ${what} memory ${memIdx}`);
+		scan.accessesMemory = true;
+	};
+
+	const nGroups = r.uleb32();
+	let nDeclared = 0;
+	for (let g = 0; g < nGroups; g++) {
+		nDeclared += r.uleb32();
+		if (nDeclared > MAX_LOCALS) refuse("too many locals");
+		const vt = r.byte();
+		if (!isValidValType(vt)) refuse(`invalid local type 0x${vt.toString(16)}`);
+	}
+
+	/** Whether `g_mmu_epoch += 1` is what comes right before the instruction. */
+	let bumped = false;
+	while (!r.atEnd()) {
+		opPos = r.pos;
+		const c = r.byte();
+		const wasBumped: boolean = bumped;
+		bumped = false;
+		switch (c) {
+			case 0x01: // nop
+				bumped = wasBumped;
+				break;
+			case 0x00: case 0x05: case 0x0a: case 0x0b: case 0x0f: case 0x19: case 0x1a: case 0x1b: case 0xd1:
+				break;
+			case 0x06: // try
+				scan.catches = true;
+				readBlockArity(r, ctx.types);
+				break;
+			case 0x02: case 0x03: case 0x04: // block, loop, if
+				readBlockArity(r, ctx.types);
+				break;
+			case 0x1f: { // try_table
+				scan.catches = true;
+				readBlockArity(r, ctx.types);
+				const nc = r.uleb32();
+				for (let i = 0; i < nc; i++) {
+					const kind = r.byte();
+					if (kind > 3) refuse(`invalid catch kind ${kind}`);
+					if (kind < 2) check(r.uleb32(), ctx.nTags, "tag");
+					r.uleb32(); // label
+				}
+				break;
+			}
+			case 0x07: // catch
+			case 0x08: // throw
+				check(r.uleb32(), ctx.nTags, "tag");
+				break;
+			case 0x09: case 0x0c: case 0x0d: case 0x18: // rethrow, br, br_if, delegate
+			case 0x20: case 0x21: case 0x22: // local.get, local.set, local.tee
+				r.uleb32();
+				break;
+			case 0x0e: { // br_table
+				const n = r.uleb32();
+				for (let i = 0; i <= n; i++) r.uleb32();
+				break;
+			}
+			case 0x10: { // call
+				const f = r.uleb32();
+				check(f, ctx.nTotalFuncs, "call target");
+				if (f >= ctx.nImpFuncs) {
+					scan.callees.push(f - ctx.nImpFuncs);
+					break;
+				}
+				scan.callsOut = true;
+				if (!readEpochBump(r, ctx.gMmuEpoch)) refuse("imported call not immediately followed by g_mmu_epoch += 1");
+				bumped = true;
+				break;
+			}
+			case 0x12: { // return_call
+				const f = r.uleb32();
+				check(f, ctx.nTotalFuncs, "return_call target");
+				if (f >= ctx.nImpFuncs) {
+					scan.callees.push(f - ctx.nImpFuncs);
+					break;
+				}
+				scan.callsOut = true;
+				if (!wasBumped) refuse(`return_call to import ${f} not preceded by g_mmu_epoch += 1`);
+				break;
+			}
+			case 0x11: case 0x13: // call_indirect, return_call_indirect
+				check(r.uleb32(), ctx.types.length, "type of an indirect call");
+				check(r.uleb32(), ctx.nTables, "table index");
+				scan.callsOut = true;
+				break;
+			case 0x1c: { // select t*
+				const n = r.uleb32();
+				for (let i = 0; i < n; i++) readValType(r);
+				break;
+			}
+			case 0x23: { // global.get
+				const g = r.uleb32();
+				check(g, ctx.nTotalGlobals, "global.get");
+				if (g !== ctx.gMmuEpoch) break;
+				// Either to add one to it, or to compare it with later
+				const next = r.pos;
+				r.pos = opPos;
+				bumped = readEpochBump(r, ctx.gMmuEpoch);
+				if (!bumped) r.pos = next;
+				break;
+			}
+			case 0x24: { // global.set
+				const g = r.uleb32();
+				check(g, ctx.nTotalGlobals, "global.set");
+				if (ctx.gTlsSet.has(g)) refuse("forbidden global.set on env.kw_uk_tls");
+				if (g === ctx.gMmuEpoch) refuse("forbidden non-increment global.set on g_mmu_epoch");
+				break;
+			}
+			case 0x25: case 0x26: // table.get, table.set
+				check(r.uleb32(), ctx.nTables, "table index");
+				break;
+			case 0x3f: // memory.size: of the machine's, which are not the program's
+				refuse("forbidden memory.size in MMU guest");
+				break;
+			case 0x40:
+				refuse("forbidden memory.grow in MMU guest");
+				break;
+			case 0x41: r.skipLeb(5); break; // i32.const
+			case 0x42: r.skipLeb(10); break; // i64.const
+			case 0x43: r.take(4); break; // f32.const
+			case 0x44: r.take(8); break; // f64.const
+			case 0xd0: readRefType(r); break; // ref.null
+			case 0xd2: { // ref.func
+				const f = r.uleb32();
+				if (f < ctx.nImpFuncs || f >= ctx.nTotalFuncs) refuse(`ref.func ${f} targets imported/invalid function`);
+				break;
+			}
+			case 0xfc: {
+				const sub = r.uleb32();
+				if (sub <= 7) break; // saturating truncations
+				switch (sub) {
+					case 8: // memory.init
+						check(r.uleb32(), ctx.nDataSegs, "data seg");
+						useMemory(r.byte(), "memory.init into");
+						break;
+					case 9: // data.drop
+						check(r.uleb32(), ctx.nDataSegs, "data.drop");
+						break;
+					case 10: { // memory.copy
+						const dst = r.byte();
+						const src = r.byte();
+						if (dst !== 0 || src !== 0) refuse(`forbidden memory.copy dst=${dst} src=${src}`);
+						scan.accessesMemory = true;
+						break;
+					}
+					case 11: // memory.fill
+						useMemory(r.byte(), "memory.fill into");
+						break;
+					case 12: // table.init
+						check(r.uleb32(), ctx.nElemSegs, "table.init");
+						check(r.uleb32(), ctx.nTables, "table index");
+						break;
+					case 13: // elem.drop
+						check(r.uleb32(), ctx.nElemSegs, "elem.drop");
+						break;
+					case 14: // table.copy
+						check(r.uleb32(), ctx.nTables, "table index");
+						check(r.uleb32(), ctx.nTables, "table index");
+						break;
+					case 15:
+						refuse("forbidden table.grow in MMU guest");
+						break;
+					case 16: case 17: // table.size, table.fill
+						check(r.uleb32(), ctx.nTables, "table index");
+						break;
+					default:
+						refuse(`unknown 0xfc subop ${sub}`);
+				}
+				break;
+			}
+			case 0xfd: {
+				const sub = r.uleb32();
+				const smi = simdMemInfo(sub);
+				if (smi) {
+					useMemory(readMemArg(r).memIdx, "SIMD access to");
+					if (smi.isLane) r.byte();
+				} else if (sub === 12 || sub === 13) { // v128.const, i8x16.shuffle
+					r.take(16);
+				} else if (sub >= 21 && sub <= 34) { // extract_lane, replace_lane
+					r.byte();
+				} else if (simdArity(sub) === 0) {
+					refuse(`unknown SIMD subop 0xfd ${sub}`);
+				}
+				break;
+			}
+			case 0xfe: {
+				const sub = r.uleb32();
+				if (!atomicOpInfo(sub)) refuse(`unknown atomic subop 0xfe ${sub}`);
+				if (sub === 0x03) r.byte(); // atomic.fence
+				else useMemory(readMemArg(r).memIdx, "atomic on");
+				break;
+			}
+			default:
+				if (scalarMemInfo(c)) {
+					const ma = readMemArg(r);
+					if (ma.memIdx === 0) {
+						scan.accessesMemory = true;
+					} else {
+						// Of memory 1, the page table, only the entries that are for programs to read.
+						if (c !== 0x28) refuse(`forbidden opcode 0x${c.toString(16)} on memory 1 (pt)`);
+						if (ma.offset !== 0n && ma.offset !== BigInt(PT_WRITE_OFFSET)) refuse(`invalid pt load offset ${ma.offset}`);
+					}
+				} else if (!isBinaryNumeric(c) && !isUnaryNumeric(c)) {
+					refuse(`unsupported opcode 0x${c.toString(16)}`);
+				}
+				break;
+		}
+	}
+	return scan;
+}
+
+/**
+ * Verifies that a function reads and writes memory 0 only at addresses that it has translated, by
+ * following what its values are. `scanFunction` has checked its instructions one by one.
+ */
+function verifyFunction(fi: number, body: Uint8Array, catches: boolean, ctx: ModuleCtx): void {
+	const funcIdx = ctx.nImpFuncs + fi;
+	const ft = ctx.types[ctx.defFuncTypes[fi]!]!;
+	const r = new Reader(body);
+
+	const nGroups = r.uleb32();
+	const localTypes: number[] = Array.from(ft.params);
+	for (let g = 0; g < nGroups; g++) {
+		const cnt = r.uleb32();
+		const vt = r.byte();
+		for (let i = 0; i < cnt; i++) localTypes.push(vt);
+	}
+	const nLocals = localTypes.length;
+
+	let nextVaId = 1;
+	let faultEpoch = 0;
+	let epochTag = 1;
+
+	let locals: LocalSlot[] = new Array(nLocals);
+	for (let i = 0; i < nLocals; i++) {
+		locals[i] = {
+			val: i < ft.params.length ? UNK : CONST_SMALL[0]!,
+			vaId: nextVaId++,
+			ver: 0,
+		};
+	}
+
+	const stack: SymVal[] = [];
+	let proven: ProvenState = emptyProven();
+	/**
+	 * Where in its page each constant address is, by the `vaId` that was made for it, which no other value ever has:
+	 * so this is so wherever a value has that `vaId`, unlike what is in `proven`.
+	 */
+	const constantAddresses = new Map<number, number>();
+	const allocConstantAddress = (address: bigint): number => {
+		const vaId = nextVaId++;
+		constantAddresses.set(vaId, Number(address & BigInt(PAGE_MASK)));
+		return vaId;
+	};
+	const isBelow4G = (vaId: number): boolean => constantAddresses.has(vaId) || hasArr(proven.vaLt4G, vaId);
+	/** How many bytes of its page there are from an address on, as far as that is known. */
+	const bytesInPage = (vaId: number): number => {
+		const pageOff = constantAddresses.get(vaId);
+		return Math.max(pageOff === undefined ? 1 : PAGE_SIZE - pageOff, getMap(proven.maxSizeK, proven.maxSizeV, vaId) ?? 1);
+	};
+	/** The locals that have held a translated address, and so may hold one: few of them, in most functions. */
+	const translated: number[] = [];
+	const isInTranslated = new Uint8Array(nLocals);
+	const setTranslated = (loc: number): void => {
+		if (!isInTranslated[loc]) translated.push(loc);
+		isInTranslated[loc] = 1;
+	};
+	let unreachable = false;
+	let hasSavedEpoch = false;
+	let lastSavedEpochLoc = -1;
+	/** Memoized widened entry states per loop bytecode offset so nested loops never re-degrade exponentially. */
+	const loopWidenedEntry = new Map<number, LocalSlot[]>();
+	/** Hard per-function work-unit budget (charging O(nLocals)/O(frames)/O(stack) walks) and live snapshot memory budget. */
+	const maxWork = Math.min(500_000_000, Math.max(500_000, body.length * 1024));
+	const MAX_LIVE_SNAPSHOT_SLOTS = 2_000_000;
+	let work = 0;
+	let liveSnapshotSlots = 0;
+
+	const frames: CtrlFrame[] = [{
+		kind: "func",
+		stackHeight: 0,
+		paramCount: ft.params.length,
+		resultCount: ft.results.length,
+		snapshotCount: 0,
+	}];
+
+	const chargeWork = (units: number): void => {
+		work += units;
+		ctx.moduleWorkUsed += units;
+		if (work > maxWork || ctx.moduleWorkUsed > ctx.moduleWorkBudget) {
+			throw new MmuVerifyError(`fn ${funcIdx}: exceeded verification work budget`);
+		}
+	};
+
+	const allocSnapshot = (src: LocalSlot[]): LocalSlot[] => {
+		chargeWork(nLocals);
+		liveSnapshotSlots += nLocals;
+		if (liveSnapshotSlots > MAX_LIVE_SNAPSHOT_SLOTS) {
+			throw new MmuVerifyError(`fn ${funcIdx}: exceeded live snapshot memory budget (${MAX_LIVE_SNAPSHOT_SLOTS} slots)`);
+		}
+		return cloneLocals(src);
+	};
+
+	/** The locals at the beginning of a frame that an exception may land at the end of. */
+	const savedEpochsToRestore = (): LocalSlot[] | undefined =>
+		catches && hasSavedEpoch ? allocSnapshot(locals) : undefined;
+
+	/** What is known here, for later. */
+	const snapshot = (): State => {
+		chargeWork(provenSize(proven));
+		return { locals: allocSnapshot(locals), proven: cloneProven(proven), faultEpoch };
+	};
+
+	/** Leaves in `state` what holds in both. */
+	const meet = (state: State, other: State): void => {
+		chargeWork(nLocals * 2 + provenSize(state.proven) + provenSize(other.proven));
+		mergeLocalsInPlace(state.locals, other.locals, translated, allocVaId);
+		state.proven = mergeProven(state.proven, other.proven);
+		if (state.faultEpoch !== other.faultEpoch) state.faultEpoch = Math.max(state.faultEpoch, other.faultEpoch) + 1;
+	};
+
+	/** Goes on with what holds at the end of another way to this place too, if there was one that got here. */
+	const join = (other: State): void => {
+		const state = unreachable ? other : { locals, proven, faultEpoch };
+		if (!unreachable) meet(state, other);
+		({ locals, proven, faultEpoch } = state);
+		unreachable = false;
+	};
+
+	const pop = (): SymVal => {
+		const top = frames[frames.length - 1]!;
+		if (stack.length <= top.stackHeight) {
+			if (unreachable) return UNK;
+			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: stack underflow`);
+		}
+		return stack.pop()!;
+	};
+
+	const popN = (n: number): void => {
+		for (let i = 0; i < n; i++) pop();
+	};
+
+	const push = (v: SymVal): void => {
+		stack.push(v);
+	};
+
+	const allocVaId = (): number => nextVaId++;
+
+	/** Scrub any epoch/translation/condition SymVals held on the operand stack across calls or catch landings. */
+	const scrubStackOnCall = (): void => {
+		chargeWork(stack.length);
+		for (let i = 0; i < stack.length; i++) {
+			const k = stack[i]!.k;
+			if (
+				k === "epoch" ||
+				k === "pb" ||
+				k === "pt_pfn" ||
+				k === "pfn_shl" ||
+				k === "pa" ||
+				k === "pa_const_off" ||
+				k === "cond"
+			) {
+				stack[i] = UNK;
+			}
+		}
+	};
+
+	/** Invalidate all live PBs & in-flight PT lookups (on kernel entry / imported call / catch).
+	 *  Preserves pure integer facts (`vaLt4G`, `maxSize`) which depend only on immutable vaIds. */
+	const invalidateAllHard = (): void => {
+		chargeWork(translated.length);
+		faultEpoch++;
+		proven.pfnNzR.length = 0;
+		proven.pfnNzW.length = 0;
+		proven.pbNz.length = 0;
+		scrubStackOnCall();
+		for (const i of translated) {
+			const ls = locals[i]!;
+			if (isTranslated(ls.val)) locals[i] = { val: UNK, vaId: ls.vaId, ver: ls.ver + 1 };
+		}
+	};
+
+	/** Full conservative state reset at exception catch entry: clears all PBs/PAs/proven facts,
+	 *  optionally preserving `saved_epoch` locals that were ALREADY initialized before entering the catch-target frame
+	 *  AND never overwritten with a non-epoch value inside that frame. */
+	const resetAllConservative = (preserveSavedEpochs?: LocalSlot[], taintedEpochLocals?: Set<number>): void => {
+		chargeWork(nLocals);
+		faultEpoch++;
+		proven = emptyProven();
+		scrubStackOnCall();
+		for (let i = 0; i < nLocals; i++) {
+			const prev = preserveSavedEpochs?.[i];
+			const nextVer = locals[i]!.ver + 1;
+			if (prev && prev.val.k === "saved_epoch" && !taintedEpochLocals?.has(i)) {
+				locals[i] = { val: { k: "saved_epoch", loc: i, locVer: nextVer, tag: prev.val.tag }, vaId: nextVaId++, ver: nextVer };
+			} else {
+				locals[i] = { val: UNK, vaId: nextVaId++, ver: nextVer };
+			}
+		}
+	};
+
+	/** Transition valid PBs to epoch_pending across a non-leaf defined/indirect call. */
+	const markEpochPending = (): void => {
+		chargeWork(translated.length);
+		faultEpoch++;
+		proven.pfnNzR.length = 0;
+		proven.pfnNzW.length = 0;
+		proven.pbNz.length = 0;
+		scrubStackOnCall();
+		for (const i of translated) {
+			const ls = locals[i]!;
+			if (ls.val.k === "pb") {
+				if (ls.val.state === "valid" && ls.val.savedEpochLoc >= 0) {
+					locals[i] = {
+						...ls,
+						ver: ls.ver + 1,
+						val: { ...ls.val, state: "epoch_pending" },
+					};
+				} else if (ls.val.state === "valid") {
+					locals[i] = { val: UNK, vaId: ls.vaId, ver: ls.ver + 1 };
+				}
+			} else if (isTranslated(ls.val)) {
+				locals[i] = { val: UNK, vaId: ls.vaId, ver: ls.ver + 1 };
+			}
+		}
+	};
+
+	/** Find a local currently holding `saved_epoch` (O(1) fast path via `lastSavedEpochLoc`). */
+	const findSavedEpochLocal = (): { loc: number; tag: number } => {
+		if (!hasSavedEpoch) return { loc: -1, tag: 0 };
+		if (lastSavedEpochLoc >= 0) {
+			const lv = locals[lastSavedEpochLoc]?.val;
+			if (lv?.k === "saved_epoch") return { loc: lastSavedEpochLoc, tag: lv.tag };
+		}
+		chargeWork(nLocals);
+		for (let i = nLocals - 1; i >= 0; i--) {
+			const v = locals[i]!.val;
+			if (v.k === "saved_epoch") {
+				lastSavedEpochLoc = i;
+				return { loc: i, tag: v.tag };
+			}
+		}
+		return { loc: -1, tag: 0 };
+	};
+
+	const recordBranchToFrame = (depth: number): void => {
+		if (unreachable) return;
+		const idx = frames.length - 1 - depth;
+		if (idx < 0) throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: invalid branch depth ${depth}`);
+		const target = frames[idx]!;
+		if (target.kind === "loop") {
+			chargeWork(nLocals);
+			// Check if any PB or saved_epoch local that entered the loop has degraded at this backedge!
+			const entry = target.loopEntryLocals!;
+			for (let i = 0; i < nLocals; i++) {
+				const ev = entry[i]!.val;
+				if (ev.k === "pb") {
+					const cv = locals[i]!.val;
+					if (cv.k === "const" && cv.v === 0n) continue;
+					const seVal = ev.savedEpochLoc >= 0 ? locals[ev.savedEpochLoc]!.val : undefined;
+					const seOk = ev.savedEpochLoc < 0 || (seVal?.k === "saved_epoch" && seVal.tag <= (cv.k === "pb" ? cv.pbEpochTag : -1));
+					// What the loop leaves there may say less than what it began with: then it begins with that.
+					const kept = cv.k === "pb" && cv.state === "valid" && cv.savedEpochLoc === ev.savedEpochLoc && seOk ? weakerPb(ev, cv) : UNK;
+					if (kept !== ev) {
+						entry[i] = { val: kept, vaId: nextVaId++, ver: entry[i]!.ver + 1 };
+						target.loopBackedgeDegraded = true;
+					}
+				} else if (ev.k === "saved_epoch") {
+					const cv = locals[i]!.val;
+					if (cv.k !== "saved_epoch") {
+						entry[i] = { val: UNK, vaId: nextVaId++, ver: entry[i]!.ver + 1 };
+						target.loopBackedgeDegraded = true;
+					}
+				} else if (ev.k === "const" && ev.v === 0n) {
+					const cv = locals[i]!.val;
+					if (cv.k === "const" && cv.v === 0n) continue;
+					const cvSeOk =
+						cv.k === "pb" &&
+						cv.state === "valid" &&
+						(cv.savedEpochLoc < 0 ||
+							(locals[cv.savedEpochLoc]!.val.k === "saved_epoch" &&
+								(locals[cv.savedEpochLoc]!.val as { k: "saved_epoch"; tag: number }).tag <= cv.pbEpochTag));
+					if (cv.k === "pb" && cvSeOk) {
+						// Lattice widening: `const 0n <= PB(valid)`. Re-verify loop body with `PB(valid)`.
+						entry[i] = { val: cv, vaId: nextVaId++, ver: entry[i]!.ver + 1 };
+						target.loopBackedgeDegraded = true;
+					} else {
+						entry[i] = { val: UNK, vaId: nextVaId++, ver: entry[i]!.ver + 1 };
+						target.loopBackedgeDegraded = true;
+					}
+				}
+			}
+			return;
+		}
+		// Forward branch to block/if/try/try_table/func end
+		if (target.atEnd) {
+			meet(target.atEnd, { locals, proven, faultEpoch });
+		} else {
+			target.atEnd = snapshot();
+			target.snapshotCount++;
+		}
+	};
+
+	/** Whether an address is what the page table says by now of a page that the program may read, or write. */
+	const checkTranslation = (addr: Extract<SymVal, { k: "pa" | "pa_const_off" }>, isWrite: boolean, label: string): void => {
+		const refuse = (why: string): never => {
+			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: ${why} on ${label}`);
+		};
+		chargeWork(provenSize(proven));
+		if (addr.faultEpoch !== faultEpoch) refuse("stale PA");
+		if (isWrite && !addr.write) refuse("write using read-only pt_read");
+		if (!addr.nonZero && !hasArr(isWrite ? proven.pfnNzW : proven.pfnNzR, addr.vaId)) refuse("unchecked pfn == 0");
+		if (!isBelow4G(addr.vaId)) refuse("unchecked va < 4 GiB");
+	};
+
+	const verifyMem0ScalarOrSimd = (addr: SymVal, isWrite: boolean, size: number, offset: bigint, label: string): void => {
+		if (unreachable) return;
+		// Case 1: Direct translated PA_CANDIDATE (`(pfn << 12) | (va & 0xfff)`)
+		if (addr.k === "pa") {
+			checkTranslation(addr, isWrite, label);
+			if (offset !== 0n) {
+				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: non-zero memarg offset ${offset} on single PA ${label}`);
+			}
+			const maxSize = bytesInPage(addr.vaId);
+			if (maxSize < size) {
+				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unguarded cross-page access (size=${size}, proven=${maxSize}) on ${label}`);
+			}
+			return;
+		}
+		// Case 1b: Static page-base PA with known baked constant in-page offset (`(pfn << 12) | off`)
+		if (addr.k === "pa_const_off") {
+			checkTranslation(addr, isWrite, label);
+			if (offset < 0n || BigInt(addr.off) + offset + BigInt(size) > BigInt(PAGE_SIZE)) {
+				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: static PA offset ${addr.off}+${offset}+${size} exceeds page on ${label}`);
+			}
+			return;
+		}
+		// Case 2: Grouped PB local
+		if (addr.k === "pb") {
+			const curSlot = addr.srcLoc >= 0 ? locals[addr.srcLoc] : undefined;
+			if (
+				!curSlot ||
+				curSlot.ver !== addr.srcVer ||
+				curSlot.val.k !== "pb" ||
+				curSlot.val.state !== "valid" ||
+				addr.state !== "valid"
+			) {
+				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: stale/epoch-pending PB local ${addr.srcLoc} on ${label}`);
+			}
+			chargeWork(proven.pbNz.length);
+			if (!hasArr(proven.pbNz, addr.srcLoc)) {
+				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unchecked PB == 0 on local ${addr.srcLoc} for ${label}`);
+			}
+			if (isWrite && !addr.write) {
+				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: write through read-only PB local ${addr.srcLoc} on ${label}`);
+			}
+			if (offset < 0n || offset + BigInt(size) > BigInt(addr.span)) {
+				throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: PB offset ${offset}+${size} exceeds span ${addr.span} on ${label}`);
+			}
+			return;
+		}
+		throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unverified memory 0 ${label} (addr kind=${addr.k})`);
+	};
+
+	const verifyMem0Atomic = (addr: SymVal, isWrite: boolean, offset: bigint, sub: number): void => {
+		if (unreachable) return;
+		const label = `atomic 0xfe ${sub}`;
+		if (offset !== 0n) throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: ${label} has non-zero offset ${offset}`);
+		if (addr.k !== "pa") throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unverified memory 0 ${label} (addr kind=${addr.k})`);
+		checkTranslation(addr, isWrite, label);
+	};
+
+	const verifyChunkPa = (pa: SymVal, isWrite: boolean, chunk: SymVal, label: string): void => {
+		if (unreachable) return;
+		if (pa.k !== "pa") throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unverified PA on ${label}`);
+		checkTranslation(pa, isWrite, label);
+		if (chunk.k !== "chunk_bound" || !chunk.vaIds.includes(pa.vaId)) {
+			throw new MmuVerifyError(`fn ${funcIdx} @${r.pos}: unverified single-page chunk bound on ${label}`);
+		}
+	};
+
+	/** Whether a chunk is more than something else is: it may be made that then, which is a chunk of its page too. */
+	const isChunkLarger = (chunk: SymVal, other: SymVal): SymVal => {
+		chargeWork(nLocals * 2);
+		const lhsLoc = findLocalWithVal(locals, chunk);
+		const rhsLoc = findLocalWithVal(locals, other);
+		if (lhsLoc < 0 || rhsLoc < 0) return UNK;
+		return {
+			k: "cond",
+			factsOnZero: [],
+			factsOnNonZero: [{ f: "chunk_min", lhsLoc, lhsVer: locals[lhsLoc]!.ver, rhsLoc, rhsVer: locals[rhsLoc]!.ver }],
+		};
+	};
+
+	/** The end of an `if` without an `else`. */
+	const joinImplicitElse = (top: CtrlFrame, atElse: State): void => {
+		// Special-case `if (other < chunk) chunk = other` / `if (chunk > other) chunk = other`:
+		// On BOTH branches, the resulting `chunk` is <= min(orig_chunk, other), so it preserves
+		// BOTH `orig_chunk`'s bounds AND `other`'s bounds!
+		if (
+			!unreachable &&
+			top.ifClampLocal !== undefined &&
+			top.ifClampValid === true &&
+			top.ifClampLhsVer !== undefined &&
+			locals[top.ifClampLocal]!.ver === top.ifClampLhsVer + 1
+		) {
+			const origL = atElse.locals[top.ifClampLocal]!;
+			const curL = locals[top.ifClampLocal]!;
+			if (origL.val.k === "chunk_bound") {
+				const either = (a: number[], b: number[] = []): number[] => [...new Set([...a, ...b])].slice(0, MAX_CHUNK_ADDRESSES);
+				const combined: SymVal = {
+					k: "chunk_bound",
+					vaIds: either(origL.val.vaIds, top.ifClampExtra?.vaIds),
+					backVaIds: either(origL.val.backVaIds, top.ifClampExtra?.backVaIds),
+				};
+				locals[top.ifClampLocal] = { ...curL, val: combined };
+				atElse.locals[top.ifClampLocal] = { ...origL, val: combined };
+			}
+		}
+		// `if (p == 0 || va >= 4G) { p = f_fault_wrap(va) }`: only the branch faulted, which makes translations from
+		// before useless. But `p` is one from after that there, and was proven to be one where there was no fault.
+		const fresh = unreachable || faultEpoch === atElse.faultEpoch ? [] : translated.filter((i) => {
+			const here = locals[i]!.val, there = atElse.locals[i]!.val;
+			return here.k === "pt_pfn" && there.k === "pt_pfn" && here.vaId === there.vaId && here.write === there.write &&
+				isFresh(here, { locals, proven, faultEpoch }) && isFresh(there, atElse);
+		});
+		join(atElse);
+		for (const i of fresh) {
+			const { val, vaId, ver } = locals[i]!;
+			if (val.k === "pt_pfn") locals[i] = { val: { ...val, nonZero: true, faultEpoch }, vaId, ver };
+		}
+	};
+
+	// Main instruction loop
+	while (frames.length > 0) {
+		chargeWork(1);
+		if (r.atEnd()) throw new MmuVerifyError(`fn ${funcIdx}: unexpected EOF inside function body`);
+		const opPos = r.pos;
+		const c = r.byte();
+
+		switch (c) {
+			case 0x00: // unreachable
+				unreachable = true;
+				break;
+			case 0x01: // nop
+				break;
+			case 0x02: { // block
+				const ar = readBlockArity(r, ctx.types);
+				popN(ar.params);
+				const sh = stack.length;
+				for (let i = 0; i < ar.params; i++) push(UNK);
+				const entrySavedEpochs = savedEpochsToRestore();
+				frames.push({
+					kind: "block",
+					stackHeight: sh,
+					paramCount: ar.params,
+					resultCount: ar.results,
+					entrySavedEpochs,
+					snapshotCount: entrySavedEpochs ? 1 : 0,
+				});
+				break;
+			}
+			case 0x03: { // loop
+				const ar = readBlockArity(r, ctx.types);
+				popN(ar.params);
+				// Scrub any pre-loop version-stamped cond/PB/PA/epoch carried on the operand stack across the loop.
+				scrubStackOnCall();
+				chargeWork(nLocals);
+				const sh = stack.length;
+				for (let i = 0; i < ar.params; i++) push(UNK);
+				const loopStartPos = r.pos;
+				const widened = loopWidenedEntry.get(loopStartPos);
+				// Conservative loop entry: clear local path-dependent `proven` facts, bump `ver` on EVERY local
+				// (so no pre-loop version-stamped cond can apply after a loop backedge mutates/zeroes a local!),
+				// and join with any previously-widened state for this loop header so nested loops never re-degrade exponentially.
+				proven = emptyProven();
+				for (let i = 0; i < nLocals; i++) {
+					const cur = locals[i]!;
+					let lv = cur.val;
+					let vaId = cur.vaId;
+					const nextVer = cur.ver + 1;
+					if (lv.k !== "pb" && lv.k !== "saved_epoch" && !(lv.k === "const" && lv.v === 0n)) {
+						lv = UNK;
+						vaId = nextVaId++;
+					}
+					if (widened) {
+						lv = mergeLocalVal(lv, widened[i]!.val, vaId, widened[i]!.vaId);
+						if (lv.k !== "pb" && lv.k !== "saved_epoch" && !(lv.k === "const" && lv.v === 0n)) {
+							lv = UNK;
+						}
+						vaId = nextVaId++;
+					}
+					locals[i] = { val: lv, vaId, ver: nextVer };
+				}
+				frames.push({
+					kind: "loop",
+					stackHeight: sh,
+					paramCount: ar.params,
+					resultCount: ar.results,
+					loopStartPos,
+					loopEntryLocals: allocSnapshot(locals),
+					loopBackedgeDegraded: false,
+					snapshotCount: 1,
+				});
+				break;
+			}
+			case 0x04: { // if
+				const cond = pop();
+				const ar = readBlockArity(r, ctx.types);
+				popN(ar.params);
+				const sh = stack.length;
+				for (let i = 0; i < ar.params; i++) push(UNK);
+				const atElse = snapshot();
+				const entrySavedEpochs = savedEpochsToRestore();
+				const frame: CtrlFrame = {
+					kind: "if",
+					stackHeight: sh,
+					paramCount: ar.params,
+					resultCount: ar.results,
+					atElse: unreachable ? undefined : atElse,
+					hasElse: false,
+					entrySavedEpochs,
+					snapshotCount: entrySavedEpochs ? 2 : 1,
+				};
+				if (!unreachable) {
+					if (cond.k === "const") {
+						if (cond.v === 0n) unreachable = true;
+						else frame.atElse = undefined;
+					} else if (cond.k === "cond") {
+						for (const f of cond.factsOnNonZero) {
+							if (f.f === "epoch_eq") chargeWork(translated.length);
+							applyFact(proven, f, locals, translated);
+							if (
+								f.f === "chunk_min" &&
+								f.lhsLoc >= 0 &&
+								f.rhsLoc >= 0 &&
+								locals[f.lhsLoc]?.ver === f.lhsVer &&
+								locals[f.rhsLoc]?.ver === f.rhsVer
+							) {
+								const lhs = locals[f.lhsLoc]?.val;
+								const rhs = locals[f.rhsLoc]?.val;
+								if (lhs?.k === "chunk_bound") {
+									frame.ifClampLocal = f.lhsLoc;
+									frame.ifClampRhsLocal = f.rhsLoc;
+									frame.ifClampRhsVaId = locals[f.rhsLoc]!.vaId;
+									frame.ifClampRhsVer = locals[f.rhsLoc]!.ver;
+									frame.ifClampLhsVer = locals[f.lhsLoc]!.ver;
+									frame.ifClampValid = false;
+									const extraVa = rhs?.k === "chunk_bound" ? rhs.vaIds : [];
+									const extraBack = rhs?.k === "chunk_bound" ? rhs.backVaIds : [];
+									frame.ifClampExtra = { vaIds: extraVa, backVaIds: extraBack };
+								}
+							}
+						}
+						for (const f of cond.factsOnZero) {
+							if (f.f === "epoch_eq") chargeWork(translated.length);
+							applyFact(atElse.proven, f, atElse.locals, translated);
+						}
+					}
+				}
+				frames.push(frame);
+				break;
+			}
+			case 0x05: { // else
+				const top = frames[frames.length - 1]!;
+				if (top.kind !== "if" || top.hasElse) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: unexpected else`);
+				top.hasElse = true;
+				if (!unreachable) top.atThenEnd = { locals, proven, faultEpoch };
+				stack.length = top.stackHeight;
+				for (let i = 0; i < top.paramCount; i++) push(UNK);
+				unreachable = !top.atElse;
+				// What cannot be reached changes the locals too, but not those of the first branch.
+				({ locals, proven, faultEpoch } = top.atElse ?? { locals: cloneLocals(locals), proven: cloneProven(proven), faultEpoch });
+				break;
+			}
+			case 0x06: { // try (legacy EH)
+				const ar = readBlockArity(r, ctx.types);
+				popN(ar.params);
+				const sh = stack.length;
+				for (let i = 0; i < ar.params; i++) push(UNK);
+				const entrySavedEpochs = savedEpochsToRestore();
+				frames.push({
+					kind: "try",
+					stackHeight: sh,
+					paramCount: ar.params,
+					resultCount: ar.results,
+					entrySavedEpochs,
+					snapshotCount: entrySavedEpochs ? 1 : 0,
+				});
+				break;
+			}
+			case 0x1f: { // try_table (standard EH)
+				const ar = readBlockArity(r, ctx.types);
+				const nc = r.uleb32();
+				for (let i = 0; i < nc; i++) {
+					if (r.byte() < 2) r.uleb32(); // tag
+					const depth = r.uleb32();
+					const tidx = frames.length - 1 - depth;
+					if (tidx < 0) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid try_table catch depth ${depth}`);
+					const tfr = frames[tidx]!;
+					tfr.isCatchTarget = true;
+					if (tfr.kind === "loop") {
+						chargeWork(nLocals);
+						// Exception branching back to a loop header invalidates all loop entry state
+						// (preserving only untainted `saved_epoch` locals never overwritten with a non-epoch value).
+						for (let j = 0; j < nLocals; j++) {
+							const lv = tfr.loopEntryLocals![j]!.val;
+							if (lv.k !== "unk" && (lv.k !== "saved_epoch" || tfr.taintedEpochLocals?.has(j))) {
+								tfr.loopEntryLocals![j] = { val: UNK, vaId: nextVaId++, ver: tfr.loopEntryLocals![j]!.ver + 1 };
+								tfr.loopBackedgeDegraded = true;
+							}
+						}
+					}
+				}
+				popN(ar.params);
+				const sh = stack.length;
+				for (let i = 0; i < ar.params; i++) push(UNK);
+				const entrySavedEpochs = savedEpochsToRestore();
+				frames.push({
+					kind: "try_table",
+					stackHeight: sh,
+					paramCount: ar.params,
+					resultCount: ar.results,
+					entrySavedEpochs,
+					snapshotCount: entrySavedEpochs ? 1 : 0,
+				});
+				break;
+			}
+			case 0x07: { // catch
+				r.uleb32(); // tag
+				const top = frames[frames.length - 1]!;
+				if (top.kind !== "try") throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: catch outside try`);
+				if (!unreachable) recordBranchToFrame(0);
+				stack.length = top.stackHeight;
+				resetAllConservative(top.entrySavedEpochs, top.taintedEpochLocals);
+				unreachable = false;
+				break;
+			}
+			case 0x19: { // catch_all
+				const top = frames[frames.length - 1]!;
+				if (top.kind !== "try") throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: catch_all outside try`);
+				if (!unreachable) recordBranchToFrame(0);
+				stack.length = top.stackHeight;
+				resetAllConservative(top.entrySavedEpochs, top.taintedEpochLocals);
+				unreachable = false;
+				break;
+			}
+			case 0x08: // throw
+				r.uleb32();
+				unreachable = true;
+				break;
+			case 0x09: // rethrow
+				r.uleb32();
+				unreachable = true;
+				break;
+			case 0x0a: // throw_ref
+				pop();
+				unreachable = true;
+				break;
+			case 0x0b:
+			case 0x18: { // end / delegate
+				if (c === 0x18) r.uleb32();
+				const top = frames.pop()!;
+				if (frames.length === 0) {
+					// End of function!
+					if (!r.atEnd()) throw new MmuVerifyError(`fn ${funcIdx}: trailing bytes after function end`);
+					break;
+				}
+				// Handle loop fixpoint if any PB/saved_epoch/const-0 degraded on a backedge (or loop catch)!
+				if (top.kind === "loop" && top.loopBackedgeDegraded) {
+					// Memoize widened loop header state so enclosing loop restarts never re-degrade inner loops.
+					if (loopWidenedEntry.has(top.loopStartPos!)) {
+						chargeWork(nLocals);
+						loopWidenedEntry.set(top.loopStartPos!, cloneLocals(top.loopEntryLocals!));
+					} else {
+						loopWidenedEntry.set(top.loopStartPos!, allocSnapshot(top.loopEntryLocals!));
+					}
+					chargeWork(nLocals * 2);
+					r.pos = top.loopStartPos!;
+					stack.length = top.stackHeight;
+					for (let i = 0; i < top.paramCount; i++) push(UNK);
+					for (let i = 0; i < nLocals; i++) {
+						const le = top.loopEntryLocals![i]!;
+						locals[i] = { val: le.val, vaId: le.vaId, ver: Math.max(locals[i]!.ver, le.ver) + 1 };
+					}
+					proven = emptyProven();
+					faultEpoch++;
+					unreachable = false;
+					// Release the snapshot at its end before restarting the loop; loopEntryLocals replaces itself (net 1).
+					liveSnapshotSlots -= (top.snapshotCount - 1) * nLocals;
+					frames.push({
+						...top,
+						loopEntryLocals: cloneLocals(locals),
+						loopBackedgeDegraded: false,
+						atEnd: undefined,
+						snapshotCount: 1,
+					});
+					break;
+				}
+				liveSnapshotSlots -= top.snapshotCount * nLocals;
+
+				// Always push UNK for block/if/loop/try/try_table results so branch-carried values can never forge `const`/`pa`.
+				stack.length = top.stackHeight;
+				for (let i = 0; i < top.resultCount; i++) push(UNK);
+
+				if (top.isCatchTarget) {
+					// Exception can land directly at this block's `end` even if normal fallthrough is unreachable!
+					resetAllConservative(top.entrySavedEpochs, top.taintedEpochLocals);
+					unreachable = false;
+					break;
+				}
+				if (top.kind === "if" && !top.hasElse && top.atElse) joinImplicitElse(top, top.atElse);
+				if (top.atThenEnd) join(top.atThenEnd);
+				if (top.atEnd) join(top.atEnd);
+				break;
+			}
+			case 0x0c: { // br
+				const depth = r.uleb32();
+				recordBranchToFrame(depth);
+				unreachable = true;
+				break;
+			}
+			case 0x0d: { // br_if
+				const depth = r.uleb32();
+				const cond = pop();
+				if (!unreachable) {
+					// On branch-taken (cond != 0), record branch; on fallthrough (cond == 0), apply factsOnZero!
+					recordBranchToFrame(depth);
+					if (cond.k === "cond") {
+						for (const f of cond.factsOnZero) {
+							if (f.f === "epoch_eq") chargeWork(translated.length);
+							applyFact(proven, f, locals, translated);
+						}
+					}
+				}
+				break;
+			}
+			case 0x0e: { // br_table
+				const n = r.uleb32();
+				pop();
+				for (let i = 0; i <= n; i++) {
+					const depth = r.uleb32();
+					recordBranchToFrame(depth);
+				}
+				unreachable = true;
+				break;
+			}
+			case 0x0f: // return
+				unreachable = true;
+				break;
+			case 0x10: { // call
+				const fidx = r.uleb32();
+				const tidx = fidx < ctx.nImpFuncs ? ctx.impFuncTypes[fidx]! : ctx.defFuncTypes[fidx - ctx.nImpFuncs]!;
+				const cft = ctx.types[tidx]!;
+				const args: SymVal[] = new Array(cft.params.length);
+				for (let i = cft.params.length - 1; i >= 0; i--) args[i] = pop();
+
+				if (fidx < ctx.nImpFuncs) {
+					// Imported kernel/host function!
+					invalidateAllHard();
+					if (fidx === ctx.fFault && args.length === 2) {
+						const vaArg = args[0]!;
+						const wArg = args[1]!;
+						const vaId = extractVaId(vaArg) ?? nextVaId++;
+						const write = wArg.k === "const" && wArg.v !== 0n;
+						addUniq(proven.vaLt4G, vaId);
+						push({ k: "pt_pfn", vaId, write, nonZero: true, faultEpoch });
+					} else {
+						for (let i = 0; i < cft.results.length; i++) push(UNK);
+					}
+				} else if (ctx.faultWrappers.has(fidx)) {
+					// Verified fault wrapper: calls env.kw_uk_mmu_fault(va, write), bumps gMmuEpoch, returns non-zero PFN!
+					const vaArg = args[0]!;
+					const wArg = args[1]!;
+					const vaId = extractVaId(vaArg) ?? nextVaId++;
+					const write = wArg.k === "const" && wArg.v !== 0n;
+					invalidateAllHard();
+					addUniq(proven.vaLt4G, vaId);
+					push({ k: "pt_pfn", vaId, write, nonZero: true, faultEpoch });
+				} else if (ctx.xlateHelpers.has(fidx)) {
+					// Verified single-page translation helper (`f_xlate_r` / `f_xlate_w`):
+					// may fault into kernel (so markEpochPending!), returns a fresh verified 1-byte PA!
+					const isWrite = ctx.xlateHelpers.get(fidx)!;
+					markEpochPending();
+					const vaId = nextVaId++;
+					addUniq(proven.vaLt4G, vaId);
+					push({ k: "pa", vaId, write: isWrite, nonZero: true, faultEpoch });
+				} else if (ctx.leafNoKernel[fidx - ctx.nImpFuncs]) {
+					// Pure leaf (no imports, no indirect calls, no mem0): keeps all PBs & proven state intact!
+					for (let i = 0; i < cft.results.length; i++) push(UNK);
+				} else {
+					// Non-leaf defined function: transition valid PBs to epoch_pending!
+					markEpochPending();
+					for (let i = 0; i < cft.results.length; i++) push(UNK);
+				}
+				break;
+			}
+			case 0x11: { // call_indirect
+				const cft = ctx.types[r.uleb32()]!;
+				r.uleb32(); // table
+				pop(); // index
+				popN(cft.params.length);
+				markEpochPending();
+				for (let i = 0; i < cft.results.length; i++) push(UNK);
+				break;
+			}
+			case 0x12: // return_call
+				r.uleb32();
+				unreachable = true;
+				break;
+			case 0x13: // return_call_indirect
+				r.uleb32(); // type
+				r.uleb32(); // table
+				unreachable = true;
+				break;
+			case 0x1a: // drop
+				pop();
+				break;
+			case 0x1b:
+			case 0x1c: { // select / select t*
+				if (c === 0x1c) {
+					const nt = r.uleb32();
+					r.take(nt);
+				}
+				const cond = pop();
+				const v2 = pop(); // chosen when cond == 0
+				const v1 = pop(); // chosen when cond != 0
+				// Recognize emitGroupInit: select(0i64, pa | pa_const_off | pfn_shl, bad_cond)
+				const candInfo: { vaId: number; write: boolean; nonZero: boolean; fixedOff: number | null } | undefined =
+					(v2.k === "pa" && v2.faultEpoch === faultEpoch)
+						? { vaId: v2.vaId, write: v2.write, nonZero: v2.nonZero, fixedOff: null }
+						: (v2.k === "pa_const_off" && v2.faultEpoch === faultEpoch)
+							? { vaId: v2.vaId, write: v2.write, nonZero: v2.nonZero, fixedOff: v2.off }
+							: (v2.k === "pfn_shl" && v2.faultEpoch === faultEpoch && constantAddresses.get(v2.vaId) === 0)
+								? { vaId: v2.vaId, write: v2.write, nonZero: v2.nonZero, fixedOff: 0 }
+								: undefined;
+				if (v1.k === "const" && v1.v === 0n && candInfo && cond.k === "cond") {
+					chargeWork(provenSize(proven) + cond.factsOnZero.length);
+					// Check what `cond == 0` proves about `candInfo.vaId`!
+					let pfnOk = candInfo.nonZero;
+					let lt4g = isBelow4G(candInfo.vaId);
+					let maxSz = candInfo.fixedOff !== null
+						? (PAGE_SIZE - candInfo.fixedOff)
+						: bytesInPage(candInfo.vaId);
+					for (const f of cond.factsOnZero) {
+						if (f.f === "pfn_nz" && f.vaId === candInfo.vaId && (!candInfo.write || f.write)) pfnOk = true;
+						if (f.f === "va_lt4g" && f.vaId === candInfo.vaId) lt4g = true;
+						if (f.f === "max_size" && f.vaId === candInfo.vaId && candInfo.fixedOff === null && f.maxSize > maxSz) maxSz = f.maxSize;
+					}
+					if (pfnOk && lt4g && maxSz >= 1) {
+						const span = Math.min(maxSz, PAGE_SIZE);
+						const se = findSavedEpochLocal();
+						push({
+							k: "pb",
+							write: candInfo.write,
+							span,
+							srcLoc: -1,
+							srcVer: -1,
+							state: "valid",
+							savedEpochLoc: se.loc,
+							pbEpochTag: se.tag,
+						});
+						break;
+					}
+				}
+				push(UNK);
+				break;
+			}
+			case 0x20: { // local.get
+				const idx = r.uleb32();
+				if (idx >= nLocals) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid local.get ${idx}`);
+				const ls = locals[idx]!;
+				if (ls.val.k === "pb") {
+					push({ ...ls.val, srcLoc: idx, srcVer: ls.ver });
+				} else if (ls.val.k === "saved_epoch") {
+					push({ ...ls.val, loc: idx, locVer: ls.ver });
+				} else if (ls.val.k === "unk") {
+					push({ k: "va_sum", vaId: ls.vaId, baseId: ls.vaId });
+				} else if (ls.val.k === "const") {
+					push({ k: "const", v: ls.val.v, vaId: ls.vaId });
+				} else {
+					push(ls.val);
+				}
+				break;
+			}
+			case 0x21:
+			case 0x22: { // local.set / local.tee
+				const idx = r.uleb32();
+				if (idx >= nLocals) throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: invalid local.set/tee ${idx}`);
+				const v = pop();
+				// If a non-epoch value is written to a local that held `saved_epoch` at any enclosing frame entry
+				// (block/if/try/try_table OR loop), mark that local tainted so catch-target recovery (including
+				// try_table catches targeting a loop header) can never restore `saved_epoch` for it!
+				if (catches && hasSavedEpoch && v.k !== "epoch") {
+					chargeWork(frames.length);
+					for (let fi = 0; fi < frames.length; fi++) {
+						const fr = frames[fi]!;
+						if (fr.entrySavedEpochs && fr.entrySavedEpochs[idx]?.val.k === "saved_epoch") {
+							if (!fr.taintedEpochLocals) fr.taintedEpochLocals = new Set();
+							fr.taintedEpochLocals.add(idx);
+						}
+						if (fr.kind === "loop" && fr.loopEntryLocals![idx]!.val.k === "saved_epoch") {
+							if (!fr.taintedEpochLocals) fr.taintedEpochLocals = new Set();
+							fr.taintedEpochLocals.add(idx);
+							if (fr.isCatchTarget) {
+								fr.loopEntryLocals![idx] = { val: UNK, vaId: nextVaId++, ver: fr.loopEntryLocals![idx]!.ver + 1 };
+								fr.loopBackedgeDegraded = true;
+							}
+						}
+					}
+				}
+				const topFrame = frames[frames.length - 1]!;
+				if (topFrame.kind === "if" && !topFrame.hasElse && topFrame.ifClampLocal !== undefined) {
+					if (idx === topFrame.ifClampLocal) {
+						const rhsLoc = topFrame.ifClampRhsLocal!;
+						const matchesRhs =
+							rhsLoc >= 0 &&
+							locals[rhsLoc]!.ver === topFrame.ifClampRhsVer &&
+							locals[idx]!.ver === topFrame.ifClampLhsVer &&
+							(extractVaId(v) === topFrame.ifClampRhsVaId || v === locals[rhsLoc]!.val);
+						topFrame.ifClampValid = matchesRhs;
+					} else if (idx === topFrame.ifClampRhsLocal) {
+						topFrame.ifClampValid = false;
+					}
+				}
+				const newVaId = v.k === "const" && localTypes[idx] === VAL_I64 && isStaticAddress(v.v) && !constantAddresses.has(v.vaId ?? -1)
+					? allocConstantAddress(v.v)
+					: extractVaId(v) ?? nextVaId++;
+				const nextVer = locals[idx]!.ver + 1;
+				chargeWork(proven.pbNz.length);
+				delArr(proven.pbNz, idx);
+				let stored: SymVal = v;
+				if (v.k === "epoch") {
+					hasSavedEpoch = true;
+					lastSavedEpochLoc = idx;
+					chargeWork(translated.length);
+					const newTag = epochTag++;
+					stored = { k: "saved_epoch", loc: idx, locVer: nextVer, tag: newTag };
+					// Any PB already `valid` right now (never `epoch_pending`!) was validated with
+					// zero intervening faults, so its epoch equals `newTag`.
+					for (const j of translated) {
+						const ls = locals[j]!;
+						if (ls.val.k === "pb" && ls.val.state === "valid" && ls.val.savedEpochLoc === idx) {
+							locals[j] = { ...ls, val: { ...ls.val, pbEpochTag: newTag } };
+						}
+					}
+				} else if (v.k === "pb") {
+					stored = { ...v, srcLoc: idx, srcVer: nextVer };
+				} else if (v.k === "const") {
+					stored = { k: "const", v: v.v, vaId: newVaId };
+				} else if (v.k === "saved_epoch") {
+					stored = { k: "saved_epoch", loc: idx, locVer: nextVer, tag: v.tag };
+				} else if (
+					v.k !== "va_sum" &&
+					v.k !== "va32" &&
+					!(v.k === "va_off" && localTypes[idx] === VAL_I32) &&
+					v.k !== "pt_pfn" &&
+					v.k !== "chunk_bound"
+				) {
+					// Normalize stack-only intermediates (va_or_base, va_minus1, i64 va_off, etc.) to UNK
+					// so subsequent `local.get` yields a clean `va_sum` with `vaId = newVaId`.
+					stored = UNK;
+				}
+				if (isTranslated(stored)) setTranslated(idx);
+				locals[idx] = { val: stored, vaId: newVaId, ver: nextVer };
+				if (c === 0x22) {
+					if (stored.k === "pb") push({ ...stored, srcLoc: idx, srcVer: nextVer });
+					else if (stored.k === "saved_epoch") push({ ...stored, loc: idx, locVer: nextVer });
+					else if (stored.k === "unk") push({ k: "va_sum", vaId: newVaId, baseId: newVaId });
+					else push(stored);
+				}
+				break;
+			}
+			case 0x23: { // global.get
+				if (r.uleb32() === ctx.gMmuEpoch) {
+					push({ k: "epoch" });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x24: // global.set
+				r.uleb32();
+				pop();
+				break;
+			case 0x25: // table.get
+				r.uleb32();
+				pop();
+				push(UNK);
+				break;
+			case 0x26: // table.set
+				r.uleb32();
+				popN(2);
+				break;
+			case 0x41: // i32.const
+				push(makeConst(r.sleb32()));
+				break;
+			case 0x42: // i64.const
+				push(makeConst64(r.sleb64()));
+				break;
+			case 0x43: r.take(4); push(UNK); break;
+			case 0x44: r.take(8); push(UNK); break;
+			case 0xd0: r.byte(); push(UNK); break; // ref.null
+			case 0xd1: pop(); push(UNK); break; // ref.is_null
+			case 0xd2: r.uleb32(); push(UNK); break; // ref.func
+			// ---- Comparisons & condition combinators ----
+			case 0x45: { // i32.eqz
+				const a = pop();
+				if (a.k === "const") {
+					push({ k: "const", v: a.v === 0n ? 1n : 0n });
+				} else if (a.k === "pt_pfn") {
+					push({ k: "cond", factsOnZero: [{ f: "pfn_nz", vaId: a.vaId, write: a.write }], factsOnNonZero: [] });
+				} else if (a.k === "cond") {
+					push({ k: "cond", factsOnZero: a.factsOnNonZero, factsOnNonZero: a.factsOnZero });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x50: { // i64.eqz
+				const a = pop();
+				if (a.k === "const") {
+					push({ k: "const", v: a.v === 0n ? 1n : 0n });
+				} else if (a.k === "pb" && a.srcLoc >= 0 && locals[a.srcLoc]?.ver === a.srcVer) {
+					push({
+						k: "cond",
+						factsOnZero: [{ f: "pb_nz", loc: a.srcLoc, ver: a.srcVer }],
+						factsOnNonZero: [{ f: "pb_zero", loc: a.srcLoc, ver: a.srcVer }],
+					});
+				} else if (a.k === "va_hi") {
+					push({ k: "cond", factsOnZero: [], factsOnNonZero: [{ f: "va_lt4g", vaId: a.vaId }] });
+				} else if (a.k === "va_hi_sum") {
+					push({ k: "cond", factsOnZero: [], factsOnNonZero: [{ f: "va_lt4g", vaId: a.vaId }] });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x52: { // i64.ne
+				const b = pop();
+				const a = pop();
+				if (a.k === "epoch" && b.k === "saved_epoch" && b.loc >= 0 && locals[b.loc]?.ver === b.locVer) {
+					push({ k: "cond", factsOnZero: [{ f: "epoch_eq", savedLoc: b.loc, savedVer: b.locVer, savedTag: b.tag }], factsOnNonZero: [] });
+					break;
+				}
+				push(UNK);
+				break;
+			}
+			case 0x4b: { // i32.gt_u: a > b
+				const b = pop();
+				const a = pop();
+				if (a.k === "va_off" && b.k === "const" && b.v >= 0n && b.v < BigInt(PAGE_SIZE)) {
+					// !(off > K) => off <= K => maxSize = 4096 - K
+					const maxSize = PAGE_SIZE - Number(b.v);
+					push({ k: "cond", factsOnZero: [{ f: "max_size", vaId: a.vaId, maxSize }], factsOnNonZero: [] });
+				} else if (a.k === "chunk_bound") {
+					push(isChunkLarger(a, b));
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x4d: { // i32.le_u: a <= b
+				const b = pop();
+				const a = pop();
+				if (a.k === "va_off" && b.k === "const" && b.v >= 0n && b.v < BigInt(PAGE_SIZE)) {
+					const maxSize = PAGE_SIZE - Number(b.v);
+					push({ k: "cond", factsOnZero: [], factsOnNonZero: [{ f: "max_size", vaId: a.vaId, maxSize }] });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x54: { // i64.lt_u: a < b
+				const b = pop();
+				const a = pop();
+				push(b.k === "chunk_bound" ? isChunkLarger(b, a) : UNK);
+				break;
+			}
+			case 0x56: { // i64.gt_u: a > b
+				const b = pop();
+				const a = pop();
+				push(a.k === "chunk_bound" ? isChunkLarger(a, b) : UNK);
+				break;
+			}
+			// ---- Integer ALU tracked for MMU address arithmetic ----
+			case 0x6a: { // i32.add
+				const b = pop();
+				const a = pop();
+				if (a.k === "va_off" && b.k === "const" && b.v > 0n && b.v < BigInt(PAGE_SIZE)) {
+					push({ k: "off_plus", vaId: a.vaId, addend: Number(b.v) });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x6b: { // i32.sub
+				const b = pop();
+				const a = pop();
+				if (a.k === "const" && a.v === BigInt(PAGE_SIZE) && b.k === "va_off") {
+					push({ k: "chunk_bound", vaIds: [b.vaId], backVaIds: [] });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x71: { // i32.and
+				const b = pop();
+				const a = pop();
+				if (a.k === "va32" && b.k === "const" && (b.v & 0xffff_ffffn) === BigInt(PAGE_MASK)) {
+					push({ k: "va_off", vaId: a.vaId });
+				} else if (a.k === "cond" && b.k === "cond") {
+					chargeWork(a.factsOnNonZero.length + b.factsOnNonZero.length);
+					push({
+						k: "cond",
+						factsOnZero: [],
+						factsOnNonZero: [...a.factsOnNonZero, ...b.factsOnNonZero],
+					});
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x72: { // i32.or
+				const b = pop();
+				const a = pop();
+				const zA = factsWhenZero(a);
+				const zB = factsWhenZero(b);
+				if (zA.length || zB.length) {
+					chargeWork(zA.length + zB.length);
+					push({ k: "cond", factsOnZero: [...zA, ...zB], factsOnNonZero: [] });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x74: { // i32.shl
+				const b = pop();
+				const a = pop();
+				if (a.k === "vpn_shift" && b.k === "const" && b.v === 2n) {
+					push({ k: "vpn_off", vaId: a.vaId });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x76: { // i32.shr_u
+				const b = pop();
+				const a = pop();
+				if (a.k === "va32" && b.k === "const" && b.v === 12n) {
+					push({ k: "vpn_shift", vaId: a.vaId });
+				} else if (a.k === "off_plus" && b.k === "const" && b.v === 12n) {
+					// ((off + addend) >> 12) == 0  <=>  off + addend < 4096  <=>  off + (addend + 1) <= 4096!
+					push({ k: "cond", factsOnZero: [{ f: "max_size", vaId: a.vaId, maxSize: a.addend + 1 }], factsOnNonZero: [] });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x7c: { // i64.add
+				const b = pop();
+				const a = pop();
+				if (a.k === "const" && a.vaId === undefined && b.k === "const") {
+					push({ k: "const", v: BigInt.asIntN(64, a.v + b.v) });
+				} else if (a.k === "va_minus1_off" && b.k === "const" && b.v === 1n) {
+					// ((va - 1) & 0xfff) + 1 => back-chunk bound for va!
+					push({ k: "chunk_bound", vaIds: [], backVaIds: [a.vaId] });
+				} else if (b.k === "const" && b.v > 0n && b.v < 0x1_0000_0000n) {
+					const aId = extractVaId(a);
+					if (aId !== undefined) push({ k: "va_sum", vaId: nextVaId++, baseId: aId });
+					else push(UNK);
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x7d: { // i64.sub
+				const b = pop();
+				const a = pop();
+				const aId = extractVaId(a);
+				if (a.k === "const" && a.v === BigInt(PAGE_SIZE) && b.k === "va_off") {
+					push({ k: "chunk_bound", vaIds: [b.vaId], backVaIds: [] });
+				} else if (aId !== undefined && b.k === "const" && b.v === 1n) {
+					push({ k: "va_minus1", vaId: aId });
+				} else if (aId !== undefined && b.k === "chunk_bound" && b.backVaIds.includes(aId)) {
+					// tmp_va = va_end - chunk where chunk <= ((va_end - 1) & 0xfff) + 1!
+					const newId = nextVaId++;
+					if (b.vaIds.length < MAX_CHUNK_ADDRESSES) b.vaIds.push(newId);
+					push({ k: "va_sum", vaId: newId, baseId: newId });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x83: { // i64.and
+				const b = pop();
+				const a = pop();
+				const aId = extractVaId(a);
+				if (aId !== undefined && b.k === "const" && b.v === BigInt(PAGE_MASK)) {
+					push({ k: "va_off", vaId: aId });
+				} else if (a.k === "va_minus1" && b.k === "const" && b.v === BigInt(PAGE_MASK)) {
+					push({ k: "va_minus1_off", vaId: a.vaId });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x84: { // i64.or
+				const b = pop();
+				const a = pop();
+				if (a.k === "pfn_shl" && b.k === "va_off" && a.vaId === b.vaId) {
+					push({ k: "pa", vaId: a.vaId, write: a.write, nonZero: a.nonZero, faultEpoch: a.faultEpoch });
+				} else if (a.k === "pfn_shl" && b.k === "const" && b.v >= 0n && b.v < BigInt(PAGE_SIZE)) {
+					// Static same-page PB init: (u64(pfn) << 12) | page_off
+					push({ k: "pa_const_off", vaId: a.vaId, write: a.write, nonZero: a.nonZero, off: Number(b.v), faultEpoch: a.faultEpoch });
+				} else {
+					const aBase = a.k === "va_sum" ? a.baseId : undefined;
+					const bBase = b.k === "va_sum" ? b.baseId : undefined;
+					const aId = extractVaId(a);
+					const bId = extractVaId(b);
+					if (a.k === "va_sum" && aBase !== undefined && bId !== undefined && aBase === bId) {
+						push({ k: "va_or_base", vaId: a.vaId, baseId: aBase });
+					} else if (b.k === "va_sum" && bBase !== undefined && aId !== undefined && bBase === aId) {
+						push({ k: "va_or_base", vaId: b.vaId, baseId: bBase });
+					} else {
+						push(UNK);
+					}
+				}
+				break;
+			}
+			case 0x86: { // i64.shl
+				const b = pop();
+				const a = pop();
+				if (a.k === "pt_pfn" && b.k === "const" && b.v === 12n) {
+					push({ k: "pfn_shl", vaId: a.vaId, write: a.write, nonZero: a.nonZero, faultEpoch: a.faultEpoch });
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0x88: { // i64.shr_u
+				const b = pop();
+				const a = pop();
+				if (b.k === "const" && b.v === 32n) {
+					if (a.k === "va_or_base") push({ k: "va_hi_sum", vaId: a.vaId, baseId: a.baseId });
+					else {
+						const aId = extractVaId(a);
+						if (aId !== undefined) push({ k: "va_hi", vaId: aId });
+						else push(UNK);
+					}
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0xa7: { // i32.wrap_i64
+				const a = pop();
+				if (a.k === "const" && a.vaId === undefined && isStaticAddress(a.v)) {
+					// (A local may be constant in this branch only: then it has a `vaId`, which may not be a constant's.)
+					push({ k: "va32", vaId: allocConstantAddress(a.v) });
+				} else if (a.k === "va_hi") {
+					push({ k: "cond", factsOnZero: [{ f: "va_lt4g", vaId: a.vaId }], factsOnNonZero: [] });
+				} else if (a.k === "va_hi_sum") {
+					push({ k: "cond", factsOnZero: [{ f: "va_lt4g", vaId: a.vaId }], factsOnNonZero: [] });
+				} else {
+					const aId = extractVaId(a);
+					if (aId !== undefined) push({ k: "va32", vaId: aId });
+					else push(UNK);
+				}
+				break;
+			}
+			case 0xad: { // i64.extend_i32_u
+				const a = pop();
+				if (a.k === "pt_pfn" || a.k === "va_off" || a.k === "chunk_bound") {
+					push(a);
+				} else {
+					push(UNK);
+				}
+				break;
+			}
+			case 0xfc: {
+				const sub = r.uleb32();
+				if (sub <= 7) { // saturating trunc
+					pop();
+					push(UNK);
+				} else if (sub === 8) { // memory.init
+					r.uleb32(); // segment
+					r.byte(); // memory
+					const len = pop();
+					pop(); // src_off
+					const dstPa = pop();
+					verifyChunkPa(dstPa, true, len, "memory.init");
+				} else if (sub === 9 || sub === 13) { // data.drop, elem.drop
+					r.uleb32();
+				} else if (sub === 10) { // memory.copy
+					r.take(2); // memories
+					const len = pop();
+					const srcPa = pop();
+					const dstPa = pop();
+					verifyChunkPa(dstPa, true, len, "memory.copy dst");
+					verifyChunkPa(srcPa, false, len, "memory.copy src");
+				} else if (sub === 11) { // memory.fill
+					r.byte(); // memory
+					const len = pop();
+					pop(); // val
+					const dstPa = pop();
+					verifyChunkPa(dstPa, true, len, "memory.fill");
+				} else if (sub === 12 || sub === 14) { // table.init, table.copy
+					r.uleb32();
+					r.uleb32();
+					popN(3);
+				} else if (sub === 16) { // table.size
+					r.uleb32();
+					push(UNK);
+				} else if (sub === 17) { // table.fill
+					r.uleb32();
+					popN(3);
+				} else {
+					throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: unknown 0xfc subop ${sub}`);
+				}
+				break;
+			}
+			case 0xfd: {
+				const sub = r.uleb32();
+				const smi = simdMemInfo(sub);
+				if (smi) {
+					const ma = readMemArg(r);
+					if (smi.isLane) r.byte();
+					if (smi.isWrite || smi.isLane) pop(); // v128 val/vec
+					const addr = pop();
+					verifyMem0ScalarOrSimd(addr, smi.isWrite, smi.size, ma.offset, `simd(0xfd ${sub})`);
+					if (!smi.isWrite) push(UNK);
+				} else if (sub === 12) { // v128.const
+					r.take(16);
+					push(UNK);
+				} else if (sub === 13) { // i8x16.shuffle
+					r.take(16);
+					popN(2);
+					push(UNK);
+				} else if (sub >= 21 && sub <= 34) { // extract/replace lane
+					r.byte();
+					// Exact Wasm SIMD128 replace_lane opcodes: 23 (i8x16), 26 (i16x8), 28 (i32x4), 30 (i64x2), 32 (f32x4), 34 (f64x2).
+					if (sub === 23 || sub === 26 || sub === 28 || sub === 30 || sub === 32 || sub === 34) {
+						popN(2); // replace_lane
+					} else {
+						pop(); // extract_lane
+					}
+					push(UNK);
+				} else {
+					popN(simdArity(sub));
+					push(UNK);
+				}
+				break;
+			}
+			case 0xfe: {
+				const sub = r.uleb32();
+				const aoi = atomicOpInfo(sub)!;
+				if (sub === 0x03) {
+					r.byte(); // atomic.fence
+				} else {
+					const ma = readMemArg(r);
+					// Pop value args before address (addr is deepest!)
+					for (let i = 0; i < aoi.pops - 1; i++) pop();
+					const addr = pop();
+					verifyMem0Atomic(addr, aoi.isWrite, ma.offset, sub);
+					for (let i = 0; i < aoi.pushes; i++) push(UNK);
+				}
+				break;
+			}
+			default: {
+				const smi = scalarMemInfo(c);
+				if (smi) {
+					const ma = readMemArg(r);
+					if (ma.memIdx === 1) {
+						// i32.load of an entry of pt_read or pt_write
+						const idxVal = pop();
+						if (idxVal.k === "vpn_off") {
+							push({
+								k: "pt_pfn",
+								vaId: idxVal.vaId,
+								write: ma.offset === BigInt(PT_WRITE_OFFSET),
+								nonZero: false,
+								faultEpoch,
+							});
+						} else {
+							// Reading pt at an arbitrary address does not leak memory 0, just produces UNK (cannot be used as PA!)
+							push(UNK);
+						}
+						break;
+					}
+					// Memory 0 load or store!
+					if (smi.isWrite) pop(); // value
+					let addr = pop();
+					// Support static fast path: `pfn_shl` directly with `memarg.offset = staticOff` (baked off is 0)!
+					if (addr.k === "pfn_shl") {
+						const expectedOff = constantAddresses.get(addr.vaId);
+						if (expectedOff !== undefined && ma.offset === BigInt(expectedOff)) {
+							addr = { k: "pa_const_off", vaId: addr.vaId, write: addr.write, nonZero: addr.nonZero, off: 0, faultEpoch: addr.faultEpoch };
+						}
+					}
+					verifyMem0ScalarOrSimd(addr, smi.isWrite, smi.size, ma.offset, `op(0x${c.toString(16)})`);
+					if (!smi.isWrite) push(UNK);
+					break;
+				}
+				// Remaining numeric unary/binary ops (0x46..0xc4)
+				if (isBinaryNumeric(c)) {
+					popN(2);
+					push(UNK);
+				} else if (isUnaryNumeric(c)) {
+					pop();
+					push(UNK);
+				} else {
+					throw new MmuVerifyError(`fn ${funcIdx} @${opPos}: unsupported opcode 0x${c.toString(16)}`);
+				}
+				break;
+			}
+		}
+	}
+}
+
+/** Whether it comes from the page table. Of these, locals hold only `pb` and `pt_pfn`. */
+function isTranslated(v: SymVal): boolean {
+	return v.k === "pb" || v.k === "pt_pfn";
+}
+
+/** Whether a page's number is not zero, and is what the page table says by now. */
+function isFresh(pfn: Extract<SymVal, { k: "pt_pfn" }>, state: State): boolean {
+	return pfn.faultEpoch === state.faultEpoch &&
+		(pfn.nonZero || hasArr(pfn.write ? state.proven.pfnNzW : state.proven.pfnNzR, pfn.vaId));
+}
+
+/** Whether a constant is an address below 4 GiB. */
+function isStaticAddress(v: bigint): boolean {
+	return v >= 0n && v < 0x1_0000_0000n;
+}
+
+function extractVaId(v: SymVal): number | undefined {
+	if (v.k === "va_sum") return v.vaId;
+	if (v.k === "const") return v.vaId;
+	return undefined;
+}
+
+function findLocalWithVal(locals: LocalSlot[], target: SymVal): number {
+	const tVaId = (target.k === "va_sum" && target.vaId === target.baseId)
+		? target.vaId
+		: (target.k === "const" && target.vaId !== undefined ? target.vaId : undefined);
+	for (let i = 0; i < locals.length; i++) {
+		const ls = locals[i]!;
+		if (ls.val === target) return i;
+		if (tVaId !== undefined && ls.vaId === tVaId) return i;
+	}
+	return -1;
+}
+
+function factsWhenZero(v: SymVal): Fact[] {
+	if (v.k === "cond") return v.factsOnZero;
+	return [];
+}
+
+function isBinaryNumeric(c: number): boolean {
+	return (c >= 0x46 && c <= 0x4f) || (c >= 0x51 && c <= 0x66) ||
+		(c >= 0x6a && c <= 0x78) || (c >= 0x7c && c <= 0x8a) ||
+		(c >= 0x92 && c <= 0x98) || (c >= 0xa0 && c <= 0xa6);
+}
+
+function isUnaryNumeric(c: number): boolean {
+	return c === 0x45 || c === 0x50 || (c >= 0x67 && c <= 0x69) ||
+		(c >= 0x79 && c <= 0x7b) || (c >= 0x8b && c <= 0x91) ||
+		(c >= 0x99 && c <= 0x9f) || (c >= 0xa7 && c <= 0xc4);
+}
+
+/**
+ * Exact V8/spec operand pop-count table for all non-memory, non-immediate 0xfd SIMD128 + Relaxed SIMD opcodes (0..275).
+ * Value 0 means the opcode is handled separately (mem/const/shuffle/lane) or reserved/unknown (rejected).
+ */
+const SIMD_NON_MEM_ARITY = new Uint8Array([
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+	1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 2, 2, 2, 2, 1, 2, 1, 1, 1, 1,
+	1, 1, 2, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2,
+	1, 1, 0, 1, 1, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 2, 0, 0, 0, 2, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2,
+	1, 1, 0, 1, 1, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 2, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	1, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
+	2, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 3,
+]);
+
+/** How many operands a SIMD instruction takes that has no immediates; 0 if there is none by this number. */
+function simdArity(sub: number): number {
+	return SIMD_NON_MEM_ARITY[sub] ?? 0;
+}
+
+/** Bytes of data and bss that a "dylink.0" section names (tool-conventions, DynamicLinking.md). */
+function readMemSize(section: Uint8Array): number {
+	const r = new Reader(section);
+	while (!r.atEnd()) {
+		const type = r.uleb32();
+		const info = new Reader(r.take(r.uleb32()));
+		if (type === DYLINK_MEM_INFO) return info.uleb32();
+	}
+	throw new MmuVerifyError("dylink.0 section without memory information");
+}
+
+/**
+ * Strictly verify an untrusted Wasm64 MMU guest module binary BEFORE `WebAssembly.compile()`.
+ * Throws `MmuVerifyError` on any violation.
+ */
+export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
+	if (bytes.length < 8 ||
+		bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d ||
+		bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00) {
+		throw new MmuVerifyError("invalid wasm magic/version");
+	}
+
+	const r = new Reader(bytes, 8, bytes.length);
+
+	// Section order in standard Wasm (with EH Tag=13 between Memory=5 and Global=6, DataCount=12 between Element=9 and Code=10):
+	const secRank = (id: number): number => {
+		switch (id) {
+			case 1: return 1; // type
+			case 2: return 2; // import
+			case 3: return 3; // function
+			case 4: return 4; // table
+			case 5: return 5; // memory
+			case 13: return 6; // tag
+			case 6: return 7; // global
+			case 7: return 8; // export
+			case 8: return 9; // start
+			case 9: return 10; // element
+			case 12: return 11; // datacount
+			case 10: return 12; // code
+			case 11: return 13; // data
+			default: return -1;
+		}
+	};
+
+	let lastRank = 0;
+	let memSize = -1;
+	let mmuVersion = -1;
+
+	const types: FuncType[] = [];
+	const impFuncTypes: number[] = [];
+	const defFuncTypes: number[] = [];
+
+	let fFault = -1;
+	const gTlsSet = new Set<number>();
+	const seenImports = new Set<string>();
+	let nImpMemories = 0;
+	let nImpGlobals = 0;
+	let nDefGlobals = 0;
+	let lastDefGlobalIsZeroMutI64 = false;
+	let nTables = 0;
+	let nTags = 0;
+	let nElemSegs = 0;
+	let nDataSegs = 0;
+	let declaredDataCount = -1;
+
+	let codePayload: Uint8Array | undefined;
+	let elemPayload: Uint8Array | undefined;
+	let exportPayload: Uint8Array | undefined;
+
+	// Pass 1: parse & validate all top-level sections
+	while (!r.atEnd()) {
+		const id = r.byte();
+		const len = r.uleb32();
+		const payload = r.take(len);
+
+		if (id === 0) {
+			const cr = new Reader(payload);
+			const name = cr.name();
+			const body = payload.subarray(cr.pos);
+			if (name === DYLINK_SECTION_NAME) {
+				memSize = readMemSize(body);
+			} else if (name === MMU_SECTION_NAME) {
+				if (body.length < 1) throw new MmuVerifyError("empty rekernel.mmu section");
+				mmuVersion = body[0]!;
+				if (mmuVersion !== MMU_VERIFY_ABI_VERSION) {
+					throw new MmuVerifyError(`unsupported MMU ABI version ${mmuVersion} (expected ${MMU_VERIFY_ABI_VERSION})`);
+				}
+			}
+			continue;
+		}
+
+		const rank = secRank(id);
+		if (rank <= 0) throw new MmuVerifyError(`unknown section id ${id}`);
+		if (rank <= lastRank) throw new MmuVerifyError(`out-of-order or duplicate section id ${id}`);
+		lastRank = rank;
+
+		const sr = new Reader(payload);
+		switch (id) {
+			case 1: { // type
+				const n = sr.uleb32();
+				for (let i = 0; i < n; i++) {
+					if (sr.byte() !== 0x60) throw new MmuVerifyError("unsupported non-func type");
+					const np = sr.uleb32();
+					const params = sr.take(np);
+					for (let j = 0; j < np; j++) if (!isValidValType(params[j]!)) throw new MmuVerifyError("invalid param valtype");
+					const nr = sr.uleb32();
+					const results = sr.take(nr);
+					for (let j = 0; j < nr; j++) if (!isValidValType(results[j]!)) throw new MmuVerifyError("invalid result valtype");
+					if (np > MAX_SIGNATURE || nr > MAX_SIGNATURE) throw new MmuVerifyError(`type ${i} has too many values`);
+					types.push({ params, results });
+				}
+				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in type section");
+				break;
+			}
+			case 2: { // import
+				const n = sr.uleb32();
+				for (let i = 0; i < n; i++) {
+					const mod = sr.name();
+					const field = sr.name();
+					const kind = sr.byte();
+					const impKey = `${mod}\0${field}`;
+					if (seenImports.has(impKey)) {
+						throw new MmuVerifyError(`duplicate import ${mod}.${field}`);
+					}
+					seenImports.add(impKey);
+					if (kind === 0) { // func
+						const tidx = sr.uleb32();
+						if (tidx >= types.length) throw new MmuVerifyError(`import func ${mod}.${field} invalid type ${tidx}`);
+						const ft = types[tidx]!;
+						// Never allow funcref/externref across host boundary
+						for (const t of ft.params) if (!isNumericValType(t)) throw new MmuVerifyError(`import func ${mod}.${field} non-numeric param`);
+						for (const t of ft.results) if (!isNumericValType(t)) throw new MmuVerifyError(`import func ${mod}.${field} non-numeric result`);
+
+						if (mod !== "env") throw new MmuVerifyError(`forbidden function import module "${mod}.${field}"`);
+						const fidx = impFuncTypes.length;
+						if (field === "kw_uk_mmu_fault") {
+							if (!sigMatches(ft, [VAL_I64, VAL_I32], [VAL_I32])) {
+								throw new MmuVerifyError("env.kw_uk_mmu_fault has wrong signature");
+							}
+							fFault = fidx;
+						} else if (field === "kw_uk_preempt") {
+							if (!sigMatches(ft, [], []) && !sigMatches(ft, [], [VAL_I64]) && !sigMatches(ft, [], [VAL_I32])) {
+								throw new MmuVerifyError("env.kw_uk_preempt has wrong signature");
+							}
+						} else if (
+							field === "_start" ||
+							field === "kw_resume" ||
+							field === "kw_uk_trap" ||
+							field === "kw_uk_yield" ||
+							field === "kw_uk_program_ended" ||
+							field === "kw_uk_usp" ||
+							field === "kw_uk_mmu_fault_pfn" ||
+							field === "__indirect_function_table"
+						) {
+							throw new MmuVerifyError(`forbidden kernel internal import env.${field}`);
+						} else if (!isAllowedMmuEnvFunc(field)) {
+							throw new MmuVerifyError(`unauthorized function import env.${field}`);
+						}
+						impFuncTypes.push(tidx);
+					} else if (kind === 1) { // table
+						throw new MmuVerifyError(`forbidden table import ${mod}.${field} (MMU guests must use private internal table 0)`);
+					} else if (kind === 2) { // memory
+						const lflags = sr.byte();
+						const min = sr.uleb64();
+						const max = (lflags & 1) !== 0 ? sr.uleb64() : -1n;
+						if (mod !== "env") throw new MmuVerifyError(`forbidden memory import ${mod}.${field}`);
+						if (nImpMemories === 0) {
+							if (field !== "memory" || lflags !== 0x07 || min < 1n) {
+								throw new MmuVerifyError(`memory 0 must be env.memory (shared mem64), got ${field} flags=0x${lflags.toString(16)}`);
+							}
+						} else if (nImpMemories === 1) {
+							if (field !== "pt" || lflags !== 0x03 || min !== BigInt(PT_PAGES) || max !== BigInt(PT_PAGES)) {
+								throw new MmuVerifyError(`memory 1 must be env.pt (shared 128-page mem32), got ${field} flags=0x${lflags.toString(16)} ${min}..${max}`);
+							}
+						} else {
+							throw new MmuVerifyError(`too many memory imports (${mod}.${field})`);
+						}
+						nImpMemories++;
+					} else if (kind === 3) { // global
+						const vt = sr.byte();
+						const mut = sr.byte();
+						if (mut !== 0 && mut !== 1) throw new MmuVerifyError("invalid global mutability");
+						const gidx = nImpGlobals++;
+						if (mod !== "env" || !MMU_ALLOWED_ENV_GLOBALS.has(field)) {
+							throw new MmuVerifyError(`unauthorized global import ${mod}.${field}`);
+						}
+						if (vt !== VAL_I64) throw new MmuVerifyError(`env.${field} must be i64`);
+						if (field === "kw_uk_tls") gTlsSet.add(gidx);
+					} else if (kind === 4) { // tag
+						throw new MmuVerifyError(`forbidden tag import ${mod}.${field}`);
+					} else {
+						throw new MmuVerifyError(`unknown import kind ${kind}`);
+					}
+				}
+				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in import section");
+				break;
+			}
+			case 3: { // function
+				const n = sr.uleb32();
+				for (let i = 0; i < n; i++) {
+					const tidx = sr.uleb32();
+					if (tidx >= types.length) throw new MmuVerifyError(`function ${i} invalid type ${tidx}`);
+					defFuncTypes.push(tidx);
+				}
+				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in function section");
+				break;
+			}
+			case 4: { // table
+				const n = sr.uleb32();
+				if (n > 1) throw new MmuVerifyError(`at most 1 private table allowed, got ${n}`);
+				for (let i = 0; i < n; i++) {
+					const rt = sr.byte();
+					if (rt !== VAL_FUNCREF) throw new MmuVerifyError(`table 0 must be funcref, got 0x${rt.toString(16)}`);
+					const lflags = sr.byte();
+					if ((lflags & 1) === 0) throw new MmuVerifyError("table 0 must have a maximum bound");
+					const min = sr.uleb64();
+					const max = sr.uleb64();
+					if (min !== max || max > BigInt(MAX_TABLE_SIZE)) {
+						throw new MmuVerifyError(`table 0 limits must be fixed and <= ${MAX_TABLE_SIZE}, got ${min}..${max}`);
+					}
+					nTables++;
+				}
+				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in table section");
+				break;
+			}
+			case 5: // memory (defined)
+				throw new MmuVerifyError("MMU guests may not define extra linear memories");
+			case 13: { // tag
+				const n = sr.uleb32();
+				for (let i = 0; i < n; i++) {
+					if (sr.byte() !== 0) throw new MmuVerifyError("invalid tag attribute");
+					const tidx = sr.uleb32();
+					if (tidx >= types.length || types[tidx]!.results.length !== 0) {
+						throw new MmuVerifyError("invalid tag type");
+					}
+					nTags++;
+				}
+				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in tag section");
+				break;
+			}
+			case 6: { // global
+				const n = sr.uleb32();
+				const nTotalFuncs = impFuncTypes.length + defFuncTypes.length;
+				for (let i = 0; i < n; i++) {
+					const vt = sr.byte();
+					const mut = sr.byte();
+					if (!isValidValType(vt) || (mut !== 0 && mut !== 1)) {
+						throw new MmuVerifyError("invalid defined global");
+					}
+					const { isZeroI64 } = verifyConstExpr(sr, impFuncTypes.length, nTotalFuncs);
+					nDefGlobals++;
+					lastDefGlobalIsZeroMutI64 = (vt === VAL_I64 && mut === 1 && isZeroI64);
+				}
+				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in global section");
+				break;
+			}
+			case 7: // export (validate after we know total func/global counts)
+				exportPayload = payload;
+				break;
+			case 8: // start
+				throw new MmuVerifyError("forbidden start section in MMU guest (must defer to __rk_init_data)");
+			case 9: // element
+				elemPayload = payload;
+				break;
+			case 12: { // datacount
+				declaredDataCount = sr.uleb32();
+				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in datacount section");
+				break;
+			}
+			case 10: // code
+				codePayload = payload;
+				break;
+			case 11: { // data
+				const n = sr.uleb32();
+				nDataSegs = n;
+				for (let i = 0; i < n; i++) {
+					const mode = sr.uleb32();
+					if (mode !== 1) {
+						throw new MmuVerifyError(`forbidden active data segment #${i} (mode=${mode}); only passive mode 1 allowed`);
+					}
+					const dlen = sr.uleb32();
+					sr.take(dlen);
+				}
+				if (!sr.atEnd()) throw new MmuVerifyError("trailing bytes in data section");
+				break;
+			}
+		}
+	}
+
+	if (memSize < 0) throw new MmuVerifyError("missing dylink.0 custom section");
+	if (mmuVersion !== MMU_VERIFY_ABI_VERSION) throw new MmuVerifyError("missing rekernel.mmu v2 custom section");
+	if (nImpMemories !== 2) throw new MmuVerifyError(`expected exactly 2 imported memories (env.memory, env.pt), got ${nImpMemories}`);
+	if (fFault < 0) throw new MmuVerifyError("missing required env.kw_uk_mmu_fault import");
+	if (nDefGlobals < 1 || !lastDefGlobalIsZeroMutI64) {
+		throw new MmuVerifyError("missing required internal mutable i64 $g_mmu_epoch global initialized to 0");
+	}
+	if (declaredDataCount >= 0 && declaredDataCount !== nDataSegs) {
+		throw new MmuVerifyError(`datacount mismatch (${declaredDataCount} != ${nDataSegs})`);
+	}
+
+	const nImpFuncs = impFuncTypes.length;
+	const nDefFuncs = defFuncTypes.length;
+	const nTotalFuncs = nImpFuncs + nDefFuncs;
+	const gMmuEpoch = nImpGlobals + nDefGlobals - 1;
+
+	// Validate Section 7 (exports): required defined-function exports + no exported memory/table/gMmuEpoch/imported func!
+	if (!exportPayload) throw new MmuVerifyError("missing export section");
+	{
+		const er = new Reader(exportPayload);
+		const n = er.uleb32();
+		const seen = new Set<string>();
+		for (let i = 0; i < n; i++) {
+			const nm = er.name();
+			const kind = er.byte();
+			const idx = er.uleb32();
+			if (kind === 1) throw new MmuVerifyError(`forbidden table export "${nm}"`);
+			if (kind === 2) throw new MmuVerifyError(`forbidden memory export "${nm}"`);
+			if (kind === 4) throw new MmuVerifyError(`forbidden tag export "${nm}"`);
+			if (kind === 3) {
+				if (idx === gMmuEpoch) throw new MmuVerifyError(`forbidden export of internal $g_mmu_epoch "${nm}"`);
+				continue;
+			}
+			if (kind !== 0) throw new MmuVerifyError(`unknown export kind ${kind}`);
+			if (idx < nImpFuncs || idx >= nTotalFuncs) {
+				throw new MmuVerifyError(`export "${nm}" targets imported or invalid function ${idx}`);
+			}
+			seen.add(nm);
+			const ft = types[defFuncTypes[idx - nImpFuncs]!]!;
+			if (nm === "_rk_start") {
+				if (!sigMatches(ft, [VAL_I64], [VAL_I64]) && !sigMatches(ft, [VAL_I64], []) && !sigMatches(ft, [VAL_I64], [VAL_I32])) {
+					throw new MmuVerifyError("_rk_start has invalid signature");
+				}
+			} else if (nm === "__rk_init_data") {
+				if (!sigMatches(ft, [], [])) throw new MmuVerifyError("__rk_init_data must be () -> ()");
+			} else if (nm === "_rk_call_clone") {
+				if (!sigMatches(ft, [VAL_I64, VAL_I64], [VAL_I32])) throw new MmuVerifyError("_rk_call_clone has invalid signature");
+			} else if (nm === "_rk_call_sighandler") {
+				if (!sigMatches(ft, [VAL_I64, VAL_I32], [])) throw new MmuVerifyError("_rk_call_sighandler has invalid signature");
+			} else if (nm === "_rk_call_sigaction") {
+				if (!sigMatches(ft, [VAL_I64, VAL_I32, VAL_I64, VAL_I64], [])) throw new MmuVerifyError("_rk_call_sigaction has invalid signature");
+			}
+		}
+		if (!er.atEnd()) throw new MmuVerifyError("trailing bytes in export section");
+		for (const req of PROGRAM_EXPORTS) {
+			if (!seen.has(req)) throw new MmuVerifyError(`missing required export ${req}`);
+		}
+	}
+
+	// Validate Section 9 (element): indirect call isolation — ONLY defined module functions allowed in table!
+	if (elemPayload) {
+		const elr = new Reader(elemPayload);
+		const cnt = elr.uleb32();
+		nElemSegs = cnt;
+		for (let i = 0; i < cnt; i++) {
+			const flags = elr.uleb32();
+			if (flags > 7) throw new MmuVerifyError(`invalid element segment flags ${flags}`);
+			if ((flags & 1) === 0) {
+				// Active segment
+				const tidx = (flags & 2) !== 0 ? elr.uleb32() : 0;
+				if (tidx >= nTables) throw new MmuVerifyError(`element segment ${i} targets invalid table ${tidx}`);
+				verifyConstExpr(elr, nImpFuncs, nTotalFuncs);
+			}
+			if ((flags & 3) !== 0) {
+				const ek = elr.byte();
+				if ((flags & 4) === 0) {
+					if (ek !== 0x00) throw new MmuVerifyError(`invalid elemkind 0x${ek.toString(16)}`);
+				} else {
+					if (ek !== VAL_FUNCREF) throw new MmuVerifyError(`element segment ${i} non-funcref reftype 0x${ek.toString(16)}`);
+				}
+			}
+			const n = elr.uleb32();
+			if ((flags & 4) === 0) {
+				for (let j = 0; j < n; j++) {
+					const fidx = elr.uleb32();
+					if (fidx < nImpFuncs || fidx >= nTotalFuncs) {
+						throw new MmuVerifyError(`element segment ${i} contains imported/invalid func ${fidx} (indirect call escape!)`);
+					}
+				}
+			} else {
+				for (let j = 0; j < n; j++) {
+					verifyConstExpr(elr, nImpFuncs, nTotalFuncs);
+				}
+			}
+		}
+		if (!elr.atEnd()) throw new MmuVerifyError("trailing bytes in element section");
+	}
+
+	// Parse Section 10 (code)
+	if (!codePayload) throw new MmuVerifyError("missing code section");
+	const cr = new Reader(codePayload);
+	const nBodies = cr.uleb32();
+	if (nBodies !== nDefFuncs) throw new MmuVerifyError(`code body count ${nBodies} != function count ${nDefFuncs}`);
+	const bodies: Uint8Array[] = new Array(nDefFuncs);
+	for (let fi = 0; fi < nDefFuncs; fi++) {
+		const blen = cr.uleb32();
+		bodies[fi] = cr.take(blen);
+	}
+	if (!cr.atEnd()) throw new MmuVerifyError("trailing bytes in code section");
+
+	const ctx: ModuleCtx = {
+		types,
+		impFuncTypes,
+		defFuncTypes,
+		nImpFuncs,
+		nTotalFuncs,
+		fFault,
+		gTlsSet,
+		gMmuEpoch,
+		nTotalGlobals: nImpGlobals + nDefGlobals,
+		nTables,
+		nDataSegs,
+		nElemSegs,
+		nTags,
+		leafNoKernel: new Uint8Array(nDefFuncs).fill(1),
+		faultWrappers: new Set(),
+		xlateHelpers: new Map(),
+		moduleWorkBudget: Math.max(20_000_000, bytes.length * 1024),
+		moduleWorkUsed: 0,
+	};
+	const typeOf = (fi: number): FuncType => types[defFuncTypes[fi]!]!;
+
+	// Pass 2: every instruction by itself, and who calls whom
+	const accessesMemory: { fi: number; catches: boolean }[] = [];
+	const callers: number[][] = Array.from({ length: nDefFuncs }, () => []);
+	const reachesKernel: number[] = [];
+	const setReachesKernel = (fi: number): void => {
+		if (!ctx.leafNoKernel[fi]) return;
+		ctx.leafNoKernel[fi] = 0;
+		reachesKernel.push(fi);
+	};
+	for (let fi = 0; fi < nDefFuncs; fi++) {
+		const scan = scanFunction(fi, bodies[fi]!, ctx);
+		for (const callee of scan.callees) callers[callee]!.push(fi);
+		if (scan.accessesMemory) accessesMemory.push({ fi, catches: scan.catches });
+		if (scan.accessesMemory || scan.callsOut) setReachesKernel(fi);
+		if (isFaultWrapperBody(bodies[fi]!, typeOf(fi), fFault, gMmuEpoch)) ctx.faultWrappers.add(nImpFuncs + fi);
+	}
+	while (reachesKernel.length > 0) callers[reachesKernel.pop()!]!.forEach(setReachesKernel);
+	for (let fi = 0; fi < nDefFuncs; fi++) {
+		const isWrite = detectXlateHelperBody(bodies[fi]!, typeOf(fi), ctx.faultWrappers);
+		if (isWrite !== undefined) ctx.xlateHelpers.set(nImpFuncs + fi, isWrite);
+	}
+
+	// Pass 3: the addresses of the functions that use any. In a large program most leave that to helpers.
+	for (const { fi, catches } of accessesMemory) verifyFunction(fi, bodies[fi]!, catches, ctx);
+
+	return { memSize, functionCount: nDefFuncs };
+}

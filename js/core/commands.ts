@@ -52,6 +52,10 @@ const CMD_ENV = 11;
 const START_SIZE = 20;
 /** The most the host puts in one DATA or STDERR frame. */
 const MAX_WRITE = 16384;
+/** Caps on guest command arguments, environment variables, and total start metadata bytes. */
+const CMD_MAX_ARGS = 1024;
+const CMD_MAX_ENV = 1024;
+const CMD_MAX_BYTES = 1 << 20;
 const BOOT_TIMEOUT_MS = 120000;
 const DEFAULT_TIMEOUT_MS = 30000;
 
@@ -187,10 +191,28 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 
 	const argv: string[] = [];
 	const env: Record<string, string> = {};
+	let envCount = 0;
+	let totalBytes = 0;
+	let tooBig = false;
 	let start: Uint8Array | undefined;
 	for (let f = await next(); f; f = await next()) {
-		if (f.type === CMD_ARG) argv.push(dec.decode(f.payload));
-		else if (f.type === CMD_ENV) {
+		totalBytes += f.payload.length;
+		if (totalBytes > CMD_MAX_BYTES) {
+			tooBig = true;
+			break;
+		}
+		if (f.type === CMD_ARG) {
+			if (argv.length >= CMD_MAX_ARGS) {
+				tooBig = true;
+				break;
+			}
+			argv.push(dec.decode(f.payload));
+		} else if (f.type === CMD_ENV) {
+			if (envCount >= CMD_MAX_ENV) {
+				tooBig = true;
+				break;
+			}
+			envCount++;
 			const kv = dec.decode(f.payload);
 			const eq = kv.indexOf("=");
 			if (eq > 0) env[kv.slice(0, eq)] = kv.slice(eq + 1);
@@ -203,6 +225,7 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 		await send(encodeTtyFrame(CMD_ERROR, enc.encode(msg))).catch(() => {});
 		conn.close();
 	};
+	if (tooBig) return refuse("command arguments or environment exceed host limits");
 	if (!start || start.length < START_SIZE || !argv.length) {
 		conn.reset();
 		return;

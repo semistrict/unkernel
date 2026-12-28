@@ -1,0 +1,1499 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 14:47:29 +0200
+Subject: [PATCH] kwtcp: TCP connections that are sockets of the host
+
+A connection through kwnet is taken apart by a TCP stack of the host, only
+to be put together again by its kernel, and all of its packets go through
+CPU 0. Let the host's kernel have the connection instead: the socket here
+stays a TCP socket, bound, hashed and with a state, but what programs send
+and receive goes to a socket of the host, and so do connections to ports
+that the host publishes, which come out of accept() as any other.
+
+One CPU at a time waits for the events of all connections, in place of
+the wait of its idle loop. While all CPUs are busy the host interrupts
+CPU 0 for them, so that they do not wait for one to be idle.
+
+A host that does not have wasm_tcp_init() has all of it as before.
+---
+ arch/wasm/include/asm/irq.h  |    6 +
+ arch/wasm/include/asm/wasm.h |   64 ++
+ arch/wasm/kernel/irq.c       |   40 +-
+ arch/wasm/kernel/wasi.c      |    5 +
+ drivers/net/kwnet.c          |    6 +
+ include/linux/kwnet.h        |   12 +
+ include/net/kwtcp.h          |   44 ++
+ net/ipv4/Kconfig             |   10 +
+ net/ipv4/Makefile            |    1 +
+ net/ipv4/af_inet.c           |    3 +
+ net/ipv4/kwtcp.c             | 1083 ++++++++++++++++++++++++++++++++++
+ net/ipv4/tcp_output.c        |    4 +
+ 12 files changed, 1276 insertions(+), 2 deletions(-)
+ create mode 100644 include/linux/kwnet.h
+ create mode 100644 include/net/kwtcp.h
+ create mode 100644 net/ipv4/kwtcp.c
+
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -21,6 +21,7 @@
+ #define WASM_IRQ_USB			13	/* host: kwusb transfers completed, or a port changed */
+ #define WASM_IRQ_BT			14	/* host: kwbt packets received, room to send, or a controller attached or detached */
+ #define WASM_IRQ_DAX			15	/* host: kwdax async completions or online resize */
++#define WASM_IRQ_TCP			16	/* events of the host's connections, for this CPU or for any (net/ipv4/kwtcp.c) */
+ 
+ /*
+  * SMP: inter-processor interrupts are bits of the target CPU's pending word
+@@ -46,6 +47,11 @@ struct pt_regs;
+ bool wasm_poll_irqs(struct pt_regs *regs);
+ /* Nanoseconds until the next timer expiry, -1 if none. */
+ long long wasm_timer_timeout(void);
++/*
++ * Whether @cpu, when it is idle, waits in the host for connections: not CPU 0
++ * while it has to wait for console input, unless there is no other.
++ */
++bool kwtcp_may_idle(int cpu);
+ /* Periodic yield to the host event loop (irq.c, traps.c). */
+ bool kw_yield_due(u64 now);
+ u64 kw_yield_now(void);
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -3,6 +3,7 @@
+ #ifndef _ASM_WASM_WASM_H
+ #define _ASM_WASM_WASM_H
+ 
++#include <linux/bits.h>
+ #include <linux/compiler.h>
+ #include <linux/init.h>
+ #include <linux/types.h>
+@@ -40,6 +41,8 @@ void __noreturn wasm_halt(int code);
+ void __noreturn wasm_panic(const char *msg);
+ /* (JSPI) Sleep until @timeout_ns passes (-1: forever) or a host event. */
+ void wasm_idle(long long timeout_ns);
++/* Whether there will be no more console input, for which only CPU 0 waits. */
++bool wasm_stdin_gone(void);
+ /* (JSPI) Let the host event loop run (input, timers) and come back. */
+ void wasm_yield(void);
+ /* Console (fds 1 and 0). wasm_console_read() never blocks. */
+@@ -248,6 +251,67 @@ int wasm_hnet_connect(unsigned int af, unsigned int sock_type,
+ 	__unkernel_import(wasm_hnet_connect);
+ int wasm_hnet_so_error(int hfd)
+ 	__unkernel_import(wasm_hnet_so_error);
++
++/*
++ * TCP connections that are sockets of the host (net/ipv4/kwtcp.c). No call
++ * waits but wasm_tcp_wait(): -EAGAIN. After that, or after less than was
++ * asked for, an event says when there is more, once.
++ */
++struct wasm_tcp_event {
++	u32 id;			/* of the connection, or WASM_TCP_PORT and the port's number */
++	u32 what;
++};
++#define WASM_TCP_PORT		BIT(31)
++#define WASM_TCP_READABLE	BIT(0)
++#define WASM_TCP_WRITABLE	BIT(1)
++#define WASM_TCP_ENDED		BIT(2)	/* the other side sends no more */
++#define WASM_TCP_FAILED		BIT(3)	/* wasm_tcp_error() */
++#define WASM_TCP_EVENTS		GENMASK(3, 0)
++
++struct wasm_tcp_peer {
++	__be32 address;
++	u32 port;
++};
++
++/*
++ * The ports of this machine that the host publishes, at most @max of them; the
++ * number of each is its place in @ports. < 0: the host has no connections.
++ */
++int wasm_tcp_init(u32 *ports, u32 max)
++	__unkernel_import(wasm_tcp_init);
++/* A handle. Events with @id, less than WASM_TCP_PORT, say how it went. */
++int wasm_tcp_connect(u32 id, __be32 address, u32 port)
++	__unkernel_import(wasm_tcp_connect);
++/* A handle for the next connection to the published port @number. */
++int wasm_tcp_accept(u32 number, u32 id, struct wasm_tcp_peer *from)
++	__unkernel_import(wasm_tcp_accept);
++long wasm_tcp_send(u32 handle, const void *data, size_t len)
++	__unkernel_import(wasm_tcp_send);
++/* 0: the end. */
++long wasm_tcp_receive(u32 handle, void *buffer, size_t len, u32 peek)
++	__unkernel_import(wasm_tcp_receive);
++/* How many bytes there are to receive. */
++long wasm_tcp_unread(u32 handle)
++	__unkernel_import(wasm_tcp_unread);
++/* This side sends no more. */
++void wasm_tcp_end(u32 handle)
++	__unkernel_import(wasm_tcp_end);
++void wasm_tcp_close(u32 handle, u32 abort)
++	__unkernel_import(wasm_tcp_close);
++/* In seconds. @count 0: none. */
++void wasm_tcp_keepalive(u32 handle, u32 idle, u32 interval, u32 count)
++	__unkernel_import(wasm_tcp_keepalive);
++/* Why it failed (a positive number), once, or 0. */
++int wasm_tcp_error(u32 handle)
++	__unkernel_import(wasm_tcp_error);
++/*
++ * Wait for events, for @timeout_ns (< 0: any time), or until *@interrupts,
++ * the word of this CPU, is not 0. One CPU at a time. While none waits, and
++ * not all are idle, the host raises WASM_IRQ_TCP on CPU 0 for events.
++ */
++int wasm_tcp_wait(u32 *interrupts, struct wasm_tcp_event *events, u32 max,
++		  long long timeout_ns)
++	__unkernel_import(wasm_tcp_wait);
+ #endif
+ 
+ /* Bits set by the host in wasm_host_irqs (see irq.h). */
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -25,6 +25,7 @@
+ #include <asm/time.h>
+ #include <asm/tlbflush.h>
+ #include <asm/wasm.h>
++#include <net/kwtcp.h>
+ 
+ /*
+  * Written by the host (any time the kernel is suspended; on SMP with an
+@@ -191,6 +192,10 @@ bool wasm_poll_irqs(struct pt_regs *regs)
+ 		kw_prof_tick(regs);
+ 		pending &= ~BIT(WASM_IRQ_PROFILE);
+ 	}
++	if (pending & BIT(WASM_IRQ_TCP)) {
++		kwtcp_interrupt();
++		pending &= ~BIT(WASM_IRQ_TCP);
++	}
+ 	for (irq = 0; pending; irq++, pending >>= 1)
+ 		if (pending & 1)
+ 			generic_handle_irq(irq);
+@@ -338,6 +343,37 @@ void kw_cond_resched_poll(void)
+ 		kw_poll_clock();
+ }
+ 
++#ifdef CONFIG_KWTCP
++bool kwtcp_may_idle(int cpu)
++{
++	return cpu || wasm_stdin_gone() || num_online_cpus() == 1;
++}
++
++/* How late a machine of one CPU sees console input that it does not wait for. */
++#define KW_STDIN_POLL_NS	(5 * NSEC_PER_MSEC)
++
++/* CPU 0 has nothing to run: true if it has waited for connections. */
++static bool kw_idle_tcp(long long timeout)
++{
++	bool input = !wasm_stdin_gone();
++
++	if (!kwtcp_may_idle(0))
++		return false;
++	if (input && (timeout < 0 || timeout > KW_STDIN_POLL_NS))
++		timeout = KW_STDIN_POLL_NS;
++	if (!kwtcp_idle(timeout))
++		return false;
++	if (input)
++		wasm_yield();
++	return true;
++}
++#else
++static bool kw_idle_tcp(long long timeout)
++{
++	return false;
++}
++#endif
++
+ /*
+  * CPU 0 has nothing to run: sleep in the host until @timeout (ns, -1: none)
+  * or a host event. Once init runs, the first long enough idle brings up
+@@ -345,7 +381,7 @@ void kw_cond_resched_poll(void)
+  */
+ static void kw_idle(long long timeout)
+ {
+-	if (kw_smp_idle(timeout))
++	if (kw_smp_idle(timeout) || kw_idle_tcp(timeout))
+ 		return;
+ 	wasm_idle(timeout);
+ }
+@@ -388,7 +424,7 @@ void arch_cpu_idle(void)
+ 		__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
+ 		if (smp_processor_id() == 0)
+ 			kw_idle(timeout);	/* the host's devices may wake it too */
+-		else
++		else if (!kwtcp_idle(timeout))
+ 			/* Until an IPI (kw_irq_raise()) or the timer; no JSPI needed. */
+ 			__builtin_wasm_memory_atomic_wait32((int *)kw_this_irq_word(),
+ 							    0, timeout);
+diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
+--- a/arch/wasm/kernel/wasi.c
++++ b/arch/wasm/kernel/wasi.c
+@@ -242,6 +242,11 @@ ssize_t wasm_console_read(u8 *buf, size_t count)
+ 	return wasi_nbytes;
+ }
+ 
++bool wasm_stdin_gone(void)
++{
++	return READ_ONCE(wasi_stdin_gone);
++}
++
+ void wasm_idle(long long timeout_ns)
+ {
+ 	unsigned int n = 0;
+diff --git a/drivers/net/kwnet.c b/drivers/net/kwnet.c
+--- a/drivers/net/kwnet.c
++++ b/drivers/net/kwnet.c
+@@ -20,6 +20,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
++#include <linux/kwnet.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+ #include <linux/skbuff.h>
+@@ -187,6 +188,11 @@ static const struct net_device_ops kwnet_ops = {
+ 	.ndo_validate_addr	= eth_validate_addr,
+ };
+ 
++bool dev_is_kwnet(const struct net_device *dev)
++{
++	return dev->netdev_ops == &kwnet_ops;
++}
++
+ static int __init kwnet_init(void)
+ {
+ 	struct net_device *dev;
+diff --git a/include/linux/kwnet.h b/include/linux/kwnet.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/kwnet.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_KWNET_H
++#define _LINUX_KWNET_H
++
++#include <linux/types.h>
++
++struct net_device;
++
++/* Whether @dev is the way to the host's network (drivers/net/kwnet.c). */
++bool dev_is_kwnet(const struct net_device *dev);
++
++#endif /* _LINUX_KWNET_H */
+diff --git a/include/net/kwtcp.h b/include/net/kwtcp.h
+new file mode 100644
+--- /dev/null
++++ b/include/net/kwtcp.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* TCP connections that the host's kernel makes (net/ipv4/kwtcp.c). */
++#ifndef _NET_KWTCP_H
++#define _NET_KWTCP_H
++
++#include <linux/types.h>
++
++struct sock;
++struct socket;
++
++#ifdef CONFIG_KWTCP
++/*
++ * tcp_connect() of a socket that has a route. True: the host connects, or
++ * *@err says why it does not.
++ */
++bool kwtcp_connect(struct sock *sk, int *err);
++/* @newsock has just got @newsk. */
++void kwtcp_accepted(struct socket *newsock, struct sock *newsk);
++/* @sk listens. */
++void kwtcp_listening(struct sock *sk);
++
++/*
++ * This CPU has nothing to do: wait in the host for events of the connections,
++ * for @timeout ns (-1: any time), or until the CPU has an interrupt. False:
++ * another CPU does so already, or there are none. Interrupts are off.
++ */
++bool kwtcp_idle(long long timeout);
++/* WASM_IRQ_TCP: kwtcp_idle() has got events, or the host has some and no CPU waits. */
++void kwtcp_interrupt(void);
++#else
++static inline bool kwtcp_connect(struct sock *sk, int *err)
++{
++	return false;
++}
++static inline void kwtcp_accepted(struct socket *newsock, struct sock *newsk) { }
++static inline void kwtcp_listening(struct sock *sk) { }
++static inline bool kwtcp_idle(long long timeout)
++{
++	return false;
++}
++static inline void kwtcp_interrupt(void) { }
++#endif
++
++#endif /* _NET_KWTCP_H */
+diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig
+--- a/net/ipv4/Kconfig
++++ b/net/ipv4/Kconfig
+@@ -301,6 +301,16 @@ config SYN_COOKIES
+ 
+ 	  If unsure, say N.
+ 
++config KWTCP
++	bool "TCP connections of the unkernel host"
++	depends on KW_UNIKERNEL && SMP && KWNET
++	select SYN_COOKIES
++	default y
++	help
++	  Connections through the host's network device, and those to the
++	  ports that the host publishes, are sockets of the host instead of
++	  packets that it would take apart, if it says that it can do so.
++
+ config NET_IPVTI
+ 	tristate "Virtual (secure) IP: tunneling"
+ 	select INET_TUNNEL
+diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile
+--- a/net/ipv4/Makefile
++++ b/net/ipv4/Makefile
+@@ -32,6 +32,7 @@ udp_tunnel-y := udp_tunnel_core.o udp_tunnel_nic.o
+ obj-$(CONFIG_NET_UDP_TUNNEL) += udp_tunnel.o
+ obj-$(CONFIG_NET_IPVTI) += ip_vti.o
+ obj-$(CONFIG_SYN_COOKIES) += syncookies.o
++obj-$(CONFIG_KWTCP) += kwtcp.o
+ obj-$(CONFIG_INET_AH) += ah4.o
+ obj-$(CONFIG_INET_ESP) += esp4.o
+ obj-$(CONFIG_INET_ESP_OFFLOAD) += esp4_offload.o
+diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c
+--- a/net/ipv4/af_inet.c
++++ b/net/ipv4/af_inet.c
+@@ -102,6 +102,7 @@
+ #include <net/gro.h>
+ #include <net/gso.h>
+ #include <net/tcp.h>
++#include <net/kwtcp.h>
+ #include <net/psp.h>
+ #include <net/udp.h>
+ #include <net/ping.h>
+@@ -229,6 +230,7 @@ int __inet_listen_sk(struct sock *sk, int backlog)
+ 		tcp_call_bpf(sk, BPF_SOCK_OPS_TCP_LISTEN_CB);
+ 		bpf_tcp_ops_call(listen, sk);
+ 	}
++	kwtcp_listening(sk);
+ 	return 0;
+ }
+ 
+@@ -777,6 +779,7 @@ void __inet_accept(struct socket *sock, struct socket *newsock, struct sock *new
+ 	if (test_bit(SOCK_SUPPORT_ZC, &sock->flags))
+ 		set_bit(SOCK_SUPPORT_ZC, &newsock->flags);
+ 	sock_graft(newsk, newsock);
++	kwtcp_accepted(newsock, newsk);
+ 
+ 	newsock->state = SS_CONNECTED;
+ }
+diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
+new file mode 100644
+--- /dev/null
++++ b/net/ipv4/kwtcp.c
+@@ -0,0 +1,1087 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * kwtcp: TCP connections that the host's kernel makes.
++ *
++ * A connection to a place behind the host's network device (kwnet) need not
++ * be one of this kernel's, whose packets the host would take apart again: it
++ * can be a socket of the host. The same is true of those that come to a port
++ * that the host publishes. Programs do not see a difference. The socket here
++ * is a TCP socket as any other, bound, hashed and with a state, but it never
++ * sends or gets a packet: kwtcp_prot, which it gets when it connects or is
++ * accepted, has the host send and receive, from the memory of the caller.
++ *
++ * The host says when something happens to a connection: that something came,
++ * or that there is room again, once for each time. A CPU waits for these
++ * events when it has nothing to do (kwtcp_idle()), one CPU at a time; while
++ * none does, the host interrupts CPU 0 when there are some. Those that a
++ * socket is ready for are kept in its kwtcp.ready until the host has no more
++ * data, or no more room, and no event came meanwhile.
++ *
++ * Without such a host, and between sockets of this machine, all is as before.
++ */
++
++#include <linux/cpumask.h>
++#include <linux/init.h>
++#include <linux/kwnet.h>
++#include <linux/net.h>
++#include <linux/percpu.h>
++#include <linux/sched/signal.h>
++#include <linux/skbuff.h>
++#include <linux/timer.h>
++#include <linux/uio.h>
++#include <linux/workqueue.h>
++#include <linux/xarray.h>
++#include <asm/ioctls.h>
++#include <asm/irq.h>
++#include <asm/wasm.h>
++#include <net/inet_common.h>
++#include <net/inet_hashtables.h>
++#include <net/kwtcp.h>
++#include <net/route.h>
++#include <net/tcp.h>
++
++/* Bits of kwtcp.ready beside those of WASM_TCP_*. */
++#define KWTCP_UNSURE	BIT(4)	/* readable, if the host has not given all of it already */
++#define KWTCP_EVENT	BIT(5)	/* from here on: the number of events */
++
++/* What one call of the host moves, at most. */
++#define KWTCP_CHUNK	SZ_32K
++
++struct kwtcp {
++	struct sock *sk;	/* with a reference; NULL before there is one */
++	u32 id;			/* what the host calls it */
++	int handle;		/* what it calls the host's socket */
++	atomic_t ready;
++	u32 received_in;	/* kwtcp_round, when it last received */
++	struct rcu_head rcu;
++};
++
++static DEFINE_XARRAY_FLAGS(kwtcp_all, XA_FLAGS_ALLOC | XA_FLAGS_LOCK_BH);
++static u32 kwtcp_next_id;
++
++/* A port of this machine that the host publishes. */
++struct kwtcp_port {
++	struct work_struct work;	/* accept, in a bottom half */
++	struct timer_list again;	/* when there was no room */
++	struct kwtcp *spare;		/* for the next connection */
++	u32 number;			/* the host's */
++	u32 turn;			/* of those that share the port */
++	__be32 address;			/* of the last that listened, or 0 */
++	u16 port;
++};
++
++#define KWTCP_MAX_PORTS	64
++static struct kwtcp_port *kwtcp_ports;
++static unsigned int kwtcp_num_ports;
++
++struct kwtcp_cpu {
++	struct work_struct work;
++	u32 round;
++	u32 count;
++	struct wasm_tcp_event events[32];
++};
++static DEFINE_PER_CPU(struct kwtcp_cpu, kwtcp_cpus);
++
++/* The CPU that waits in the host, or -1. */
++static int kwtcp_waiter = -1;
++/* How often one has begun to. */
++static u32 kwtcp_round;
++
++static DEFINE_STATIC_KEY_FALSE(kwtcp_on);
++
++static struct proto kwtcp_prot __read_mostly;
++static struct proto_ops kwtcp_ops __read_mostly;
++static struct tcp_ulp_ops kwtcp_ulp = { .name = "host" };
++
++/* Under RCU, or with the socket locked. */
++static struct kwtcp *kwtcp_of(const struct sock *sk)
++{
++	return rcu_dereference_check(inet_csk(sk)->icsk_ulp_data,
++				     lockdep_sock_is_held(sk));
++}
++
++static struct kwtcp *kwtcp_alloc(gfp_t gfp)
++{
++	struct kwtcp *k = kzalloc(sizeof(*k), gfp);
++
++	if (!k)
++		return NULL;
++	k->handle = -1;
++	if (xa_alloc_cyclic_bh(&kwtcp_all, &k->id, k, XA_LIMIT(0, INT_MAX),
++			       &kwtcp_next_id, gfp) < 0) {
++		kfree(k);
++		return NULL;
++	}
++	return k;
++}
++
++static void kwtcp_free_rcu(struct rcu_head *rcu)
++{
++	struct kwtcp *k = container_of(rcu, struct kwtcp, rcu);
++
++	if (k->sk)
++		sock_put(k->sk);
++	kfree(k);
++}
++
++static void kwtcp_free(struct kwtcp *k, bool abort)
++{
++	xa_erase_bh(&kwtcp_all, k->id);
++	if (k->handle >= 0)
++		wasm_tcp_close(k->handle, abort);
++	call_rcu(&k->rcu, kwtcp_free_rcu);
++}
++
++static void kwtcp_attach(struct sock *sk, struct kwtcp *k)
++{
++	sock_hold(sk);
++	inet_csk(sk)->icsk_ulp_ops = &kwtcp_ulp;
++	rcu_assign_pointer(inet_csk(sk)->icsk_ulp_data, k);
++	WRITE_ONCE(sk->sk_prot, &kwtcp_prot);
++	if (sk->sk_socket)
++		WRITE_ONCE(sk->sk_socket->ops, &kwtcp_ops);
++	/* An event finds the socket, or kwtcp_update() after this the event. */
++	smp_store_mb(k->sk, sk);
++}
++
++/* @sk is a socket as before it connected, but for its state. */
++static void kwtcp_detach(struct sock *sk, bool abort)
++{
++	struct kwtcp *k = kwtcp_of(sk);
++
++	if (!k)
++		return;
++	inet_csk(sk)->icsk_ulp_ops = NULL;
++	RCU_INIT_POINTER(inet_csk(sk)->icsk_ulp_data, NULL);
++	WRITE_ONCE(sk->sk_prot, &tcp_prot);
++	if (sk->sk_socket)
++		WRITE_ONCE(sk->sk_socket->ops, &inet_stream_ops);
++	kwtcp_free(k, abort);
++}
++
++/* ---- What it is ready for ---- */
++
++/* Set @bits. What they were before. */
++static int kwtcp_set_ready(struct kwtcp *k, int bits)
++{
++	int seen = atomic_read(&k->ready);
++
++	/* There is always something to read then: the end, or the error. */
++	if (bits & (WASM_TCP_ENDED | WASM_TCP_FAILED))
++		bits |= WASM_TCP_READABLE;
++	while (!atomic_try_cmpxchg(&k->ready, &seen,
++				   (seen | bits) + KWTCP_EVENT))
++		;
++	return seen;
++}
++
++/* The host had no more for @bits, when kwtcp.ready was still @seen or later. */
++static void kwtcp_clear_ready(struct kwtcp *k, int seen, int bits)
++{
++	if (seen & WASM_TCP_FAILED)
++		return;
++	if (seen & WASM_TCP_ENDED)
++		bits &= ~WASM_TCP_READABLE;
++	if (!bits)
++		return;
++	/* Or else an event came. */
++	atomic_try_cmpxchg(&k->ready, &seen, seen & ~bits);
++}
++
++/* Whether there are @target bytes to receive, or as many as there will be. */
++static bool kwtcp_readable(struct kwtcp *k, int target)
++{
++	int seen = atomic_read(&k->ready);
++	long unread;
++
++	if (!(seen & WASM_TCP_READABLE))
++		return false;
++	if (seen & (WASM_TCP_ENDED | WASM_TCP_FAILED))
++		return true;
++	if (!(seen & KWTCP_UNSURE) && target <= 1)
++		return true;
++	unread = wasm_tcp_unread(k->handle);
++	if (unread <= 0)
++		kwtcp_clear_ready(k, seen, WASM_TCP_READABLE | KWTCP_UNSURE);
++	return unread >= target;
++}
++
++static bool kwtcp_is_ready(struct sock *sk, int bit)
++{
++	struct kwtcp *k;
++	bool ready;
++
++	rcu_read_lock();
++	k = kwtcp_of(sk);
++	ready = !k || (atomic_read(&k->ready) & bit);
++	rcu_read_unlock();
++	return ready || READ_ONCE(sk->sk_err) ||
++	       inet_sk_state_load(sk) == TCP_CLOSE ||
++	       (READ_ONCE(sk->sk_shutdown) &
++		(bit == WASM_TCP_READABLE ? RCV_SHUTDOWN : SEND_SHUTDOWN));
++}
++
++/*
++ * Wait until @sk, which is locked, is ready for @bit, or never will be. With
++ * an error, it may not be a connection of the host's any more.
++ */
++static int kwtcp_wait(struct sock *sk, int bit, long *timeo)
++{
++	int nospace = bit == WASM_TCP_WRITABLE ? SOCKWQ_ASYNC_NOSPACE :
++						 SOCKWQ_ASYNC_WAITDATA;
++	DEFINE_WAIT_FUNC(wait, woken_wake_function);
++	int ready;
++
++	if (!*timeo)
++		return -EAGAIN;
++	if (signal_pending(current))
++		return sock_intr_errno(*timeo);
++	add_wait_queue(sk_sleep(sk), &wait);
++	sk_set_bit(nospace, sk);
++	ready = sk_wait_event(sk, timeo, kwtcp_is_ready(sk, bit), &wait);
++	sk_clear_bit(nospace, sk);
++	remove_wait_queue(sk_sleep(sk), &wait);
++	if (ready < 0)
++		return ready;
++	return kwtcp_of(sk) ? 0 : -EPIPE;
++}
++
++/* ---- Its state ---- */
++
++static void kwtcp_set_host_keepalive(struct sock *sk, struct kwtcp *k, bool on)
++{
++	const struct tcp_sock *tp = tcp_sk(sk);
++
++	wasm_tcp_keepalive(k->handle, keepalive_time_when(tp) / HZ,
++			   keepalive_intvl_when(tp) / HZ,
++			   on ? keepalive_probes(tp) : 0);
++}
++
++/* The connection has failed. The socket is locked, bottom halves are off. */
++static void kwtcp_fail(struct sock *sk, int err)
++{
++	if (sk->sk_state != TCP_CLOSE)
++		tcp_done_with_error(sk, err);
++}
++
++/* The other side has ended its half: as tcp_fin(). */
++static void kwtcp_end(struct sock *sk)
++{
++	WRITE_ONCE(sk->sk_shutdown, sk->sk_shutdown | RCV_SHUTDOWN);
++	sock_set_flag(sk, SOCK_DONE);
++	if (sk->sk_state == TCP_FIN_WAIT2) {
++		tcp_done(sk);
++	} else {
++		tcp_set_state(sk, TCP_CLOSE_WAIT);
++		sk->sk_state_change(sk);
++	}
++	sk_wake_async(sk, SOCK_WAKE_WAITD,
++		      sk->sk_state == TCP_CLOSE ? POLL_HUP : POLL_IN);
++}
++
++/*
++ * Have the state of @sk follow from what the host said. Its lock is held, and
++ * not by a task that is in the middle of something; bottom halves are off.
++ */
++static void kwtcp_update(struct sock *sk, struct kwtcp *k)
++{
++	int ready = atomic_read(&k->ready);
++
++	if (sk->sk_state == TCP_CLOSE)
++		return;
++	if (ready & WASM_TCP_FAILED) {
++		int err;
++
++		/* The host says that once. Who sends or receives may have got it. */
++		atomic_andnot(WASM_TCP_FAILED, &k->ready);
++		err = wasm_tcp_error(k->handle);
++		if (err) {
++			kwtcp_fail(sk, err);
++			return;
++		}
++	}
++	if (sk->sk_state == TCP_SYN_SENT) {
++		if (!(ready & WASM_TCP_WRITABLE))
++			return;
++		tcp_set_state(sk, TCP_ESTABLISHED);
++		if (sock_flag(sk, SOCK_KEEPOPEN))
++			kwtcp_set_host_keepalive(sk, k, true);
++		sk->sk_state_change(sk);
++		sk_wake_async(sk, SOCK_WAKE_IO, POLL_OUT);
++	}
++	if ((ready & WASM_TCP_ENDED) && !sock_flag(sk, SOCK_DONE))
++		kwtcp_end(sk);
++}
++
++static void kwtcp_release_cb(struct sock *sk)
++{
++	struct kwtcp *k = kwtcp_of(sk);
++
++	tcp_release_cb(sk);
++	if (k)
++		kwtcp_update(sk, k);
++}
++
++static void kwtcp_event(const struct wasm_tcp_event *event, u32 round)
++{
++	int what = event->what & WASM_TCP_EVENTS;
++	struct kwtcp *k;
++	struct sock *sk;
++	int before;
++
++	rcu_read_lock();
++	k = xa_load(&kwtcp_all, event->id);
++	if (!k)
++		goto out;
++	/* It may have received since what the host has seen there. */
++	if ((what & WASM_TCP_READABLE) &&
++	    (int)(READ_ONCE(k->received_in) - round) >= 0)
++		what |= KWTCP_UNSURE;
++	before = kwtcp_set_ready(k, what);
++	sk = READ_ONCE(k->sk);
++	if (!sk)
++		goto out;	/* kwtcp_accept() has not finished */
++	bh_lock_sock(sk);
++	if (kwtcp_of(sk) == k) {
++		/* Or else kwtcp_release_cb() does it. */
++		if (!sock_owned_by_user(sk))
++			kwtcp_update(sk, k);
++		if (what & WASM_TCP_READABLE)
++			sk->sk_data_ready(sk);
++		if (what & ~before & WASM_TCP_WRITABLE)
++			sk->sk_write_space(sk);
++	}
++	bh_unlock_sock(sk);
++out:
++	rcu_read_unlock();
++}
++
++/* ---- Of the socket ---- */
++
++/* Memory for the host to read or write: at most *@len bytes. */
++static void *kwtcp_buffer(struct sock *sk, size_t *len)
++{
++	struct page_frag *frag = sk_page_frag(sk);
++
++	if (!skb_page_frag_refill(KWTCP_CHUNK, frag, sk->sk_allocation))
++		return NULL;
++	*len = min_t(size_t, *len, frag->size - frag->offset);
++	return page_address(frag->page) + frag->offset;
++}
++
++/*
++ * As much of @len bytes as the host has now. 0: none, and the state of @sk
++ * says whether there will be more.
++ */
++static ssize_t kwtcp_receive(struct sock *sk, struct kwtcp *k,
++			     struct msghdr *msg, size_t len, int flags)
++{
++	int seen = atomic_read(&k->ready);
++	ssize_t n;
++	void *buf;
++
++	if (!(seen & WASM_TCP_READABLE))
++		return 0;
++	buf = kwtcp_buffer(sk, &len);
++	if (!buf)
++		return -ENOMEM;
++	n = wasm_tcp_receive(k->handle, buf, len, !!(flags & MSG_PEEK));
++	/* A round that begins later sees that this is gone. */
++	smp_mb();
++	WRITE_ONCE(k->received_in, READ_ONCE(kwtcp_round));
++	if (n > 0) {
++		if (flags & MSG_PEEK)
++			;
++		else if (n < len)
++			kwtcp_clear_ready(k, seen, WASM_TCP_READABLE | KWTCP_UNSURE);
++		else
++			atomic_or(KWTCP_UNSURE, &k->ready);
++		/* What does not fit into bad memory is lost. */
++		if (!(flags & MSG_TRUNC) &&
++		    copy_to_iter(buf, n, &msg->msg_iter) != n)
++			return -EFAULT;
++		return n;
++	}
++	if (n == -EAGAIN) {
++		kwtcp_clear_ready(k, seen, WASM_TCP_READABLE | KWTCP_UNSURE);
++		return 0;
++	}
++	local_bh_disable();
++	if (n < 0) {
++		kwtcp_fail(sk, -n);
++	} else {
++		/* Before the event that says so. */
++		kwtcp_set_ready(k, WASM_TCP_ENDED);
++		kwtcp_update(sk, k);
++	}
++	local_bh_enable();
++	return 0;
++}
++
++static int kwtcp_recvmsg(struct sock *sk, struct msghdr *msg, size_t len,
++			 int flags)
++{
++	bool wants_unread = false;
++	struct kwtcp *k;
++	size_t target;
++	ssize_t n = 0;
++	int copied = 0;
++	long timeo;
++
++	if (unlikely(flags & MSG_ERRQUEUE))
++		return inet_recv_error(sk, msg, len);
++	/* There is no urgent data: the host has it among the rest. */
++	if (unlikely(flags & MSG_OOB))
++		return -EINVAL;
++
++	lock_sock(sk);
++	k = kwtcp_of(sk);
++	if (unlikely(!k)) {
++		/* Disconnected meanwhile. */
++		release_sock(sk);
++		return tcp_recvmsg(sk, msg, len, flags);
++	}
++	timeo = sock_rcvtimeo(sk, flags & MSG_DONTWAIT);
++	target = sock_rcvlowat(sk, flags & MSG_WAITALL, len);
++
++	while (copied < len) {
++		/* In every state: there can be data before an end, or an error. */
++		n = kwtcp_receive(sk, k, msg, len - copied, flags);
++		if (n < 0)
++			break;
++		if (n > 0) {
++			copied += n;
++			if (flags & MSG_PEEK)
++				break;	/* it would be the same again */
++			continue;
++		}
++		if (copied >= target || (copied && !timeo))
++			break;
++		if (sock_flag(sk, SOCK_DONE))
++			break;
++		if (READ_ONCE(sk->sk_err)) {
++			if (!copied)
++				n = sock_error(sk);
++			break;
++		}
++		if (sk->sk_shutdown & RCV_SHUTDOWN)
++			break;
++		if (sk->sk_state == TCP_CLOSE) {
++			n = -ENOTCONN;
++			break;
++		}
++		n = kwtcp_wait(sk, WASM_TCP_READABLE, &timeo);
++		if (n < 0)
++			break;
++	}
++	if (!copied && n < 0)
++		copied = n;
++	if (copied >= 0 && (tcp_sk(sk)->recvmsg_inq | msg->msg_get_inq)) {
++		k = kwtcp_of(sk);
++		msg->msg_inq = k ? max(wasm_tcp_unread(k->handle), 0L) : 0;
++		if (!msg->msg_inq && sock_flag(sk, SOCK_DONE))
++			msg->msg_inq = 1;	/* as tcp_inq_hint() */
++		wants_unread = tcp_sk(sk)->recvmsg_inq;
++	}
++	release_sock(sk);
++
++	if (wants_unread)
++		put_cmsg(msg, SOL_TCP, TCP_CM_INQ, sizeof(msg->msg_inq),
++			 &msg->msg_inq);
++	return copied;
++}
++
++/* Send as much of @msg as the host has room for now. 0: none, or it failed. */
++static ssize_t kwtcp_send(struct sock *sk, struct kwtcp *k, struct msghdr *msg)
++{
++	int seen = atomic_read(&k->ready);
++	size_t len = msg_data_left(msg);
++	ssize_t n;
++	void *buf;
++
++	if (!(seen & WASM_TCP_WRITABLE))
++		return 0;
++	buf = kwtcp_buffer(sk, &len);
++	if (!buf)
++		return -ENOMEM;
++	n = copy_from_iter(buf, len, &msg->msg_iter);
++	if (n != len) {
++		iov_iter_revert(&msg->msg_iter, n);
++		return -EFAULT;
++	}
++	n = wasm_tcp_send(k->handle, buf, len);
++	if (n < (ssize_t)len) {
++		iov_iter_revert(&msg->msg_iter, len - max_t(ssize_t, n, 0));
++		if (n >= 0 || n == -EAGAIN) {
++			kwtcp_clear_ready(k, seen, WASM_TCP_WRITABLE);
++		} else {
++			local_bh_disable();
++			kwtcp_fail(sk, -n);
++			local_bh_enable();
++		}
++	}
++	return max_t(ssize_t, n, 0);
++}
++
++static int kwtcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
++{
++	struct ubuf_info *uarg = NULL;
++	int flags = msg->msg_flags;
++	struct kwtcp *k;
++	int copied = 0;
++	ssize_t n = 0;
++	long timeo;
++
++	if (unlikely(flags & MSG_FASTOPEN))
++		return -EISCONN;
++
++	lock_sock(sk);
++	k = kwtcp_of(sk);
++	if (unlikely(!k)) {
++		release_sock(sk);
++		return tcp_sendmsg(sk, msg, size);
++	}
++	if ((flags & MSG_ZEROCOPY) && size && sock_flag(sk, SOCK_ZEROCOPY)) {
++		/* Who asked for it waits to hear that the memory is free. */
++		uarg = msg_zerocopy_realloc(sk, size, NULL, false);
++		if (!uarg) {
++			n = -ENOBUFS;
++			goto out;
++		}
++		uarg_to_msgzc(uarg)->zerocopy = 0;
++	}
++	timeo = sock_sndtimeo(sk, flags & MSG_DONTWAIT);
++	if ((1 << sk->sk_state) & ~(TCPF_ESTABLISHED | TCPF_CLOSE_WAIT)) {
++		n = sk_stream_wait_connect(sk, &timeo);
++		if (n)
++			goto out;
++	}
++	while (1) {
++		k = kwtcp_of(sk);
++		n = -EPIPE;
++		if (!k || READ_ONCE(sk->sk_err) ||
++		    (sk->sk_shutdown & SEND_SHUTDOWN))
++			break;
++		n = 0;
++		if (!msg_data_left(msg))
++			break;
++		n = kwtcp_send(sk, k, msg);
++		if (n < 0)
++			break;
++		copied += n;
++		if (!n && !kwtcp_is_ready(sk, WASM_TCP_WRITABLE)) {
++			n = kwtcp_wait(sk, WASM_TCP_WRITABLE, &timeo);
++			if (n < 0)
++				break;
++		}
++	}
++out:
++	if (copied || n >= 0) {
++		n = copied;
++		net_zcopy_put(uarg);
++	} else {
++		n = sk_stream_error(sk, flags, n);
++		net_zcopy_put_abort(uarg, true);
++	}
++	release_sock(sk);
++	return n;
++}
++
++static __poll_t kwtcp_poll(struct file *file, struct socket *sock,
++			   poll_table *wait)
++{
++	struct sock *sk = sock->sk;
++	__poll_t mask = 0;
++	struct kwtcp *k;
++	u8 shutdown;
++	int state;
++
++	sock_poll_wait(file, sock, wait);
++
++	/* As tcp_poll(), which explains it. */
++	state = inet_sk_state_load(sk);
++	shutdown = READ_ONCE(sk->sk_shutdown);
++	if (shutdown == SHUTDOWN_MASK || state == TCP_CLOSE) {
++		mask |= EPOLLHUP;
++		smp_rmb();
++	}
++	if (shutdown & RCV_SHUTDOWN)
++		mask |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
++	if (state != TCP_SYN_SENT) {
++		rcu_read_lock();
++		k = kwtcp_of(sk);
++		if (k && !(mask & EPOLLIN) &&
++		    kwtcp_readable(k, sock_rcvlowat(sk, 0, INT_MAX)))
++			mask |= EPOLLIN | EPOLLRDNORM;
++		if ((shutdown & SEND_SHUTDOWN) ||
++		    (k && (atomic_read(&k->ready) & WASM_TCP_WRITABLE)))
++			mask |= EPOLLOUT | EPOLLWRNORM;
++		else
++			sk_set_bit(SOCKWQ_ASYNC_NOSPACE, sk);
++		rcu_read_unlock();
++	}
++	if (READ_ONCE(sk->sk_err) ||
++	    !skb_queue_empty_lockless(&sk->sk_error_queue))
++		mask |= EPOLLERR;
++	return mask;
++}
++
++static int kwtcp_ioctl(struct sock *sk, int cmd, int *karg)
++{
++	struct kwtcp *k;
++
++	switch (cmd) {
++	case SIOCINQ:
++		rcu_read_lock();
++		k = kwtcp_of(sk);
++		*karg = k ? clamp(wasm_tcp_unread(k->handle), 0L, (long)INT_MAX) : 0;
++		rcu_read_unlock();
++		return 0;
++	case SIOCOUTQ:
++	case SIOCOUTQNSD:
++		*karg = 0;	/* the host has it */
++		return 0;
++	default:
++		return tcp_ioctl(sk, cmd, karg);
++	}
++}
++
++static void kwtcp_keepalive(struct sock *sk, int on)
++{
++	struct kwtcp *k = kwtcp_of(sk);
++
++	if (k)
++		kwtcp_set_host_keepalive(sk, k, on);
++}
++
++static int kwtcp_setsockopt(struct sock *sk, int level, int optname,
++			    sockptr_t optval, unsigned int optlen)
++{
++	int err;
++
++	if (level == SOL_TCP && optname == TCP_REPAIR)
++		return -EPERM;	/* its queues are not here */
++	err = tcp_setsockopt(sk, level, optname, optval, optlen);
++	if (err || level != SOL_TCP)
++		return err;
++	switch (optname) {
++	case TCP_KEEPIDLE:
++	case TCP_KEEPINTVL:
++	case TCP_KEEPCNT:
++		lock_sock(sk);
++		/* It may have started its own. */
++		if (kwtcp_of(sk) && sock_flag(sk, SOCK_KEEPOPEN)) {
++			tcp_clear_xmit_timers(sk);
++			kwtcp_keepalive(sk, true);
++		}
++		release_sock(sk);
++	}
++	return 0;
++}
++
++static void kwtcp_shutdown(struct sock *sk, int how)
++{
++	struct kwtcp *k = kwtcp_of(sk);
++
++	if (!k) {
++		tcp_shutdown(sk, how);
++		return;
++	}
++	if (!(how & SEND_SHUTDOWN))
++		return;
++	if (sk->sk_state == TCP_ESTABLISHED) {
++		wasm_tcp_end(k->handle);
++		tcp_set_state(sk, TCP_FIN_WAIT2);
++	} else if (sk->sk_state == TCP_CLOSE_WAIT) {
++		wasm_tcp_end(k->handle);
++		local_bh_disable();
++		tcp_done(sk);
++		local_bh_enable();
++	}
++}
++
++static int kwtcp_disconnect(struct sock *sk, int flags)
++{
++	kwtcp_detach(sk, true);
++	/* Of one that is not closed, tcp_disconnect() would tell the other side. */
++	if (sk->sk_state != TCP_CLOSE) {
++		tcp_set_state(sk, TCP_CLOSE);
++		WRITE_ONCE(sk->sk_err, ECONNRESET);
++	}
++	return tcp_disconnect(sk, flags);
++}
++
++static void kwtcp_close(struct sock *sk, long timeout)
++{
++	lock_sock(sk);
++	kwtcp_detach(sk, sock_flag(sk, SOCK_LINGER) && !sk->sk_lingertime);
++	if (sk->sk_state != TCP_CLOSE)
++		tcp_set_state(sk, TCP_CLOSE);
++	release_sock(sk);
++	tcp_close(sk, timeout);
++}
++
++/* Of one that no program ever had: inet_csk_listen_stop(). */
++static void kwtcp_destroy(struct sock *sk)
++{
++	kwtcp_detach(sk, true);
++	tcp_prot.destroy(sk);
++}
++
++/* ---- Connections to outside ---- */
++
++bool kwtcp_connect(struct sock *sk, int *err)
++{
++	const struct inet_sock *inet = inet_sk(sk);
++	const struct dst_entry *dst;
++	struct kwtcp *k;
++
++	if (!static_branch_unlikely(&kwtcp_on) || sk->sk_family != AF_INET ||
++	    tcp_sk(sk)->repair)
++		return false;
++	dst = __sk_dst_get(sk);
++	if (!dst || !dev_is_kwnet(dst->dev))
++		return false;
++	if (tcp_sk(sk)->fastopen_req && tcp_sk(sk)->fastopen_req->data) {
++		*err = -EOPNOTSUPP;	/* connect(), and then send */
++		return true;
++	}
++	tcp_free_fastopen_req(tcp_sk(sk));
++	k = kwtcp_alloc(sk->sk_allocation);
++	if (!k) {
++		*err = -ENOBUFS;
++		return true;
++	}
++	kwtcp_attach(sk, k);
++	*err = wasm_tcp_connect(k->id, inet->inet_daddr, ntohs(inet->inet_dport));
++	if (*err < 0) {
++		kwtcp_detach(sk, true);
++		return true;
++	}
++	/* Events before this wait until the socket is released. */
++	k->handle = *err;
++	*err = 0;
++	return true;
++}
++
++/* ---- Connections from outside ---- */
++
++/* Of no device, so that no packet of this machine is for it. */
++#define KWTCP_NO_DEVICE	INT_MAX
++
++/*
++ * A socket for a connection from @from, locked, and *@asked, with which it can
++ * go on the queue of @lsk: the way of a SYN cookie, that is of a connection of
++ * which the first thing seen is the packet that completes it.
++ */
++static struct sock *kwtcp_child(struct sock *lsk,
++				const struct kwtcp_port *port, __be32 from,
++				u16 from_port, struct request_sock **asked)
++{
++	struct tcp_options_received no_options = {};
++	struct request_sock *req;
++	struct sock *child = NULL;
++	bool is_owner;
++	struct rtable *route;
++	struct sk_buff *skb;
++	struct tcphdr *th;
++	struct iphdr *iph;
++
++	skb = alloc_skb(sizeof(*iph) + sizeof(*th), GFP_ATOMIC);
++	if (!skb)
++		return NULL;
++	skb->protocol = htons(ETH_P_IP);
++	skb_reset_network_header(skb);
++	iph = skb_put_zero(skb, sizeof(*iph));
++	iph->version = 4;
++	iph->ihl = sizeof(*iph) / 4;
++	iph->ttl = IPDEFTTL;
++	iph->protocol = IPPROTO_TCP;
++	iph->saddr = from;
++	iph->daddr = port->address;
++	skb_set_transport_header(skb, sizeof(*iph));
++	th = skb_put_zero(skb, sizeof(*th));
++	th->source = htons(from_port);
++	th->dest = htons(port->port);
++	th->ack = 1;
++	th->doff = sizeof(*th) / 4;
++	th->window = htons(U16_MAX);
++
++	route = ip_route_output(sock_net(lsk), iph->saddr, iph->daddr, 0, 0,
++				RT_SCOPE_UNIVERSE);
++	if (IS_ERR(route))
++		goto out;
++	req = cookie_tcp_reqsk_alloc(&tcp_request_sock_ops, lsk, skb,
++				     &no_options, TCP_MSS_DEFAULT, 0);
++	if (!req) {
++		ip_rt_put(route);
++		goto out;
++	}
++	sk_rcv_saddr_set(req_to_sk(req), iph->daddr);
++	sk_daddr_set(req_to_sk(req), iph->saddr);
++	inet_rsk(req)->ir_iif = KWTCP_NO_DEVICE;
++	req->rsk_window_clamp = U16_MAX;
++	req->rsk_rcv_wnd = U16_MAX;
++	child = inet_csk(lsk)->icsk_af_ops->syn_recv_sock(lsk, skb, req,
++							  &route->dst, NULL,
++							  &is_owner, NULL);
++	if (child) {
++		refcount_set_release(&req->rsk_refcnt, 1);
++		*asked = req;
++	} else {
++		__reqsk_free(req);
++	}
++out:
++	consume_skb(skb);
++	return child;
++}
++
++/*
++ * The next one for @port, to @lsk, or, where one has listened before but none
++ * does now, to nobody. False: there is none.
++ */
++static bool kwtcp_accept(struct kwtcp_port *port, struct sock *lsk)
++{
++	struct request_sock *asked;
++	struct wasm_tcp_peer peer;
++	struct sock *child = NULL;
++	struct kwtcp *k;
++	int i;
++
++	if (!port->spare)
++		port->spare = kwtcp_alloc(GFP_ATOMIC);
++	k = port->spare;
++	if (!k) {
++		mod_timer(&port->again, jiffies + 1);
++		return false;
++	}
++	k->handle = wasm_tcp_accept(port->number, k->id, &peer);
++	if (k->handle < 0) {
++		if (k->handle != -EAGAIN)
++			mod_timer(&port->again, jiffies + 1);
++		return false;
++	}
++	port->spare = NULL;
++
++	/*
++	 * A connection within this machine can have the same address and port
++	 * already. It has no other loopback address, as good as never.
++	 */
++	for (i = 0; lsk && !child && i < 4; i++)
++		child = kwtcp_child(lsk, port, htonl(ntohl(peer.address) + i),
++				    peer.port, &asked);
++	if (!child) {
++		kwtcp_free(k, true);
++		return true;
++	}
++	/* A program that has it already would take it for one of TCP's own. */
++	tcp_clear_xmit_timers(child);
++	kwtcp_attach(child, k);
++	tcp_set_state(child, TCP_ESTABLISHED);
++	if (sock_flag(child, SOCK_KEEPOPEN))
++		kwtcp_set_host_keepalive(child, k, true);
++	/* What came with it, or has not been said yet. */
++	kwtcp_set_ready(k, WASM_TCP_READABLE | WASM_TCP_WRITABLE | KWTCP_UNSURE);
++	kwtcp_update(child, k);
++	if (inet_csk_reqsk_queue_add(lsk, asked, child)) {
++		bh_unlock_sock(child);
++		lsk->sk_data_ready(lsk);
++	} else {
++		/* Nobody listens any more: kwtcp_destroy(). */
++		bh_unlock_sock(child);
++		reqsk_put(asked);
++	}
++	sock_put(child);
++	return true;
++}
++
++static void kwtcp_port_work(struct work_struct *work)
++{
++	struct kwtcp_port *port = container_of(work, struct kwtcp_port, work);
++	bool full = false;
++	struct sock *lsk;
++	int left;
++
++	/* Before the first one listens, who connects waits. */
++	if (!READ_ONCE(port->address))
++		return;
++	rcu_read_lock();
++	for (left = 64; left; left--) {
++		/* Those that share the port (SO_REUSEPORT) are chosen by the peer's. */
++		lsk = __inet_lookup_listener(&init_net, NULL, 0,
++					     htonl(INADDR_LOOPBACK),
++					     htons(port->turn++), port->address,
++					     port->port, 0, 0);
++		full = lsk && sk_acceptq_is_full(lsk);
++		if (!full && !kwtcp_accept(port, lsk))
++			break;
++	}
++	rcu_read_unlock();
++	if (full)
++		mod_timer(&port->again, jiffies + 1);
++	else if (!left)
++		queue_work(system_bh_wq, &port->work);
++}
++
++static void kwtcp_port_again(struct timer_list *timer)
++{
++	struct kwtcp_port *port = timer_container_of(port, timer, again);
++
++	queue_work(system_bh_wq, &port->work);
++}
++
++void kwtcp_listening(struct sock *sk)
++{
++	__be32 address = inet_sk(sk)->inet_rcv_saddr ?: htonl(INADDR_LOOPBACK);
++	unsigned int i;
++
++	if (!static_branch_unlikely(&kwtcp_on) ||
++	    !net_eq(sock_net(sk), &init_net))
++		return;
++	for (i = 0; i < kwtcp_num_ports; i++) {
++		if (kwtcp_ports[i].port != inet_sk(sk)->inet_num)
++			continue;
++		WRITE_ONCE(kwtcp_ports[i].address, address);
++		queue_work(system_bh_wq, &kwtcp_ports[i].work);
++	}
++}
++
++void kwtcp_accepted(struct socket *newsock, struct sock *newsk)
++{
++	if (static_branch_unlikely(&kwtcp_on) &&
++	    newsk->sk_prot == &kwtcp_prot)
++		WRITE_ONCE(newsock->ops, &kwtcp_ops);
++}
++
++/* ---- Events ---- */
++
++/*
++ * Have the host wait for events, for this CPU, which does not leave the idle
++ * loop or its bottom half meanwhile. False: another CPU does, or there is
++ * nothing to wait for. (But the host may have some for a connection that is
++ * gone, and interrupts until it could tell them.)
++ */
++static bool kwtcp_wait_events(struct kwtcp_cpu *cpu, long long timeout)
++{
++	int id = smp_processor_id();
++	int n;
++
++	if (!static_branch_unlikely(&kwtcp_on) ||
++	    (timeout && !kwtcp_num_ports && xa_empty(&kwtcp_all)) ||
++	    cpu->count || READ_ONCE(kwtcp_waiter) >= 0 ||
++	    cmpxchg(&kwtcp_waiter, -1, id) >= 0)
++		return false;
++	cpu->round = kwtcp_round + 1;
++	/* Pairs with that of kwtcp_receive(). */
++	smp_store_mb(kwtcp_round, cpu->round);
++	n = wasm_tcp_wait(kw_irq_word_of(id), cpu->events,
++			  ARRAY_SIZE(cpu->events), timeout);
++	smp_store_release(&kwtcp_waiter, -1);
++	cpu->count = clamp(n, 0, (int)ARRAY_SIZE(cpu->events));
++	return true;
++}
++
++/* A CPU that has nothing else to do shall wait from now on. */
++static void kwtcp_wake_waiter(void)
++{
++	int cpu;
++
++	for_each_online_cpu(cpu) {
++		if (idle_cpu(cpu) && kwtcp_may_idle(cpu)) {
++			kw_irq_raise(cpu, BIT(KW_IPI_KICK));
++			break;
++		}
++	}
++}
++
++/* What kwtcp_idle() has got, or what the host has now. */
++static void kwtcp_cpu_work(struct work_struct *work)
++{
++	struct kwtcp_cpu *cpu = container_of(work, struct kwtcp_cpu, work);
++	unsigned int i;
++
++	if (!cpu->count && kwtcp_wait_events(cpu, 0))
++		kwtcp_wake_waiter();
++	for (i = 0; i < cpu->count; i++) {
++		const struct wasm_tcp_event *event = &cpu->events[i];
++		u32 port = event->id & ~WASM_TCP_PORT;
++
++		if (!(event->id & WASM_TCP_PORT))
++			kwtcp_event(event, cpu->round);
++		else if (port < kwtcp_num_ports)
++			queue_work(system_bh_wq, &kwtcp_ports[port].work);
++	}
++	cpu->count = 0;
++}
++
++void kwtcp_interrupt(void)
++{
++	if (static_branch_unlikely(&kwtcp_on))
++		queue_work(system_bh_wq, this_cpu_ptr(&kwtcp_cpus.work));
++}
++
++bool kwtcp_idle(long long timeout)
++{
++	struct kwtcp_cpu *cpu = this_cpu_ptr(&kwtcp_cpus);
++
++	if (!kwtcp_wait_events(cpu, timeout))
++		return false;
++	/* Not here: the idle loop is not in an interrupt yet. */
++	if (cpu->count)
++		atomic_or(BIT(WASM_IRQ_TCP),
++			  (atomic_t *)kw_irq_word_of(smp_processor_id()));
++	return true;
++}
++
++static int __init kwtcp_init(void)
++{
++	static u32 numbers[KWTCP_MAX_PORTS] __initdata;
++	int cpu, count, i;
++
++	count = wasm_tcp_init(numbers, ARRAY_SIZE(numbers));
++	if (count < 0)
++		return 0;	/* the host has none */
++	kwtcp_ports = kcalloc(count, sizeof(*kwtcp_ports), GFP_KERNEL);
++	if (count && !kwtcp_ports)
++		return -ENOMEM;
++	for (i = 0; i < count; i++) {
++		kwtcp_ports[i].number = i;
++		kwtcp_ports[i].port = numbers[i];
++		INIT_WORK(&kwtcp_ports[i].work, kwtcp_port_work);
++		timer_setup(&kwtcp_ports[i].again, kwtcp_port_again, 0);
++	}
++	kwtcp_num_ports = count;
++	for_each_possible_cpu(cpu)
++		INIT_WORK(per_cpu_ptr(&kwtcp_cpus.work, cpu), kwtcp_cpu_work);
++
++	kwtcp_prot = tcp_prot;
++	kwtcp_prot.close = kwtcp_close;
++	kwtcp_prot.disconnect = kwtcp_disconnect;
++	kwtcp_prot.destroy = kwtcp_destroy;
++	kwtcp_prot.ioctl = kwtcp_ioctl;
++	kwtcp_prot.shutdown = kwtcp_shutdown;
++	kwtcp_prot.setsockopt = kwtcp_setsockopt;
++	kwtcp_prot.keepalive = kwtcp_keepalive;
++	kwtcp_prot.recvmsg = kwtcp_recvmsg;
++	kwtcp_prot.sendmsg = kwtcp_sendmsg;
++	kwtcp_prot.splice_eof = NULL;
++	kwtcp_prot.release_cb = kwtcp_release_cb;
++	kwtcp_prot.diag_destroy = NULL;
++
++	kwtcp_ops = inet_stream_ops;
++	kwtcp_ops.poll = kwtcp_poll;
++	kwtcp_ops.mmap = sock_no_mmap;
++	kwtcp_ops.splice_eof = NULL;
++	kwtcp_ops.splice_read = NULL;	/* by recvmsg() */
++	kwtcp_ops.read_sock = NULL;
++	kwtcp_ops.read_skb = NULL;
++	kwtcp_ops.sendmsg_locked = NULL;
++	kwtcp_ops.peek_len = NULL;
++	kwtcp_ops.set_rcvlowat = NULL;
++	kwtcp_ops.set_rcvbuf = NULL;
++
++	static_branch_enable(&kwtcp_on);
++	return 0;
++}
++/* After tcp_prot is complete, and before a program runs. */
++device_initcall(kwtcp_init);
+diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -38,6 +38,7 @@
+ #define pr_fmt(fmt) "TCP: " fmt
+ 
+ #include <net/tcp.h>
++#include <net/kwtcp.h>
+ #include <net/tcp_ecn.h>
+ #include <net/mptcp.h>
+ #include <net/smc.h>
+@@ -4436,6 +4437,9 @@ int tcp_connect(struct sock *sk)
+ 	if (inet_csk(sk)->icsk_af_ops->rebuild_header(sk))
+ 		return -EHOSTUNREACH; /* Routing failure or similar. */
+ 
++	if (kwtcp_connect(sk, &err))
++		return err;
++
+ 	tcp_connect_init(sk);
+ 
+ 	if (unlikely(tp->repair)) {

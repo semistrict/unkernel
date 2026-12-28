@@ -24,6 +24,11 @@ import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 
 /** The vsock port the host's renderer listens on (the guest's ICD connects to CID 2 there). */
 export const VK_PORT = 1018;
+/** Maximum concurrent guest Vulkan connections. */
+export const VK_MAX_CONNECTIONS = 64;
+/** Maximum queued outbound Vulkan replies (messages and bytes) per connection. */
+export const VK_MAX_QUEUED_MESSAGES = 1024;
+export const VK_MAX_QUEUED_BYTES = 128 << 20;
 
 /** The parts of WebGPU this file uses (the SDK's TypeScript has no WebGPU types). */
 export interface VkGpuAdapter {
@@ -355,7 +360,8 @@ export class VkHost {
 	}
 
 	#serve(conn: VsockConnection): void {
-		if (this.#down) {
+		if (this.#down || this.#conns.size >= VK_MAX_CONNECTIONS) {
+			if (!this.#down) this.#log(`[host] vk: connection limit (${VK_MAX_CONNECTIONS}) reached; resetting connection`);
 			conn.reset();
 			return;
 		}
@@ -375,14 +381,22 @@ export class VkHost {
 		// writes not yet taken by the stream: a close waits for them (the
 		// renderer's last frame before it ends a stream says why: {"lost"})
 		let inflight = 0;
+		let queuedBytes = 0;
 		let drained: (() => void) | undefined;
 		const send = (bytes: Uint8Array) => {
+			if (broken) return;
+			if (inflight + 1 > VK_MAX_QUEUED_MESSAGES || queuedBytes + bytes.length > VK_MAX_QUEUED_BYTES) {
+				fail("outbound reply queue limit exceeded", new Error(`${inflight + 1} messages / ${queuedBytes + bytes.length} bytes`));
+				return;
+			}
 			stats.bytesOut += bytes.length;
 			inflight++;
+			queuedBytes += bytes.length;
 			writer
 				.write(bytes)
 				.catch((e) => fail("a write to the guest failed", e))
 				.finally(() => {
+					queuedBytes -= bytes.length;
 					if (--inflight === 0) drained?.();
 				});
 		};

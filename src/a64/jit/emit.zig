@@ -26,22 +26,26 @@
 //!                                  code (jitcore.zig, `I.sync`)
 //! `generic` ops (FP, AdvSIMD, system, exclusives, LSE, crypto: what the
 //! tier runs through the reference interpreter) become calls of
-//! `opexec.jitGeneric` through the kernel's function table, where the host
+//! `opexec.jitGeneric` (`opexec.jitFp` for the FP and AdvSIMD arithmetic
+//! groups) through the kernel's function table, where the host
 //! offers it (jitcore.zig, cap_table; else they are handed back): `generic`
 //! below; the frequent ones are translated inline (generic.zig). common.zig
 //! has the locals, slot access and Use helpers.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const O = @import("../ops.zig");
 const state = @import("../state.zig");
 const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const tier = @import("../tier.zig");
 const cm = @import("common.zig");
+const c = @import("../common.zig");
 const opexec = @import("../opexec.zig");
 const gen = @import("generic.zig");
 const vec = @import("vec.zig");
 const atomic = @import("atomic.zig");
+const crc = @import("crc.zig");
 const Cpu = kwemu.Cpu;
 const Block = kwemu.Block;
 const H = O.H;
@@ -105,7 +109,8 @@ pub const At = struct {
 /// The module's A64 emission state (`Emit.x`): one part per family.
 pub const EmitExt = struct {
     /// Position of the padded local count of the i64 group (`locals`; with
-    /// SIMD the v128 and i32 groups' counts follow at + 6 and + 12),
+    /// SIMD the v128, i32 and second i64 groups' counts follow at + 6, + 12
+    /// and + 18),
     /// patched once the code is emitted.
     locals_at: usize = 0,
     /// A `generic` call ran last: regs in memory are current and the
@@ -115,7 +120,14 @@ pub const EmitExt = struct {
     stale: bool = false,
     member: []const Op = &.{},
     scalar_end: usize = 0,
+    /// FP level of the module (`fpBegin`): 0 each op guarded, 1 FPCR
+    /// default and FPSR.IXC set, 2 also IOC, DZC, OFC, UFC set.
+    fp_level: u8 = 0,
+    /// The current member starts with the check of `fp_level` (`fpEntry`):
+    /// its FP ops may assume it.
+    fp_checked: bool = false,
     alu: alu.Ext = .{},
+    alu_rg: alu.RgExt = .{},
     bits: bits.Ext = .{},
     mem: mem.Ext = .{},
     branch: branch.Ext = .{},
@@ -152,7 +164,7 @@ pub fn supported(o: Op) bool {
         .bits => bits.supported(o),
         .mem => mem.supported(o),
         .branch => branch.supported(o),
-        .none => jc.table_ok or gen.decode(o.aux()) != null or atomic.decode(o.aux()) != null or xzrLoad(o) != null or vec.decode(o.aux()) != null,
+        .none => jc.table_ok or gen.decode(o.aux()) != null or atomic.decode(o.aux()) != null or xzrLoad(o) != null or vec.decode(o.aux()) != null or crc.decode(o.aux()) != null,
     };
 }
 
@@ -163,7 +175,7 @@ pub fn usage(o: Op) Use {
         .mem => mem.usage(o),
         .branch => branch.usage(o),
         // A call spills and reloads what the module holds (`generic`).
-        .none => if (gen.decode(o.aux())) |f| gen.usage(f) else if (atomic.decode(o.aux())) |a| atomic.usage(a) else if (xzrLoad(o)) |l| mem.usage(l) else if (vec.decode(o.aux())) |v| vec.usage(v) else .{},
+        .none => if (gen.decode(o.aux())) |f| gen.usage(f) else if (atomic.decode(o.aux())) |a| atomic.usage(a) else if (xzrLoad(o)) |l| mem.usage(l) else if (vec.decode(o.aux())) |v| vec.usage(v) else if (crc.decode(o.aux())) |x| crc.usage(x) else .{},
     };
 }
 
@@ -175,9 +187,11 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
     const zl: ?Op = if (family(o.h) == .none and fast == null and aa == null) xzrLoad(o) else null;
     const vv: ?vec.V = if (family(o.h) == .none and fast == null and aa == null and zl == null) vec.decode(o.aux()) else null;
     const vok = if (vv) |v| vec.enabled(e, v) else false;
+    const cc: ?crc.Crc = if (family(o.h) == .none and fast == null and aa == null and zl == null and vv == null) crc.decode(o.aux()) else null;
+    const cok = if (cc) |x| crc.enabled(e, x) else false;
     // A pending AESE/AESD is consumed by its AESMC/AESIMC, else written now.
     if (!(vok and vec.consumes(e, vv.?))) vec.flush(e);
-    if (e.x.stale and (family(o.h) != .none or fast != null or aok or zl != null or vok)) {
+    if (e.x.stale and (family(o.h) != .none or fast != null or aok or zl != null or vok or cok)) {
         reload(e);
         e.x.stale = false;
     }
@@ -186,7 +200,7 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
         .bits => bits.emit(e, o, at),
         .mem => mem.emit(e, o, at),
         .branch => branch.emit(e, o, at),
-        .none => if (fast) |f| gen.emit(e, f, at) else if (aok) atomic.emit(e, aa.?, at) else if (zl) |l| mem.emit(e, l, at) else if (vok) vec.emit(e, vv.?, at) else if (e.table) generic(e, o, at) else e.handBack(at.k, at.pc),
+        .none => if (fast) |f| gen.emit(e, f, at) else if (aok) atomic.emit(e, aa.?, at) else if (zl) |l| mem.emit(e, l, at) else if (vok) vec.emit(e, vv.?, at) else if (cok) crc.emit(e, cc.?, at) else if (e.table) generic(e, o, at) else e.handBack(at.k, at.pc),
     }
 }
 
@@ -198,22 +212,29 @@ fn xzrLoad(o: Op) ?Op {
 }
 
 /// A `generic` op: the reference interpreter runs it (`opexec.jitGeneric`,
-/// called through env.table). It may read and write any register, so the
+/// or `opexec.jitFp` for the FP and AdvSIMD arithmetic groups, called
+/// through env.table). It may read and write any register, so the
 /// module's registers are written back before the call (the ones it
 /// writes; NZCV synced first) and loaded again after it (all it holds),
 /// and NZCV is exact afterwards. The call returns 0: retired, go on; 1: not
 /// executed (a fault, a trap, MRS CNTVCT_EL0): hand it back, the
 /// interpreter runs it again and raises what it raises; 2: retired, and
 /// the block must end after it (it stored into decoded code, IC IVAU):
-/// leave as a side exit to the next instruction.
+/// leave as a side exit to the next instruction. Words the reference always
+/// traps on (BRK, HVC and the rest of exception generation but SVC, which
+/// generic.zig translates; UDF and unallocated space) are handed back
+/// without the call.
 fn generic(e: *Emit, o: Op, at: At) void {
+    if (alwaysTraps(o.aux())) return e.handBack(at.k, at.pc);
     const u = e.use.?.*;
     if (!e.x.stale) spill(e, u);
     e.get(jc.l_x);
     e.get(jc.l_cpu);
     e.k64(o.aux());
     e.k64(at.pc);
-    e.callTable(@intFromPtr(&opexec.jitGeneric));
+    // FP and AdvSIMD arithmetic: straight into their group file (jitFp)
+    const g = @import("../decode.zig").route(@truncate(o.aux()));
+    e.callTable(if (g == .fp or g == .simd_arith) @intFromPtr(&opexec.jitFp) else @intFromPtr(&opexec.jitGeneric));
     e.set(cm.l_t);
     e.x.stale = true;
     alu.exactNow(e);
@@ -235,6 +256,12 @@ fn generic(e: *Emit, o: Op, at: At) void {
     e.close();
 }
 
+/// The reference raises KW_EV_ILLEGAL or KW_EV_BREAKPOINT for `raw` under
+/// any state (branch.exception, decode.route).
+fn alwaysTraps(raw: u32) bool {
+    return raw & 0xff00_0000 == 0xd400_0000 or @import("../decode.zig").route(raw) == .unallocated;
+}
+
 /// Write back what the module's code wrote (lazy NZCV first).
 fn spill(e: *Emit, u: Use) void {
     e.site = 4;
@@ -252,7 +279,7 @@ fn spill(e: *Emit, u: Use) void {
 /// Load every register local of the module again (after `generic`).
 fn reload(e: *Emit) void {
     const u = e.use.?.*;
-    prologue(e, u);
+    loadRegs(e, u, .{});
 }
 
 // ---- the core's hooks (jitcore.zig, `Jit`) ----------------------------------------
@@ -278,6 +305,115 @@ pub fn blockUse(o: []const Op) Use {
     var u: Use = .{};
     for (o) |x| u.add(usage(x));
     return u;
+}
+
+pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
+    mem.beginRegion(e, cpu, rg, use);
+    alu.beginRegion(e, cpu, rg);
+}
+
+pub fn beginCheckedEntry(e: *Emit, m: usize) void {
+    e.x.stale = false;
+    vec.beginMember(e);
+    if (!e.v2 and m < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(m))) != 0) {
+        alu.restoreState(e, e.x.alu_rg.saved[m]);
+    } else {
+        alu.exactNow(e);
+    }
+}
+
+pub fn syncToMember(e: *Emit, t: usize) void {
+    vec.sync(e);
+    if (e.x.stale) reload(e);
+    if (!e.v2 and t < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(t))) != 0) {
+        e.x.alu_rg.saved[t] = alu.saveState(e);
+    } else {
+        alu.sync(e);
+    }
+    bits.sync(e);
+    mem.sync(e);
+    branch.sync(e);
+}
+
+pub fn loopPreheader(e: *Emit, b: *const Block, o: []const Op) void {
+    mem.loopPreheader(e, b, o);
+}
+pub const loopHead = mem.loopHead;
+pub const ivSites = mem.ivSites;
+
+/// MSR FPCR or MSR FPSR (register), which a module with FP entry checks must
+/// not run: they would change what its entry checks established.
+fn writesFpEnv(o: Op) bool {
+    if (family(o.h) != .none) return false;
+    const w: u32 = @truncate(o.aux());
+    return w & 0xffff_ffe0 == 0xd51b_4400 or w & 0xffff_ffe0 == 0xd51b_4420;
+}
+
+/// An op whose code relies on the member's FP entry check (generic.zig
+/// `fpCheckedResult` and `fmaFused`, vec.zig `fpCheckable`); other ops keep their
+/// own guards either way.
+fn fpChecked(o: Op) bool {
+    if (family(o.h) != .none) return false;
+    if (gen.decode(o.aux())) |f| return f.kind == .farith or f.kind == .fsqrt or (f.kind == .fmadd and jc.fma_ok);
+    if (vec.decode(o.aux())) |v| return vec.fpCheckable(v);
+    return false;
+}
+
+/// The module's FP level, from the FP state now (a level whose checks
+/// would fail at once only costs a recompile): 2 if FPSR holds all five
+/// flags, 1 if it holds IXC, else 0; 0 under a rounding mode or FZ, with a
+/// member that writes FPCR or FPSR, or without SIMD; and no higher than
+/// failed checks recorded for its blocks allow (jc.fpCap).
+pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
+    e.x.fp_level = 0;
+    if (!e.simd or cpu.priv.jit.run_regs == 0) return;
+    const regs: *const state.Regs = @ptrFromInt(@as(usize, @intCast(cpu.priv.jit.run_regs)));
+    if (regs.fpcr & (c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT)) != 0 or regs.fpsr & c.FPSR_IXC == 0) return;
+    var level: u8 = if (regs.fpsr & c.FPSR_CUMULATIVE == c.FPSR_CUMULATIVE) 2 else 1;
+    const n = if (rg) |r| r.n else 1;
+    for (0..n) |m| {
+        const blk = if (rg) |r| r.block(m) else b;
+        level = @min(level, jc.fpCap(cpu, blk.pc));
+        if (level == 0) return;
+        for (ops(cpu, blk)) |o| if (writesFpEnv(o)) return;
+    }
+    e.x.fp_level = level;
+    cpu.priv.jit.fp_emit_level = level;
+}
+
+/// At the start of a member (or of a one-block module, before its loop):
+/// if it has FP ops that can rely on it, check the module's level once; on a
+/// failure flag it for `jc.fpHandBack` and hand op 0 back (nothing ran).
+pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
+    e.x.fp_checked = false;
+    if (e.x.fp_level == 0) return;
+    for (o) |x| {
+        if (fpChecked(x)) break;
+    } else return;
+    const flags: u64 = if (e.x.fp_level == 2) c.FPSR_CUMULATIVE else c.FPSR_IXC;
+    e.x.fp_checked = true;
+    e.get(jc.l_x);
+    e.addr();
+    e.mem(W.i64_load, 2, gen.fpcr_off);
+    e.k64(c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT) | (flags << 32));
+    e.op(W.i64_and);
+    e.k64(flags << 32);
+    e.op(W.i64_ne);
+    e.open(W.@"if", W.void_t);
+    fpFail(e);
+    e.handBack(0, b.pc);
+    e.close();
+}
+
+/// A failed FP guard that hands its op back (`fpEntry`, the ops of a checked
+/// member) counts against the module, so a module whose guards keep failing
+/// is compiled again one level lower, down to level 0, which keeps each op's
+/// own guard with its inline cold path.
+pub fn fpFail(e: *Emit) void {
+    e.get(jc.l_cpu);
+    e.addr();
+    e.k32(1);
+    e.mem(W.i32_store, 2, jc.jit_off + @offsetOf(jc.State, "fp_flag"));
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
@@ -318,13 +454,13 @@ pub fn helperCount(e: *Emit, use: Use) u32 {
     return 0;
 }
 
-/// One group of i64 locals, with SIMD followed by a v128 and an i32 group
-/// (common.zig); the counts are patched in `emitHelpers` once the code is
+/// One group of i64 locals, with SIMD followed by a v128, an i32 and a
+/// second i64 group (common.zig); the counts are patched in `emitHelpers` once the code is
 /// emitted (up to the highest local it uses, `Emit.top`; a group may be
 /// empty).
 pub fn locals(e: *Emit, region: bool) void {
     _ = region; // the region locals are among the first (common.zig)
-    e.op(if (e.simd) 0x03 else 0x01);
+    e.op(if (e.simd) 0x04 else 0x01);
     e.x.locals_at = e.reserve();
     e.op(W.i64_t);
     if (!e.simd) return;
@@ -332,6 +468,8 @@ pub fn locals(e: *Emit, region: bool) void {
     e.op(0x7b); // v128
     _ = e.reserve(); // locals_at + 12
     e.op(W.i32_t);
+    _ = e.reserve(); // locals_at + 18
+    e.op(W.i64_t);
 }
 
 fn patchCount(e: *Emit, at: usize, n: u32) void {
@@ -349,7 +487,8 @@ pub fn emitHelpers(e: *Emit) void {
     if (!e.simd) return patchCount(e, e.x.locals_at, end - first);
     patchCount(e, e.x.locals_at, @min(end, cm.l_vbase) - first);
     patchCount(e, e.x.locals_at + 6, std.math.clamp(end, cm.l_vbase, cm.l_w) - cm.l_vbase);
-    patchCount(e, e.x.locals_at + 12, @max(end, cm.l_w) - cm.l_w);
+    patchCount(e, e.x.locals_at + 12, std.math.clamp(end, cm.l_w, cm.l_iv) - cm.l_w);
+    patchCount(e, e.x.locals_at + 18, @max(end, cm.l_iv) - cm.l_iv);
 }
 
 fn load(e: *Emit, opc: u8, alignment: u8, slot: u8, l: u32) void {
@@ -365,8 +504,40 @@ fn store(e: *Emit, opc: u8, alignment: u8, slot: u8, l: u32) void {
     e.mem(opc, alignment, cm.off(slot));
 }
 
-pub fn prologue(e: *Emit, use: Use) void {
-    const live = use.read | use.write;
+const EntryKills = struct {
+    x: u32 = 0,
+    flags: bool = false,
+};
+
+/// Registers / NZCV unconditionally written by the non-exiting prefix of `o`
+/// before any read or possible exit, hand-back, or generic spill.
+fn memberKills(o: []const Op) EntryKills {
+    var read_x: u32 = 0;
+    var kill_x: u32 = 0;
+    var read_flags = false;
+    var kill_flags = false;
+    for (o) |op| {
+        const fam = family(op.h);
+        if (fam == .alu or fam == .bits) {
+            const u = usage(op);
+            read_x |= u.read;
+            kill_x |= u.write & ~read_x;
+            if (u.flags_read) read_flags = true;
+            if (u.flags_write and !read_flags) kill_flags = true;
+        } else if (fam == .branch and (op.h == .b_f or op.h == .bl_f)) {
+            const u = usage(op);
+            read_x |= u.read;
+            kill_x |= u.write & ~read_x;
+        } else {
+            if (fam == .branch and op.h == .bl) kill_x |= (@as(u32, 1) << 30) & ~read_x;
+            break;
+        }
+    }
+    return .{ .x = kill_x, .flags = kill_flags };
+}
+
+fn loadRegs(e: *Emit, use: Use, kill: EntryKills) void {
+    const live = (use.read | use.write) & ~kill.x;
     for (0..32) |s| {
         if (live & (@as(u32, 1) << @intCast(s)) != 0) load(e, W.i64_load, 3, @intCast(s), cm.local(@intCast(s)));
     }
@@ -376,7 +547,28 @@ pub fn prologue(e: *Emit, use: Use) void {
     }
     if (use.tpidr_read or use.tpidr_write) load(e, W.i64_load, 3, O.tpidr_slot, cm.local(O.tpidr_slot));
     // regs.nzcv is the low half of its slot (fpcr the high half).
-    if (use.flags_read or use.flags_write) load(e, W.i64_load32_u, 2, O.nzcv_slot, cm.l_nzcv);
+    if ((use.flags_read or use.flags_write) and !kill.flags) load(e, W.i64_load32_u, 2, O.nzcv_slot, cm.l_nzcv);
+}
+
+pub fn prologue(e: *Emit, use: Use) void {
+    var kill: EntryKills = .{};
+    if (!e.v2) {
+        if (e.rg) |rg| {
+            kill = .{ .x = std.math.maxInt(u32), .flags = true };
+            for (0..rg.n) |m| {
+                const all = ops(rg.cpu, rg.block(m));
+                var u: usize = 0;
+                while (u < all.len and supported(all[u])) u += 1;
+                const mk = memberKills(all[0..u]);
+                kill.x &= mk.x;
+                kill.flags = kill.flags and mk.flags;
+                if (kill.x == 0 and !kill.flags) break;
+            }
+        } else {
+            kill = memberKills(e.x.member);
+        }
+    }
+    loadRegs(e, use, kill);
 }
 
 pub fn epilogue(e: *Emit, use: Use) void {
@@ -388,6 +580,7 @@ pub fn epilogue(e: *Emit, use: Use) void {
     }
     if (use.tpidr_write) store(e, W.i64_store, 3, O.tpidr_slot, cm.local(O.tpidr_slot));
     if (use.flags_write) store(e, W.i64_store32, 2, O.nzcv_slot, cm.l_nzcv);
+    mem.fillExit(e);
 }
 
 pub const selfLoop = branch.selfLoop;
@@ -407,12 +600,21 @@ const a64_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "a64");
 pub fn poll(e: *Emit) void {
     e.irqWord();
     if (!tier.multi_cpu) return;
-    e.get(jc.l_cpu);
-    e.addr();
-    e.mem(W.i64_load, 3, a64_off + @offsetOf(state.Priv, "epoch_ptr"));
-    e.addr();
-    // A plain load on a shared memory too (tier.epochNow says why).
-    e.mem(W.i64_load, 3, 0);
+    if (builtin.is_test) {
+        // Unit tests redirect `a64.epoch_ptr` after compilation to inject a fake epoch.
+        e.get(jc.l_cpu);
+        e.addr();
+        e.mem(W.i64_load, 3, a64_off + @offsetOf(state.Priv, "epoch_ptr"));
+        e.addr();
+        e.mem(W.i64_load, 3, 0);
+    } else if (e.mem32) {
+        // A plain load on a shared memory too (tier.epochNow says why).
+        e.k32(0);
+        e.mem(W.i64_load, 3, tier.epochAddr());
+    } else {
+        e.k64(tier.epochAddr());
+        e.mem(W.i64_load, 3, 0);
+    }
     e.get(jc.l_cpu);
     e.addr();
     e.mem(W.i64_load, 3, a64_off + @offsetOf(state.Priv, "seen_epoch"));
@@ -424,6 +626,7 @@ test {
     _ = gen;
     _ = atomic;
     _ = vec;
+    _ = crc;
     _ = alu;
     _ = bits;
     _ = mem;
@@ -463,7 +666,7 @@ fn genGeneric(r: std.Random, out: []u32, pc: u64) usize {
         0 => 0x9e67_0000 | (n << 5) | vd, // fmov dN, xN
         1 => 0x9e66_0000 | (vn << 5) | d, // fmov xD, dN
         2 => 0x1e27_0000 | (n << 5) | vd, // fmov sD, wN
-        3 => 0x1e60_2800 | (vm << 16) | (vn << 5) | vd, // fadd d
+        3 => @as(u32, if (r.boolean()) 0x1e60_2800 else 0x1ee0_2800) | (vm << 16) | (vn << 5) | vd, // fadd d, fadd h (FP16: an interpreter call)
         4 => 0x1e20_0800 | (vm << 16) | (vn << 5) | vd, // fmul s
         5 => 0x1e60_2010 | (vm << 16) | (vn << 5), // fcmpe d
         6 => 0x9e62_0000 | (n << 5) | vd, // scvtf dD, xN
@@ -482,7 +685,7 @@ fn genGeneric(r: std.Random, out: []u32, pc: u64) usize {
         19 => 0xc85f_fc00 | (ex << 5) | d, // ldaxr xD, [xEX]
         20 => 0xc800_fc00 | (r.uintLessThan(u32, 19) << 16) | (ex << 5) | kt.anyReg(r) & 30, // stlxr wS, xT, [xEX]
         21 => 0x885f_7c00 | ((20 + r.uintLessThan(u32, 3)) << 5) | d, // ldxr wD, [x20..22]
-        22 => 0x1ee0_2800 | (vm << 16) | (vn << 5) | vd, // fadd h: ILLEGAL (FEAT_FP16)
+        22 => 0x1ea0_2800 | (vm << 16) | (vn << 5) | vd, // fadd, ftype 10: ILLEGAL
         else => 0xd50b_7420 | 19, // dc zva, x19 (the code page)
     };
     var i: usize = 1;
@@ -583,7 +786,8 @@ fn genFast(r: std.Random, out: []u32, pc: u64) usize {
 /// without IXC (the hot path needs it set; FMADD, and double
 /// FMUL/FDIV/FSQRT with a non-zero result, take the fast path only then),
 /// and after half the ops the flags they set (MRS FPSR into a register,
-/// then MSR FPSR, XZR). FADD, FSUB, FMUL and FDIV are 3 in 18 picks.
+/// then MSR FPSR, XZR). FADD, FSUB, FMUL and FDIV are 3 in 22 picks;
+/// SCVTF/UCVTF and FCVTZS/FCVTZU come in both forms (integer in X or in V).
 fn genFp(r: std.Random, out: []u32, pc: u64) usize {
     _ = pc;
     const v = struct {
@@ -596,10 +800,10 @@ fn genFp(r: std.Random, out: []u32, pc: u64) usize {
     const vm = v.reg(r);
     const ftype: u32 = r.uintLessThan(u32, 2) << 22; // single, double
     const x9: u32 = 9;
-    switch (r.uintLessThan(u32, 20)) {
+    switch (r.uintLessThan(u32, 23)) {
         0, 1, 2 => { // an edge value into Vd: top 16 bits by MOVZ, low bits by MOVK
             const dbl = r.boolean();
-            const exps = [_]u32{ 0, 1, 2, 3, 579, 580, 581, 0x3fe, 0x3ff, 0x400, 0x433, 0x434, 1459, 1460, 1461, 0x7fd, 0x7fe, 0x7ff };
+            const exps = [_]u32{ 0, 1, 2, 3, 579, 580, 581, 0x3fe, 0x3ff, 0x400, 0x41e, 0x41f, 0x433, 0x434, 0x43e, 0x453, 1459, 1460, 1461, 0x7fd, 0x7fe, 0x7ff };
             const sexps = [_]u32{ 0, 1, 2, 3, 0x7e, 0x7f, 0x80, 0x96, 0x97, 0xfd, 0xfe, 0xff };
             const sign: u32 = r.uintLessThan(u32, 2) << 15;
             if (dbl) {
@@ -669,7 +873,11 @@ fn genFp(r: std.Random, out: []u32, pc: u64) usize {
         9 => out[0] = 0x1e20_4800 | ftype | (vm << 16) | (r.uintLessThan(u32, 4) << 12) | (vn << 5) | vd, // fmax, fmin, fmaxnm, fminnm
         10 => out[0] = 0x1f00_0000 | ftype | (r.uintLessThan(u32, 2) << 21) | (vm << 16) | (r.uintLessThan(u32, 2) << 15) | (v.reg(r) << 10) | (vn << 5) | vd, // fmadd, fmsub, fnmadd, fnmsub
         11 => out[0] = 0x1e20_4000 | ftype | (r.uintLessThan(u32, 4) << 15) | (vn << 5) | vd, // fmov, fabs, fneg, fsqrt
-        12 => out[0] = if (r.boolean()) 0x1e62_4000 | (vn << 5) | vd else 0x1e22_c000 | (vn << 5) | vd, // fcvt sD, dN / dD, sN
+        12 => out[0] = switch (r.uintLessThan(u32, 3)) {
+            0 => 0x1e62_4000 | (vn << 5) | vd, // fcvt sD, dN
+            1 => 0x1e22_c000 | (vn << 5) | vd, // fcvt dD, sN
+            else => 0x1ee2_4000 | (r.uintLessThan(u32, 2) << 15) | (vn << 5) | vd, // fcvt sD, hN / dD, hN
+        },
         13 => out[0] = 0x1e20_1000 | ftype | (r.uintLessThan(u32, 256) << 13) | vd, // fmov (immediate)
         14 => { // fcsel after a compare
             out[0] = 0xeb00_001f | (kt.anyReg(r) << 16) | ((kt.anyReg(r) & 30) << 5);
@@ -677,9 +885,21 @@ fn genFp(r: std.Random, out: []u32, pc: u64) usize {
             return 2;
         },
         15 => out[0] = 0x1e22_0000 | (r.uintLessThan(u32, 2) << 31) | ftype | (r.uintLessThan(u32, 2) << 16) | ((if (r.boolean()) x9 else kt.anyReg(r)) << 5) | vd, // scvtf, ucvtf
+        // The scalar AdvSIMD forms (the integer in a V register).
+        16 => {
+            // half the time an integer from x9 (case 3's edge values) first
+            if (r.boolean()) {
+                out[0] = (if (ftype != 0) @as(u32, 0x9e67_0000) else 0x1e27_0000) | (x9 << 5) | vn; // fmov dN, x9 / sN, w9
+                out[1] = 0x5e21_d800 | (r.uintLessThan(u32, 2) << 29) | ftype | (vn << 5) | vd; // scvtf, ucvtf
+                return 2;
+            }
+            out[0] = 0x5e21_d800 | (r.uintLessThan(u32, 2) << 29) | ftype | (vn << 5) | vd;
+        },
+        17 => out[0] = 0x5ea1_b800 | (r.uintLessThan(u32, 2) << 29) | ftype | (vn << 5) | vd, // fcvtzs, fcvtzu (scalar AdvSIMD)
         18 => out[0] = 0x1e20_0400 | ftype | (vm << 16) | (r.uintLessThan(u32, 16) << 12) | (vn << 5) | r.uintLessThan(u32, 32), // fccmp/e
         19 => out[0] = 0x1e24_0000 | (r.uintLessThan(u32, 2) << 16) | (vn << 5) | kt.anyReg(r), // fcvtas/u Wd, Sn
-        else => out[0] = 0x1e38_0000 | (r.uintLessThan(u32, 2) << 31) | ftype | (r.uintLessThan(u32, 2) << 16) | (vn << 5) | (if (r.uintLessThan(u32, 8) == 0) 31 else kt.dst(r)), // fcvtzs, fcvtzu
+        22 => out[0] = 0x1e7e_0000 | (vn << 5) | (if (r.boolean()) kt.dst(r) else 31), // fjcvtzs wD, dN
+        else => out[0] = 0x1e38_0000 | (r.uintLessThan(u32, 2) << 31) | ftype | (r.uintLessThan(u32, 2) << 16) | (vn << 5) | (if (r.uintLessThan(u32, 8) == 0) 31 else kt.dst(r)), // fcvtzs, fcvtzu (20, 21)
     }
     // Half the time the flags of this op alone: FPSR into a register, then
     // cleared (the end state alone hides a flag that a later op sets too).
@@ -817,6 +1037,95 @@ fn genXzrLoad(r: std.Random, out: []u32, pc: u64) usize {
     return 2;
 }
 
+/// Scalar FP forms off their fast paths (generic.zig `fpSlow`, through
+/// opexec.jitFp) over V0..V5 holding mostly NaN, infinite and tiny values
+/// (vec.specialFp, FMOV): FADD, FSUB, FMUL, FDIV, FNMUL, FMAX/FMIN(NM),
+/// FSQRT, FMADD/FMSUB/FNMADD/FNMSUB, FRINT*, FCVT (S to D, D to S; H to S
+/// and D from half edge values under AHP, FZ16, FZ, DN), FCMP/
+/// FCMPE (register and #0.0), FCCMP/FCCMPE; FPCR mostly 0 (else FZ, DN or a
+/// rounding mode), FPSR mostly IXC alone, read back with NZCV after half
+/// the ops and set to IXC again.
+fn genFpSpecial(r: std.Random, out: []u32, pc: u64) usize {
+    _ = pc;
+    const vd = r.uintLessThan(u32, 6);
+    const vn = r.uintLessThan(u32, 6);
+    const vm = r.uintLessThan(u32, 6);
+    const dbl = r.boolean();
+    const ftype: u32 = @as(u32, @intFromBool(dbl)) << 22;
+    const x9: u32 = 9;
+    switch (r.uintLessThan(u32, 18)) {
+        0, 1, 2, 3, 4 => {
+            vec.specialFp(r, out, dbl);
+            out[2] = (if (dbl) @as(u32, 0x9e67_0000) else 0x1e27_0000) | (x9 << 5) | vd; // fmov dD, x9 / sD, w9
+            return 3;
+        },
+        5 => {
+            const fc: u32 = if (r.uintLessThan(u32, 4) != 0) 0 else switch (r.uintLessThan(u32, 5)) {
+                0 => 1 << 8,
+                1 => 1 << 9,
+                else => r.uintLessThan(u32, 4) << 6,
+            };
+            out[0] = 0xd2a0_0000 | (fc << 5) | x9; // movz x9, #fc, lsl 16
+            out[1] = 0xd51b_4400 | x9; // msr fpcr, x9
+            return 2;
+        },
+        6 => {
+            out[0] = 0xd280_0000 | (@as(u32, switch (r.uintLessThan(u32, 5)) {
+                0 => 0,
+                1 => 0x9f,
+                else => 0x10,
+            }) << 5) | x9;
+            out[1] = 0xd51b_4420 | x9; // msr fpsr, x9
+            return 2;
+        },
+        7, 8 => out[0] = 0x1e20_0800 | ftype | (vm << 16) | (r.uintLessThan(u32, 4) << 12) | (vn << 5) | vd, // fmul, fdiv, fadd, fsub
+        9 => out[0] = 0x1e20_8800 | ftype | (vm << 16) | (vn << 5) | vd, // fnmul
+        10 => out[0] = 0x1e20_4800 | ftype | (vm << 16) | (r.uintLessThan(u32, 4) << 12) | (vn << 5) | vd, // fmax, fmin, fmaxnm, fminnm
+        11 => out[0] = 0x1e21_c000 | ftype | (vn << 5) | vd, // fsqrt
+        12 => out[0] = 0x1f00_0000 | ftype | (r.uintLessThan(u32, 2) << 21) | (vm << 16) | (r.uintLessThan(u32, 2) << 15) | (r.uintLessThan(u32, 6) << 10) | (vn << 5) | vd, // fmadd, fmsub, fnmadd, fnmsub
+        13 => out[0] = 0x1e24_4000 | ftype | (([_]u32{ 0, 1, 2, 3, 4, 6, 7 })[r.uintLessThan(usize, 7)] << 15) | (vn << 5) | vd, // frint[npmzaxi]
+        14 => {
+            if (r.boolean()) {
+                out[0] = if (r.boolean()) 0x1e62_4000 | (vn << 5) | vd else 0x1e22_c000 | (vn << 5) | vd; // fcvt sD, dN / dD, sN
+            } else { // FPCR (AHP, FZ16, FZ, DN), a half edge value into Vn, fcvt sD/dD, hN, FPSR read
+                const fc = vec.pick(r, u32, &.{ 0, 1 << 10, 1 << 3, 1 << 8, 1 << 9, (1 << 10) | (1 << 9), (1 << 10) | (1 << 8) | (1 << 3) });
+                const h = vec.pick(r, u32, &.{ 0x0000, 0x0001, 0x03ff, 0x0400, 0x0401, 0x3c00, 0x3555, 0x7bff, 0x7c00, 0x7c01, 0x7dff, 0x7e00, 0x7fff, r.uintLessThan(u32, 0x8000) }) | (r.uintLessThan(u32, 2) << 15);
+                out[0] = 0xd2a0_0000 | (fc << 5) | x9; // movz x9, #fc, lsl 16
+                out[1] = 0xd51b_4400 | x9; // msr fpcr, x9
+                out[2] = 0x5280_0000 | (h << 5) | x9; // movz w9, #h
+                out[3] = 0x1e27_0000 | (x9 << 5) | vn; // fmov sN, w9
+                out[4] = 0x1ee2_4000 | (r.uintLessThan(u32, 2) << 15) | (vn << 5) | vd; // fcvt sD, hN / dD, hN
+                out[5] = 0xd53b_4420 | kt.dst(r); // mrs xD, fpsr
+                return 6;
+            }
+        },
+        15, 16 => { // fcmp/fcmpe (register or #0.0), NZCV read
+            const zero = r.boolean();
+            out[0] = 0x1e20_2000 | ftype | ((if (zero) 0 else vm) << 16) | (vn << 5) | (r.uintLessThan(u32, 2) << 4) | (@as(u32, @intFromBool(zero)) << 3);
+            out[1] = 0xd53b_4200 | kt.dst(r); // mrs xD, nzcv
+            return 2;
+        },
+        else => { // fccmp/fccmpe after an integer compare, NZCV read
+            out[0] = 0xeb00_001f | (kt.anyReg(r) << 16) | ((kt.anyReg(r) & 30) << 5); // cmp
+            out[1] = 0x1e20_0400 | ftype | (vm << 16) | (r.uintLessThan(u32, 16) << 12) | (vn << 5) | (r.uintLessThan(u32, 2) << 4) | r.uintLessThan(u32, 16);
+            out[2] = 0xd53b_4200 | kt.dst(r); // mrs xD, nzcv
+            return 3;
+        },
+    }
+    if (r.boolean()) {
+        out[1] = 0xd53b_4420 | kt.dst(r); // mrs xD, fpsr
+        out[2] = 0xd280_0200 | x9; // movz x9, #0x10 (IXC)
+        out[3] = 0xd51b_4420 | x9; // msr fpsr, x9
+        return 4;
+    }
+    return 1;
+}
+
+test "a64 jit: generic, NaN, infinite and tiny operands" {
+    try kt.kind(.generic, genFpSpecial, .{ .rounds = 400, .words = 48 });
+    try kt.kind(.generic, genFpSpecial, .{ .seed = 2, .rounds = 400, .words = 48 });
+}
+
 test "a64 jit: generic, loads into XZR" {
     try kt.kind(.generic, genXzrLoad, .{});
     try kt.kind(.generic, genXzrLoad, .{ .warm_tlb = true, .seed = 2, .words = 60 });
@@ -841,4 +1150,244 @@ test "a64 jit: generic" {
     try kt.kind(.generic, genGeneric, .{});
     try kt.kind(.generic, genGeneric, .{ .warm_tlb = true, .seed = 2 });
     try kt.kind(.generic, genGeneric, .{ .rwx_code = true, .warm_tlb = true, .seed = 3, .rounds = 100 });
+}
+
+/// Scalar FRINTN/P/M/Z/A/X/I, FCVTNS/NU/PS/PU/MS/MU/AS/AU (S/D to W/X),
+/// FNMUL and the fixed-point SCVTF/UCVTF/FCVTZS/FCVTZU (#fbits), with their
+/// neighbours (FRINT opcode 001101, FCVTA with rmode != 0, FP16 as
+/// interpreter calls, dp2 opcode 1001, a W form with scale < 32), on V0..V7 between
+/// `genFp`'s words, over values that round differently by mode: FMOV
+/// immediates (ties such as 0.5, 2.5, -1.5), values next to 2^23, 2^24,
+/// 2^31, 2^32, 2^52, 2^53, 2^63 and 2^64 with a half or other fraction,
+/// FPCR with every RMode, FZ and DN, FPSR clear or IXC; after half the ops
+/// the flags they set (MRS FPSR, then MSR FPSR, XZR).
+fn genFpRound(r: std.Random, out: []u32, pc: u64) usize {
+    const vd = r.uintLessThan(u32, 8);
+    const vn = r.uintLessThan(u32, 8);
+    const vm = r.uintLessThan(u32, 8);
+    const ftype: u32 = (if (r.uintLessThan(u32, 32) == 0) @as(u32, 3) else r.uintLessThan(u32, 2)) << 22;
+    const xd = if (r.uintLessThan(u32, 8) == 0) 31 else kt.dst(r);
+    const sf = kt.sf(r);
+    const x9: u32 = 9;
+    switch (r.uintLessThan(u32, 16)) {
+        0, 1 => return genFp(r, out, pc),
+        2 => { // a small exact value (FMOV immediate): halves, quarters, ...
+            out[0] = 0x1e20_1000 | (r.uintLessThan(u32, 2) << 22) | (r.uintLessThan(u32, 256) << 13) | vd;
+            return 1;
+        },
+        3 => { // a value next to a rounding or range limit into Vd
+            const sign: u32 = r.uintLessThan(u32, 2) << 15;
+            if (r.boolean()) {
+                const exps = [_]u32{ 0x3fd, 0x3fe, 0x3ff, 0x400, 0x41d, 0x41e, 0x41f, 0x420, 0x432, 0x433, 0x434, 0x43d, 0x43e, 0x43f, 0x440, 0x000, 0x7ff };
+                const e = exps[r.uintLessThan(usize, exps.len)];
+                const top: u32 = sign | (e << 4) | switch (r.uintLessThan(u32, 4)) {
+                    0 => 0,
+                    1 => 8,
+                    2 => 15,
+                    else => r.uintLessThan(u32, 16),
+                };
+                out[0] = 0xd2e0_0000 | (top << 5) | x9; // movz x9, #top, lsl 48
+                const mid: u32 = switch (r.uintLessThan(u32, 4)) {
+                    0 => 0,
+                    1 => 0x10, // the half of a value next to 2^31
+                    2 => 0xffff,
+                    else => r.uintLessThan(u32, 65536),
+                };
+                out[1] = 0xf2a0_0000 | (mid << 5) | x9; // movk x9, #mid, lsl 16
+                const low: u32 = switch (r.uintLessThan(u32, 4)) {
+                    0 => 0,
+                    1 => 1,
+                    2 => 0xffff,
+                    else => r.uintLessThan(u32, 65536),
+                };
+                out[2] = 0xf280_0000 | (low << 5) | x9; // movk x9, #low
+                out[3] = 0x9e67_0000 | (x9 << 5) | vd; // fmov dD, x9
+                return 4;
+            }
+            const exps = [_]u32{ 0x7d, 0x7e, 0x7f, 0x80, 0x95, 0x96, 0x97, 0x9d, 0x9e, 0x9f, 0xa0, 0xbd, 0xbe, 0xbf, 0xc0, 0x00, 0xff };
+            const e = exps[r.uintLessThan(usize, exps.len)];
+            const top: u32 = sign | (e << 7) | switch (r.uintLessThan(u32, 4)) {
+                0 => 0,
+                1 => 0x40,
+                2 => 0x7f,
+                else => r.uintLessThan(u32, 128),
+            };
+            out[0] = 0x52a0_0000 | (top << 5) | x9; // movz w9, #top, lsl 16
+            const low: u32 = switch (r.uintLessThan(u32, 4)) {
+                0 => 0,
+                1 => 1,
+                2 => 0xffff,
+                else => r.uintLessThan(u32, 65536),
+            };
+            out[1] = 0x7280_0000 | (low << 5) | x9; // movk w9, #low
+            out[2] = 0x1e27_0000 | (x9 << 5) | vd; // fmov sD, w9
+            return 3;
+        },
+        4 => { // FPCR: any RMode, FZ, DN
+            const fc: u32 = (r.uintLessThan(u32, 8) << 6) | (r.uintLessThan(u32, 2) << 9); // of FPCR >> 16
+            out[0] = 0xd2a0_0000 | (fc << 5) | x9; // movz x9, #fc, lsl 16
+            out[1] = 0xd51b_4400 | x9; // msr fpcr, x9
+            return 2;
+        },
+        5 => { // FPSR: 0 or IXC
+            out[0] = 0xd280_0000 | ((if (r.boolean()) @as(u32, 0) else 0x10) << 5) | x9;
+            out[1] = 0xd51b_4420 | x9; // msr fpsr, x9
+            return 2;
+        },
+        6, 7, 8 => { // FRINT*: opcode 001000 .. 001111 (001101 reserved)
+            const opc: u32 = if (r.uintLessThan(u32, 16) == 0) 0b001101 else ([_]u32{ 8, 9, 10, 11, 12, 14, 15 })[r.uintLessThan(usize, 7)];
+            out[0] = 0x1e20_4000 | ftype | (opc << 15) | (vn << 5) | vd;
+        },
+        9, 10, 11 => { // FCVT{N,P,M,Z,A}{S,U} to W/X (FCVTA with rmode != 0 reserved)
+            const rmode: u32 = if (r.uintLessThan(u32, 3) == 0) 0 else r.uintLessThan(u32, 4);
+            const opc: u32 = r.uintLessThan(u32, 2) | (if (r.uintLessThan(u32, 3) == 0 and (rmode == 0 or r.uintLessThan(u32, 8) == 0)) @as(u32, 4) else 0);
+            out[0] = 0x1e20_0000 | sf | ftype | (rmode << 19) | (opc << 16) | (vn << 5) | xd;
+        },
+        12 => out[0] = 0x1e20_0800 | ftype | (vm << 16) | ((if (r.uintLessThan(u32, 16) == 0) @as(u32, 9) else 8) << 12) | (vn << 5) | vd, // fnmul (dp2 opcode 1001 reserved)
+        13 => { // SCVTF/UCVTF (fixed point), the integer from x9 half the time
+            const scale: u32 = if (sf == 0 and r.uintLessThan(u32, 16) != 0) 32 + r.uintLessThan(u32, 32) else r.uintLessThan(u32, 64);
+            out[0] = 0x1e02_0000 | sf | ftype | (r.uintLessThan(u32, 2) << 16) | (scale << 10) | ((if (r.boolean()) x9 else kt.anyReg(r)) << 5) | vd;
+        },
+        else => { // FCVTZS/FCVTZU (fixed point)
+            const scale: u32 = if (sf == 0 and r.uintLessThan(u32, 16) != 0) 32 + r.uintLessThan(u32, 32) else r.uintLessThan(u32, 64);
+            out[0] = 0x1e18_0000 | sf | ftype | (r.uintLessThan(u32, 2) << 16) | (scale << 10) | (vn << 5) | xd;
+        },
+    }
+    if (r.boolean()) {
+        out[1] = 0xd53b_4420 | kt.dst(r); // mrs xD, fpsr
+        out[2] = 0xd51b_4420 | 31; // msr fpsr, xzr
+        return 3;
+    }
+    return 1;
+}
+
+test "a64 jit: generic, rounding, directed conversions, FNMUL, fixed point" {
+    try kt.kind(.generic, genFpRound, .{ .rounds = 400, .words = 48 });
+    try kt.kind(.generic, genFpRound, .{ .seed = 2, .rounds = 400, .words = 48 });
+}
+
+test "a64 jit: generic, genFpRound draws every new inline form" {
+    // frint: rnd * 2 + h; cvtr: 16 + rnd * 8 + op * 4 + h * 2 + q; cvta:
+    // 40 + op * 4 + h * 2 + q; FNMUL: 48 + h; fixed cvtf: 50 + op * 4 + h *
+    // 2 + q; fixed cvtz: 58 + the same.
+    var seen = [_]u32{0} ** 66;
+    var prng = std.Random.DefaultPrng.init(1);
+    const r = prng.random();
+    var buf: [8]u32 = undefined;
+    for (0..20000) |_| {
+        const k = genFpRound(r, &buf, kt.code_va);
+        for (buf[0..k]) |w| {
+            const f = gen.decode(w) orelse continue;
+            const shape: usize = @as(usize, f.op & 1) * 4 + @as(usize, f.h) * 2 + @intFromBool(f.q);
+            const i: ?usize = switch (f.kind) {
+                .frint => @as(usize, f.rnd) * 2 + f.h,
+                .cvtr => 16 + @as(usize, f.rnd) * 8 + shape,
+                .cvta => 40 + shape,
+                .farith => if (f.neg) 48 + @as(usize, f.h) else null,
+                .cvtf => if (f.fbits != 0) 50 + shape else null,
+                .cvtz => if (f.fbits != 0) 58 + shape else null,
+                else => null,
+            };
+            if (i) |j| seen[j] += 1;
+        }
+    }
+    for (seen, 0..) |n, j| {
+        if (j == 10 or j == 11) continue; // frint rnd 5: reserved
+        if (n == 0) {
+            std.debug.print("genFpRound: form {d} never drawn\n", .{j});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// FMADD, FMSUB, FNMADD, FNMSUB (S and D) whose exact result is zero from
+/// non-zero operands: Va = Vn * Vm by FMUL (exact for short significands,
+/// rounded near the ends of the range), FNEG of Va at random, then any of
+/// the four forms, so that half the picks cancel exactly; operands with a
+/// 1-4 bit significand (MOVZ, FMOV) and exponents from the denormals to the
+/// largest (products that underflow leave a tiny non-zero result: the
+/// near-cancellation), full significands at exponents whose products lie
+/// next to the smallest normal (a residual that rounds to zero, with UFC
+/// and IXC), signed zeros, FMOV immediates; `genFma`'s words in
+/// between (product errors, edge values, FPCR, FPSR); FPSR with IXC set or
+/// clear before the FMA, read after half of them.
+fn genFmaZero(r: std.Random, out: []u32, pc: u64) usize {
+    const vreg = struct {
+        fn f(rr: std.Random) u32 {
+            return rr.uintLessThan(u32, 8);
+        }
+    }.f;
+    const vd = vreg(r);
+    const vn = vreg(r);
+    const vm = vreg(r);
+    const va = vreg(r);
+    const dbl = r.boolean();
+    const ftype: u32 = @as(u32, @intFromBool(dbl)) << 22;
+    const x9: u32 = 9;
+    switch (r.uintLessThan(u32, 12)) {
+        0, 1 => return genFma(r, out, pc),
+        2, 3, 4 => { // a short significand at an exponent from the whole range into Vd
+            const sign: u32 = r.uintLessThan(u32, 2) << 15;
+            if (dbl) {
+                const exps = [_]u32{ 0x000, 0x001, 0x002, 0x1ff, 0x200, 0x219, 0x21a, 0x21b, 0x243, 0x244, 0x245, 0x3fe, 0x3ff, 0x400, 0x401, 0x5b4, 0x5b5, 0x7fd, 0x7fe };
+                const e = exps[r.uintLessThan(usize, exps.len)];
+                out[0] = 0xd2e0_0000 | ((sign | (e << 4) | r.uintLessThan(u32, 16)) << 5) | x9; // movz x9, #top, lsl 48
+                out[1] = 0x9e67_0000 | (x9 << 5) | vd; // fmov dD, x9
+                return 2;
+            }
+            const exps = [_]u32{ 0x00, 0x01, 0x02, 0x3f, 0x40, 0x4a, 0x4b, 0x4c, 0x7e, 0x7f, 0x80, 0x81, 0xb3, 0xb4, 0xfd, 0xfe };
+            const e = exps[r.uintLessThan(usize, exps.len)];
+            out[0] = 0x52a0_0000 | ((sign | (e << 7) | (r.uintLessThan(u32, 16) << 3)) << 5) | x9; // movz w9, #top, lsl 16
+            out[1] = 0x1e27_0000 | (x9 << 5) | vd; // fmov sD, w9
+            return 2;
+        },
+        5 => { // a small exact value (FMOV immediate)
+            out[0] = 0x1e20_1000 | ftype | (r.uintLessThan(u32, 256) << 13) | vd;
+            return 1;
+        },
+        6 => { // FPSR: IXC or clear
+            out[0] = 0xd280_0000 | ((if (r.boolean()) @as(u32, 0) else 0x10) << 5) | x9;
+            out[1] = 0xd51b_4420 | x9; // msr fpsr, x9
+            return 2;
+        },
+        7 => { // a full significand at an exponent where two of them multiply to about the smallest normal
+            const sign: u32 = r.uintLessThan(u32, 2) << 15;
+            if (dbl) {
+                const exps = [_]u32{ 0x1f0, 0x1ff, 0x200, 0x210, 0x219, 0x21a, 0x21b, 0x21c, 0x230 };
+                const e = exps[r.uintLessThan(usize, exps.len)];
+                out[0] = 0xd2e0_0000 | ((sign | (e << 4) | r.uintLessThan(u32, 16)) << 5) | x9; // movz x9, #top, lsl 48
+                out[1] = 0xf2c0_0000 | (r.uintLessThan(u32, 65536) << 5) | x9; // movk x9, #r, lsl 32
+                out[2] = 0xf280_0000 | (r.uintLessThan(u32, 65536) << 5) | x9; // movk x9, #r
+                out[3] = 0x9e67_0000 | (x9 << 5) | vd; // fmov dD, x9
+                return 4;
+            }
+            const exps = [_]u32{ 0x38, 0x3f, 0x40, 0x45, 0x4a, 0x4b, 0x4c, 0x4d, 0x55 };
+            const e = exps[r.uintLessThan(usize, exps.len)];
+            out[0] = 0x52a0_0000 | ((sign | (e << 7) | r.uintLessThan(u32, 128)) << 5) | x9; // movz w9, #top, lsl 16
+            out[1] = 0x7280_0000 | (r.uintLessThan(u32, 65536) << 5) | x9; // movk w9, #r
+            out[2] = 0x1e27_0000 | (x9 << 5) | vd; // fmov sD, w9
+            return 3;
+        },
+        else => {},
+    }
+    // Va = Vn * Vm, negated at random, then one of the four forms.
+    var i: usize = 0;
+    out[i] = 0x1e20_0800 | ftype | (vm << 16) | (vn << 5) | va; // fmul
+    i += 1;
+    if (r.boolean()) {
+        out[i] = 0x1e21_4000 | ftype | (va << 5) | va; // fneg
+        i += 1;
+    }
+    out[i] = 0x1f00_0000 | ftype | (r.uintLessThan(u32, 2) << 21) | (vm << 16) | (r.uintLessThan(u32, 2) << 15) | (va << 10) | (vn << 5) | vd;
+    i += 1;
+    if (r.boolean()) {
+        out[i] = 0xd53b_4420 | kt.dst(r); // mrs xD, fpsr
+        i += 1;
+    }
+    return i;
+}
+
+test "a64 jit: generic, fused multiply-add with exact cancellations" {
+    try kt.kind(.generic, genFmaZero, .{ .rounds = 400, .words = 48 });
+    try kt.kind(.generic, genFmaZero, .{ .seed = 2, .rounds = 400, .words = 48 });
 }

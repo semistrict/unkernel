@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 18:30:35 +0000
+Subject: [PATCH] wasm: unikernel: finish fork() in the child on the child's
+ kernel stack
+
+wasm_arch_uk_fork() returns in the child as another task, but the compiler
+takes `current` for constant within a function and had loaded it before the
+call. So the child ran schedule_tail() at the top of its parent's kernel
+stack, on which the parent sleeps in cpu_up() meanwhile: its wait queue
+entry was overwritten, and complete() or __wake_up() trapped on the list or
+called through garbage. Name the task whose stack it is.
+---
+ arch/wasm/kernel/unikernel.c | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -107,9 +107,14 @@ static inline bool uk_on_kstack(unsigned long sp)
+ 	return sp - (unsigned long)task_stack_page(current) < THREAD_SIZE;
+ }
+ 
++static inline unsigned long uk_task_kstack_top(struct task_struct *task)
++{
++	return ((unsigned long)task_stack_page(task) + THREAD_SIZE - 64) & ~15UL;
++}
++
+ static inline unsigned long uk_kstack_top(void)
+ {
+-	return ((unsigned long)task_stack_page(current) + THREAD_SIZE - 64) & ~15UL;
++	return uk_task_kstack_top(current);
+ }
+ 
+ /* -------------------------------------------------------------------------
+@@ -2267,6 +2272,12 @@ static long uk_fork_child_finish_kstack(void *arg)
+ }
+ #endif
+ 
++/*
++ * wasm_arch_uk_fork() returns twice, and in the child as another task. The
++ * compiler takes `current` for constant in a function (as it is everywhere
++ * else) and keeps the parent's in a local across the call, so neither this
++ * function nor its callers may use `current` once it returned: name the task.
++ */
+ static long uk_sys_fork(unsigned long clone_flags)
+ {
+ #ifdef CONFIG_SMP
+@@ -2274,6 +2285,7 @@ static long uk_sys_fork(unsigned long clone_flags)
+ 	if (uk_current_program())
+ 		return -ENOSYS;
+ 
++	struct task_struct *parent = current;
+ 	struct uk_fork_step st;
+ 	void *prev;
+ 	int is_child = 0;
+@@ -2282,7 +2294,7 @@ static long uk_sys_fork(unsigned long clone_flags)
+ 	memset(&st, 0, sizeof(st));
+ 	st.clone_flags = clone_flags;
+ 
+-	err = kw_uk_call_on_stack(uk_fork_phase1_kstack, &st, uk_kstack_top());
++	err = kw_uk_call_on_stack(uk_fork_phase1_kstack, &st, uk_task_kstack_top(parent));
+ 	if (err < 0)
+ 		return err;
+ 
+@@ -2291,11 +2303,13 @@ static long uk_sys_fork(unsigned long clone_flags)
+ 	prev = wasm_arch_uk_fork(st.child_cpu, idle_task(st.child_cpu), st.child, &is_child);
+ 	if (!is_child) {
+ 		st.rc = (long)prev;
+-		return kw_uk_call_on_stack(uk_fork_parent_finish_kstack, &st, uk_kstack_top());
++		return kw_uk_call_on_stack(uk_fork_parent_finish_kstack, &st,
++					   uk_task_kstack_top(parent));
+ 	}
+ 
+ 	st.prev = (struct task_struct *)prev;
+-	return kw_uk_call_on_stack(uk_fork_child_finish_kstack, &st, uk_kstack_top());
++	return kw_uk_call_on_stack(uk_fork_child_finish_kstack, &st,
++				   uk_task_kstack_top(st.child));
+ #else
+ 	return -ENOSYS;
+ #endif

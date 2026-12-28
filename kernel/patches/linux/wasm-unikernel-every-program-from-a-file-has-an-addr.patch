@@ -1,0 +1,3090 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 27 Dec 2026 18:05:47 +0200
+Subject: [PATCH] wasm: unikernel: every program from a file has an address
+ space of its own
+
+Programs could also be position-independent modules in the kernel's memory,
+and fork() of such copied what the two had at the same addresses each time
+the CPU went from one to the other. Nothing makes them any more.
+
+So a program from a file is what was an MMU program: its exec and its fork()
+are in uk_exec.c, what the host knows of its page tables is in uk_mmu.c. The
+mappings, futexes and signal frames in unikernel.c are those of the program
+that is linked into the kernel, and need not know which program they are of.
+The host has one function that starts a program, not two.
+---
+ arch/wasm/include/asm/processor.h |   6 +-
+ arch/wasm/include/asm/unikernel.h |  62 +--
+ arch/wasm/include/asm/wasm.h      |  40 +-
+ arch/wasm/kernel/Makefile         |   2 +-
+ arch/wasm/kernel/entry.S          |  10 +-
+ arch/wasm/kernel/uk_exec.c        | 479 ++++++++++--------
+ arch/wasm/kernel/uk_fork.c        | 249 ---------
+ arch/wasm/kernel/uk_mmu.c         | 318 +-----------
+ arch/wasm/kernel/unikernel.c      | 806 ++++++++++--------------------
+ arch/wasm/mm/fault.c              |   2 +-
+ arch/wasm/mm/tlb.c                |  14 +-
+ 11 files changed, 578 insertions(+), 1410 deletions(-)
+ delete mode 100644 arch/wasm/kernel/uk_fork.c
+
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -25,7 +25,7 @@
+ #define TASK_UNMAPPED_BASE	PAGE_ALIGN(TASK_SIZE / 3)
+ 
+ #ifdef CONFIG_KW_UNIKERNEL
+-/* Software-MMU isolated wasm64 programs use a 4 GiB virtual address space. */
++/* The addresses of a wasm64 program from a file (uk_mmu.c), where its linker put its data too. */
+ #define UK_MMU_TASK_SIZE	(_AC(1, UL) << 32)
+ #define UK_MMU_DATA_BASE	0x00100000UL
+ #define UK_MMU_MMAP_BASE	0xD0000000UL
+@@ -80,9 +80,9 @@ struct thread_struct {
+ 	int park_state;		/* KW_PARK_* (asm/park.h) */
+ #ifdef CONFIG_KW_UNIKERNEL
+ 	unsigned long uk_tls;
+-	unsigned long uk_usp;	/* MMU program's user virtual __stack_pointer */
++	unsigned long uk_usp;	/* __stack_pointer of a program from a file */
+ 	unsigned long uk_in_user; /* runs its program's code, not the kernel's (uk_leave_kernel()) */
+-	int uk_mmu_fork_cpu;	/* target CPU for uk_mmu_fork(), or -1 */
++	int uk_fork_cpu;	/* for uk_program_fork(): where the child is to run, or -1 */
+ 	u8 uk_on_given_stack;	/* from clone(CLONE_VM), or forked by a task on one */
+ 	u8 uk_any_cpu;		/* its program is in a window (uk_may_move()) */
+ 	unsigned long uk_sp;	/* the program's stack at its last entry to the kernel */
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -8,7 +8,6 @@
+ #include <linux/refcount.h>
+ #include <linux/sched.h>
+ #include <linux/mm_types.h>
+-struct linux_binprm;
+ #include <asm/asm.h>
+ 
+ /*
+@@ -23,7 +22,7 @@ __ASM_DECL(kw_uk_tls, iLONG)
+ /*
+  * Where wasm-ld's code looks for the thread-local data of the program linked into the kernel.
+  * musl puts a thread's at the first multiple of its alignment that is GAP_ABOVE_TP
+- * (arch/wasm64/pthread_arch.h) or more above the thread pointer. (rekernel's wasm_pic pass has
++ * (arch/wasm64/pthread_arch.h) or more above the thread pointer. (rekernel's wasm_task pass has
+  * a program from a file find it there by itself.)
+  */
+ #define KW_UK_GAP_ABOVE_TP	16
+@@ -67,48 +66,34 @@ static __always_inline void kw_uk_usp_store(unsigned long sp)
+ 			 "global.set kw_uk_usp" : : "r"(sp) : "memory");
+ }
+ 
+-/* The memory of one program: what it mapped, and what its exec gave it. */
+-struct uk_space {
+-	struct mutex lock;
+-	struct list_head allocs;
+-	struct list_head list;		/* of all spaces */
+-};
+-
+ /* Not one CPU's host thread has a program, but all have it: it is in a window (uk_mmu.c). */
+ #define UK_ANY_CPU	(-1)
+ 
+-/*
+- * A module that the host instantiated on the kernel's memory. fork() leaves the
+- * program's memory at its address, so the child uses its parent's instance.
+- */
++/* A module that the host has compiled, for the exec of a file, and for what that fork()s. */
+ struct uk_image {
+ 	refcount_t users;		/* programs */
+ 	int handle;			/* the host's (wasm_program_open()) */
+-	int cpu;			/* whose instance and function table have it, or UK_ANY_CPU */
+-	u64 id;				/* immutable per-exec id for cross-CPU module sharing */
++	int cpu;			/* whose host thread has it, or UK_ANY_CPU */
++	u64 id;				/* its own, by which other CPUs' threads get it */
+ 	bool shared;			/* published at least once from image->cpu */
+ 	cpumask_t shared_cpus;		/* CPUs already online when image->cpu published */
+ 	struct mutex publish_lock;	/* serializes publication from image->cpu */
+-	raw_spinlock_t lock;		/* of the memory that its programs share (uk_fork.c) */
+ };
+ 
+ /*
+- * A position-independent wasm64 program loaded from a file (uk_exec.c), which
+- * its tasks call directly. It belongs to their mm.
++ * A wasm64 program from a file (uk_exec.c), which has an address space of its
++ * own (uk_mmu.c), and whose tasks call it directly. It belongs to their mm.
+  */
+ struct uk_program {
+-	struct uk_space space;
+ 	struct uk_image *image;
+-	struct list_head views;		/* its private memory that others have too (uk_fork.c) */
++	int cpu;			/* whose host thread has the two below, or UK_ANY_CPU */
++	int handle;			/* the host's, of the program's own instance */
++	int pt_handle;			/* the host's copy of the page tables (wasm_mmu_create()) */
+ 	unsigned long stack;		/* its first thread's, from the lowest address */
+ 	size_t stack_size;
+-	size_t data_size;		/* MMU program .data/.bss size */
+-	long (*entry)(void *);
++	size_t data_size;		/* .data and .bss */
+ 	unsigned long sp;		/* argc, argv, envp and auxv, as for ELF */
+-	bool mmu;			/* isolated 4 GiB VA space (uk_mmu.c) */
+-	int cpu;			/* CPU owning this program's host instance & pt, or UK_ANY_CPU */
+-	int pt_handle;			/* host memory 1 page table (wasm_mmu_create()) */
+-	int mmu_handle;			/* per-process host instance handle (MMU only) */
++	long (*entry)(void *);
+ 	void (*init_data)(void);
+ 	int (*call_clone)(unsigned long fn_idx, void *arg);
+ 	void (*call_sighandler)(unsigned long fn_idx, int sig);
+@@ -120,16 +105,9 @@ static inline struct uk_program *uk_current_program(void)
+ 	return current->mm ? current->mm->context.program : NULL;
+ }
+ 
+-static inline bool uk_current_is_mmu(void)
+-{
+-	struct uk_program *prog = uk_current_program();
+-
+-	return prog && prog->mmu;
+-}
+-
+ static inline bool uk_in_window(const struct uk_program *prog)
+ {
+-	return prog && prog->mmu && prog->cpu == UK_ANY_CPU;
++	return prog && prog->cpu == UK_ANY_CPU;
+ }
+ 
+ /*
+@@ -142,14 +120,6 @@ static inline bool uk_may_move(void)
+ 	return current->thread.uk_any_cpu && !current->thread.uk_in_handler;
+ }
+ 
+-void uk_space_init(struct uk_space *space);
+-void *uk_space_alloc(struct uk_space *space, size_t size);
+-void uk_space_free(struct uk_space *space);
+-int uk_space_fork(struct uk_program *parent, struct uk_program *child);
+-struct uk_view *uk_view_fork(struct uk_program *parent, struct uk_program *child,
+-			     struct uk_view **view, void *addr, size_t size, bool shared);
+-bool uk_view_put(struct uk_view *view);
+-void uk_program_switch_in(struct uk_program *prog);
+ void __noreturn uk_enter_program(void);
+ void __noreturn uk_resume_program(void);
+ void __noreturn kw_uk_program_ended(long code);
+@@ -175,7 +145,7 @@ void __noreturn kw_uk_exit_on_kstack(void *unmap_base,
+ 				     unsigned long unmap_size);
+ void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size);
+ void kw_poll_now(void);
+-void __kw_uk_trap(int sig, unsigned long sp);
++void __kw_uk_trap(int sig);
+ long __uk_kstack_preempt(void);
+ long __uk_kstack_yield(long movable);
+ long __uk_kstack_fork_stack(void);
+@@ -188,10 +158,6 @@ void uk_mmu_remap(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
+ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start,
+ 			unsigned long end);
+ void uk_mmu_wrprotect(struct mm_struct *mm);
+-long uk_call_on(int cpu, long (*fn)(void *), void *arg);
+-int uk_mmu_start(struct uk_program *prog, int handle);
+-int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog);
+-int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm);
+ #ifdef CONFIG_SMP
+ bool kw_user_try_enter(void);
+ void kw_user_enter(void);
+@@ -229,6 +195,4 @@ static __always_inline void uk_leave_kernel(unsigned long in_user)
+ 	}
+ }
+ 
+-void uk_mmu_put_program(struct uk_program *prog);
+-
+ #endif /* _ASM_WASM_UNIKERNEL_H */
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -134,22 +134,21 @@ long kw_host_call(long (*fn)(void *), void *arg);
+ 
+ #ifdef CONFIG_KW_UNIKERNEL
+ /*
+- * Programs from files (uk_exec.c). The host compiles a position-independent
+- * wasm64 module and instantiates it on the kernel's memory, function table
+- * and exports, in the thread of the calling CPU. All of these return a
+- * negative errno if they fail.
++ * Programs from files (uk_exec.c). The host compiles a wasm64 module that was
++ * linked for this, and makes instances of it, each with an address space of its
++ * own (uk_mmu.c) and the kernel's exports for its imports, in the thread of the
++ * calling CPU. All of these return a negative errno if they fail.
+  */
+-#define WASM_PROG_MMU		(1U << 0)
+-#define WASM_PROG_WINDOW	(1U << 1)	/* with it: in a window (uk_mmu.c) */
+-
+ struct wasm_program_info {
+-	u64 mem_size;		/* bytes at __memory_base: data and bss */
+-	u64 mem_align;		/* its alignment */
++	u64 mem_size;		/* bytes of data and bss, from UK_MMU_DATA_BASE on */
+ 	u32 loaded;		/* the host has the module: no need to write it */
+ 	u32 flags;		/* WASM_PROG_* */
+ };
+ 
+-struct wasm_mmu_exports {
++#define WASM_PROG_WINDOW	(1U << 0)	/* its address spaces are windows (uk_mmu.c) */
++
++/* The functions of an instance. */
++struct wasm_program_exports {
+ 	u64 entry;		/* long (*)(void *sp) */
+ 	u64 init_data;		/* void (*)(void) */
+ 	u64 call_clone;		/* int (*)(unsigned long fn_idx, void *arg) */
+@@ -173,29 +172,22 @@ int wasm_program_write(int handle, unsigned long offset, const void *buf, unsign
+  */
+ int wasm_program_compile(int handle, struct wasm_program_info *info)
+ 	__unkernel_import(wasm_program_compile);
+-/*
+- * (JSPI) Instantiate it with its data at @mem_base, zeroed memory. Returns
+- * its entry point, a function long (*)(void *).
+- */
+-long wasm_program_start(int handle, unsigned long mem_base)
++/* (JSPI) Make an instance of it whose addresses are those of @pt_handle (wasm_mmu_create()). */
++int wasm_program_start(int handle, int pt_handle, struct wasm_program_exports *exports)
+ 	__unkernel_import(wasm_program_start);
+-/* Its tasks are gone: drop the instance and its part of the function table. */
++/* Its tasks are gone: drop the instance, if it has one, and the handle. */
+ void wasm_program_close(int handle)
+ 	__unkernel_import(wasm_program_close);
+-/* Clone a compiled program handle for a forked MMU child on the same CPU. */
+-int wasm_program_clone(int parent_handle)
++/* Another handle for the module of @handle, on the same CPU: each has one instance. */
++int wasm_program_clone(int handle)
+ 	__unkernel_import(wasm_program_clone);
+-/* Publish/import/unpublish an immutable compiled module across CPUs for SMP MMU fork(). */
++/* The module of @handle is there for the other CPUs' threads, until it is unpublished. */
+ int wasm_program_publish(int handle, u64 share_id)
+ 	__unkernel_import(wasm_program_publish);
+ int wasm_program_import(u64 share_id)
+ 	__unkernel_import(wasm_program_import);
+ void wasm_program_unpublish(u64 share_id)
+ 	__unkernel_import(wasm_program_unpublish);
+-/* Instantiate an MMU program with its own pt_handle (memory 1) and private table 0. */
+-int wasm_program_start_mmu(int handle, int pt_handle, unsigned long mem_base,
+-			   struct wasm_mmu_exports *exports_out)
+-	__unkernel_import(wasm_program_start_mmu);
+ /*
+  * For programs in windows. Once the kernel has returned to the program, and
+  * before that goes on, the host is to call kw_uk_yield().
+@@ -205,7 +197,7 @@ void wasm_program_yield(void)
+ /* In place of the return from a kw_uk_yield() that another CPU was in. */
+ void __noreturn wasm_program_resume(void)
+ 	__unkernel_import(wasm_program_resume);
+-/* The pages that an MMU program sees at its addresses: none at first. */
++/* The pages that a program sees at its addresses: none at first. */
+ int wasm_mmu_create(void)
+ 	__unkernel_import(wasm_mmu_create);
+ void wasm_mmu_destroy(int pt_handle)
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+--- a/arch/wasm/kernel/Makefile
++++ b/arch/wasm/kernel/Makefile
+@@ -24,7 +24,7 @@ endif
+ obj-y += time.o
+ obj-y += traps.o
+ obj-y += wasi.o
+-obj-$(CONFIG_KW_UNIKERNEL) += unikernel.o uk_exec.o uk_fork.o uk_mmu.o uk_syscalls.o uk_syscalls_gen.o
++obj-$(CONFIG_KW_UNIKERNEL) += unikernel.o uk_exec.o uk_mmu.o uk_syscalls.o uk_syscalls_gen.o
+ # A signal handler that is left with siglongjmp() is an exception.
+ AFLAGS_uk_syscalls.o += -mexception-handling -mreference-types
+ extra-$(CONFIG_KW_UNIKERNEL) += uk_dyn_syscall.o syscall_table.o
+diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
+--- a/arch/wasm/kernel/entry.S
++++ b/arch/wasm/kernel/entry.S
+@@ -34,8 +34,8 @@ kw_irq_word:
+ kw_uk_tls:
+ 
+ /*
+- * The running MMU program thread's user virtual __stack_pointer, kept separate
+- * from the kernel's own __stack_pointer so syscalls never touch user stack memory.
++ * __stack_pointer of the running thread of a program from a file. The kernel's
++ * own is another, so that a system call never writes to the program's stack.
+  */
+ .globl kw_uk_usp
+ .globaltype kw_uk_usp, iLONG
+@@ -222,14 +222,11 @@ kw_uk_call_on_stack:
+  * export) when the running task's ended in a trap. Returns if the session
+  * has to end (__kw_uk_trap(), unikernel.c).
+  */
+-.functype __kw_uk_trap(i32, iLONG) -> ()
++.functype __kw_uk_trap(i32) -> ()
+ .globl kw_uk_trap
+ kw_uk_trap:
+ 	.functype kw_uk_trap(i32) -> ()
+ 
+-	local.get 0
+-	global.get __stack_pointer
+-
+ 	global.get current
+ 	iLONG.const zeroptr+TASK_STRUCT_STACK
+ 	iLONG.add
+@@ -238,6 +235,7 @@ kw_uk_trap:
+ 	iLONG.add
+ 	global.set __stack_pointer
+ 
++	local.get 0
+ 	call __kw_uk_trap
+ 	end_function
+ 
+diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
+--- a/arch/wasm/kernel/uk_exec.c
++++ b/arch/wasm/kernel/uk_exec.c
+@@ -1,20 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * exec of native wasm64 programs (CONFIG_KW_UNIKERNEL).
++ * Wasm64 programs from files: their exec and their fork() (CONFIG_KW_UNIKERNEL).
+  *
+- * A position-independent module, linked with `wasm-ld -pie` (it starts with
+- * a "dylink.0" section), runs as a process of its own in the one linear
+- * memory of the kernel, as on a NOMMU machine: exec gives it zeroed memory
+- * for its data and its stack, the host instantiates it there on the kernel's
+- * memory, function table and exported system calls (asm/wasm.h), and its
+- * tasks call it directly. System calls are plain Wasm calls.
+- *
+- * The process has a full mm, whose page tables hold only the argument pages
+- * exec made, so all of the kernel that looks at an mm works (/proc, exit,
+- * vfork, the OOM killer). The program and its memory go with the mm.
+- *
+- * There is no protection between programs, nor of the kernel from them,
+- * beyond what Wasm gives: they share the memory.
++ * A program is a module that was linked for this kernel (it starts with a
++ * "dylink.0" section). It runs as a process with an address space of its own
++ * (uk_mmu.c). The host makes an instance of the module for the process
++ * (asm/wasm.h), whose functions the tasks call directly, and which imports the
++ * kernel's system calls: these are plain Wasm calls. The instance goes with
++ * the mm.
+  */
+ 
+ #include <linux/binfmts.h>
+@@ -24,10 +17,14 @@
+ #include <linux/file.h>
+ #include <linux/fs.h>
+ #include <linux/init.h>
++#include <linux/kernel.h>
+ #include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/mutex.h>
+ #include <linux/random.h>
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
++#include <linux/smp.h>
+ #include <linux/stat.h>
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
+@@ -37,8 +34,7 @@
+ 
+ /*
+  * With the arguments, below which there is always UK_STACK_MIN. Wasm keeps
+- * return addresses and most locals elsewhere. It is one piece of memory, so a
+- * page more than a power of two would be much harder to get.
++ * return addresses and most locals elsewhere.
+  */
+ #define UK_STACK_SIZE	SZ_1M
+ #define UK_STACK_MIN	SZ_512K
+@@ -129,105 +125,8 @@ static int uk_open_program(struct file *file, struct wasm_program_info *info)
+ 	return handle;
+ }
+ 
+-/* The words before the strings: argc, argv[], NULL, envp[], NULL, auxv[]. */
+-#define UK_AUXV_PAIRS	13
+-
+-static size_t uk_nr_words(struct linux_binprm *bprm)
+-{
+-	return 1 + bprm->argc + 1 + bprm->envc + 1 + 2 * UK_AUXV_PAIRS;
+-}
+-
+-/* argv, envp and the file name, from bprm->p up. */
+-static size_t uk_strings_len(struct linux_binprm *bprm)
+-{
+-	return bprm->exec - bprm->p + strlen(bprm->filename) + 1;
+-}
+-
+-static void uk_program_init(struct uk_program *prog, struct uk_image *image)
+-{
+-	prog->image = image;
+-	prog->cpu = image->cpu;
+-	INIT_LIST_HEAD(&prog->views);
+-	uk_space_init(&prog->space);
+-}
+-
+-static struct uk_program *uk_load_program(struct linux_binprm *bprm)
+-{
+-	struct wasm_program_info info;
+-	struct uk_program *prog;
+-	struct uk_image *image;
+-	void *data, *stack;
+-	long entry;
+-	int ret;
+-
+-	prog = kzalloc(sizeof(*prog), GFP_KERNEL);
+-	image = kzalloc(sizeof(*image), GFP_KERNEL);
+-	ret = -ENOMEM;
+-	if (!prog || !image)
+-		goto free_prog;
+-	ret = uk_open_program(bprm->file, &info);
+-	if (ret < 0)
+-		goto free_prog;
+-	image->handle = ret;
+-	image->cpu = raw_smp_processor_id();
+-	image->id = (u64)atomic64_inc_return(&uk_image_next_id);
+-	refcount_set(&image->users, 1);
+-	raw_spin_lock_init(&image->lock);
+-	mutex_init(&image->publish_lock);
+-	cpumask_clear(&image->shared_cpus);
+-	uk_program_init(prog, image);
+-
+-	/* In an address space of its own, the data is at UK_MMU_DATA_BASE. */
+-	ret = -ENOEXEC;
+-	if (info.mem_align > (info.flags & WASM_PROG_MMU ? UK_MMU_DATA_BASE : PAGE_SIZE))
+-		goto free_space;
+-
+-	if (info.flags & WASM_PROG_MMU) {
+-		prog->mmu = true;
+-		if (info.flags & WASM_PROG_WINDOW)
+-			image->cpu = prog->cpu = UK_ANY_CPU;
+-		prog->data_size = PAGE_ALIGN(max_t(size_t, info.mem_size, PAGE_SIZE));
+-		prog->stack_size = max_t(size_t, UK_STACK_SIZE,
+-					 PAGE_ALIGN(UK_STACK_MIN + uk_strings_len(bprm) +
+-						    uk_nr_words(bprm) * sizeof(long)));
+-		ret = uk_mmu_start(prog, wasm_program_clone(image->handle));
+-		if (ret)
+-			goto free_space;
+-		return prog;
+-	}
+-
+-	ret = -ENOMEM;
+-	data = uk_space_alloc(&prog->space, max_t(size_t, info.mem_size, 1));
+-	if (!data)
+-		goto free_space;
+-	prog->stack_size = max_t(size_t, UK_STACK_SIZE,
+-				 PAGE_ALIGN(UK_STACK_MIN + uk_strings_len(bprm) +
+-					    uk_nr_words(bprm) * sizeof(long)));
+-	stack = uk_space_alloc(&prog->space, prog->stack_size);
+-	if (!stack)
+-		goto free_space;
+-	prog->stack = (unsigned long)stack;
+-	prog->sp = prog->stack + prog->stack_size;
+-
+-	entry = wasm_program_start(image->handle, (unsigned long)data);
+-	if (entry < 0) {
+-		ret = entry;
+-		goto free_space;
+-	}
+-	prog->entry = (long (*)(void *))entry;
+-	return prog;
+-
+-free_space:
+-	uk_space_free(&prog->space);
+-	wasm_program_close(image->handle);
+-free_prog:
+-	kfree(image);
+-	kfree(prog);
+-	return ERR_PTR(ret);
+-}
+-
+ /* Call @fn on CPU @cpu, whose host thread has what it is about, or on any. */
+-long uk_call_on(int cpu, long (*fn)(void *), void *arg)
++static long uk_call_on(int cpu, long (*fn)(void *), void *arg)
+ {
+ 	/* Pinned there, as the tasks of a program are, or not of one at all. */
+ 	if (cpu == UK_ANY_CPU || cpu == raw_smp_processor_id())
+@@ -253,111 +152,296 @@ static void uk_put_image(struct uk_image *image)
+ 	kfree(image);
+ }
+ 
+-static void uk_put_program(struct uk_program *prog)
++/*
++ * Give @prog an instance of its module, on this CPU, and an address space where
++ * nothing is yet. @handle is one of the module for it alone, or the errno of
++ * not getting it.
++ */
++static int uk_start_program(struct uk_program *prog, int handle)
++{
++	struct wasm_program_exports exports;
++	int ret;
++
++	if (handle < 0)
++		return handle;
++	ret = wasm_mmu_create();
++	if (ret < 0)
++		goto err_handle;
++	prog->handle = handle;
++	prog->pt_handle = ret;
++	ret = wasm_program_start(handle, prog->pt_handle, &exports);
++	if (ret < 0)
++		goto err_pt;
++	prog->entry = (void *)(unsigned long)exports.entry;
++	prog->init_data = (void *)(unsigned long)exports.init_data;
++	prog->call_clone = (void *)(unsigned long)exports.call_clone;
++	prog->call_sighandler = (void *)(unsigned long)exports.call_sighandler;
++	prog->call_sigaction = (void *)(unsigned long)exports.call_sigaction;
++	return 0;
++
++err_pt:
++	wasm_mmu_destroy(prog->pt_handle);
++err_handle:
++	wasm_program_close(handle);
++	return ret;
++}
++
++/* On the CPU of @arg, a program whose module another CPU published. */
++static long uk_start_published(void *arg)
++{
++	struct uk_program *prog = arg;
++
++	return uk_start_program(prog, wasm_program_import(prog->image->id));
++}
++
++static long uk_stop_program(void *arg)
++{
++	struct uk_program *prog = arg;
++
++	wasm_mmu_destroy(prog->pt_handle);
++	wasm_program_close(prog->handle);
++	return 0;
++}
++
++/* arch_exit_mmap(): the last user of @mm is gone. */
++void uk_program_free(struct mm_struct *mm)
+ {
+-	if (prog->mmu)
+-		uk_mmu_put_program(prog);
+-	uk_space_free(&prog->space);
++	struct uk_program *prog = mm->context.program;
++
++	mm->context.program = NULL;
++	uk_call_on(prog->cpu, uk_stop_program, prog);
+ 	uk_put_image(prog->image);
+ 	kfree(prog);
+ }
+ 
+-/* arch_dup_mmap(): @mm is of a fork() of the running program, whose mm is @oldmm. */
++static long uk_image_publish_local(void *arg)
++{
++	struct uk_image *image = arg;
++
++	return wasm_program_publish(image->handle, image->id);
++}
++
++/*
++ * Publish an immutable compiled module from image->cpu whenever target_cpu was
++ * not yet online during an earlier publication (e.g. deferred SMP bringup).
++ * Snapshot cpu_online_mask before posting so only CPUs whose BroadcastChannel
++ * is already open are marked covered; at most num_possible_cpus() publishes
++ * occur per image, all from image->cpu and strictly before unpublish/drop.
++ */
++static int uk_image_ensure_published(struct uk_image *image, int target_cpu)
++{
++	int ret = 0;
++
++	if (cpumask_test_cpu(target_cpu, &image->shared_cpus))
++		return 0;
++	mutex_lock(&image->publish_lock);
++	if (!cpumask_test_cpu(target_cpu, &image->shared_cpus)) {
++		cpumask_t online;
++
++		cpumask_copy(&online, cpu_online_mask);
++		ret = uk_call_on(image->cpu, uk_image_publish_local, image);
++		if (ret == 0) {
++			unsigned int c;
++
++			smp_store_release(&image->shared, true);
++			for_each_cpu(c, &online)
++				cpumask_set_cpu(c, &image->shared_cpus);
++		}
++	}
++	mutex_unlock(&image->publish_lock);
++	return ret;
++}
++
++/*
++ * arch_dup_mmap(): Linux has copied the mappings and page tables of @oldmm, the
++ * running program's, for its fork() @mm, with Copy-on-Write, and flushed what
++ * the host has of the parent's. The child gets an instance of its own, on
++ * another CPU if there is one for it (uk_clone_cpu()).
++ */
+ int uk_program_fork(struct mm_struct *oldmm, struct mm_struct *mm)
+ {
+ 	struct uk_program *parent = oldmm->context.program;
+-	struct uk_program *prog;
++	struct uk_program *prog = kmemdup(parent, sizeof(*parent), GFP_KERNEL);
++	int cpu = current->thread.uk_fork_cpu;
+ 	int ret;
+ 
+-	if (parent->mmu)
+-		return uk_mmu_fork(oldmm, mm);
+-
+-	prog = kzalloc(sizeof(*prog), GFP_KERNEL);
+ 	if (!prog)
+ 		return -ENOMEM;
+-	refcount_inc(&parent->image->users);
+-	uk_program_init(prog, parent->image);
+-	prog->stack = parent->stack;
+-	prog->stack_size = parent->stack_size;
+-	ret = uk_space_fork(parent, prog);
++	if (!uk_in_window(parent) && cpu >= 0 && cpu_online(cpu))
++		prog->cpu = cpu;
++
++	if (prog->cpu == parent->cpu) {
++		ret = uk_start_program(prog, wasm_program_clone(parent->handle));
++	} else {
++		ret = uk_image_ensure_published(parent->image, prog->cpu);
++		if (!ret)
++			ret = uk_call_on(prog->cpu, uk_start_published, prog);
++	}
+ 	if (ret) {
+-		uk_put_program(prog);
++		kfree(prog);
+ 		return ret;
+ 	}
++	refcount_inc(&prog->image->users);
+ 	mm->context.program = prog;
+ 	return 0;
+ }
+ 
+-/* arch_exit_mmap(): the last user of @mm is gone. */
+-void uk_program_free(struct mm_struct *mm)
++/* The words before the strings: argc, argv[], NULL, envp[], NULL, auxv[]. */
++#define UK_AUXV_PAIRS	13
++
++static size_t uk_nr_words(struct linux_binprm *bprm)
+ {
+-	struct uk_program *prog = mm->context.program;
++	return 1 + bprm->argc + 1 + bprm->envc + 1 + 2 * UK_AUXV_PAIRS;
++}
+ 
+-	mm->context.program = NULL;
+-	uk_put_program(prog);
++static size_t uk_stack_size(struct linux_binprm *bprm)
++{
++	/* argv, envp and the file name, from bprm->p up */
++	size_t strings = bprm->exec - bprm->p + strlen(bprm->filename) + 1;
++
++	return max_t(size_t, UK_STACK_SIZE,
++		     PAGE_ALIGN(UK_STACK_MIN + strings + uk_nr_words(bprm) * sizeof(long)));
++}
++
++static struct uk_program *uk_load_program(struct linux_binprm *bprm)
++{
++	struct uk_program *prog = kzalloc(sizeof(*prog), GFP_KERNEL);
++	struct uk_image *image = kzalloc(sizeof(*image), GFP_KERNEL);
++	struct wasm_program_info info;
++	int ret = -ENOMEM;
++
++	if (!prog || !image)
++		goto free;
++	ret = uk_open_program(bprm->file, &info);
++	if (ret < 0)
++		goto free;
++	image->handle = ret;
++	image->cpu = info.flags & WASM_PROG_WINDOW ? UK_ANY_CPU : raw_smp_processor_id();
++	image->id = (u64)atomic64_inc_return(&uk_image_next_id);
++	refcount_set(&image->users, 1);
++	mutex_init(&image->publish_lock);
++
++	prog->image = image;
++	prog->cpu = image->cpu;
++	prog->data_size = PAGE_ALIGN(max_t(size_t, info.mem_size, PAGE_SIZE));
++	prog->stack_size = uk_stack_size(bprm);
++	ret = uk_start_program(prog, wasm_program_clone(image->handle));
++	if (!ret)
++		return prog;
++
++	wasm_program_close(image->handle);
++free:
++	kfree(image);
++	kfree(prog);
++	return ERR_PTR(ret);
++}
++
++/* Zeroed memory from @start to @end. */
++static int uk_map(unsigned long start, unsigned long end)
++{
++	unsigned long addr;
++
++	if (start >= end)
++		return 0;
++	addr = vm_mmap(NULL, start, end - start, PROT_READ | PROT_WRITE,
++		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
++	return IS_ERR_VALUE(addr) ? (int)addr : 0;
++}
++
++/* The program's data and its stack, at whose top exec put the arguments. */
++static int uk_map_program(struct linux_binprm *bprm, struct uk_program *prog)
++{
++	struct mm_struct *mm = current->mm;
++	int ret;
++
++	mm->task_size = UK_MMU_TASK_SIZE;
++	mm->mmap_base = UK_MMU_MMAP_BASE;
++	mm->mmap_legacy_base = SZ_1G;
++
++	mm->start_data = UK_MMU_DATA_BASE;
++	mm->end_data = UK_MMU_DATA_BASE + prog->data_size;
++	mm->start_brk = mm->brk = mm->end_data;
++	/* The heap follows the data, in the same mapping. */
++	ret = uk_map(mm->start_data, arch_brk_align(mm, mm->end_data));
++	if (ret)
++		return ret;
++
++	ret = setup_arg_pages(bprm, UK_MMU_STACK_TOP, EXSTACK_DEFAULT);
++	if (ret)
++		return ret;
++	/* All of the stack from the start: fork() uses what is free of it. */
++	prog->stack = UK_MMU_STACK_TOP - prog->stack_size;
++	return uk_map(prog->stack, bprm->vma->vm_start);
++}
++
++/* The addresses of @count strings from @addr on go to *@word, and 0. Returns their end, or 0. */
++static unsigned long uk_string_addrs(unsigned long addr, int count, unsigned long **word)
++{
++	while (count--) {
++		long len = strnlen_user((void __user *)addr, MAX_ARG_STRLEN);
++
++		if (!len || len > MAX_ARG_STRLEN)
++			return 0;
++		*(*word)++ = addr;
++		addr += len;
++	}
++	*(*word)++ = 0;
++	return addr;
+ }
+ 
+ /*
+- * Lay out the top of the program's stack as an ELF program finds its own:
+- * argc, argv, envp and auxv, then what they point to. The strings are
+- * already in the new mm, where exec put them.
++ * Below the strings, what a program finds at the start of its stack, as one of
++ * ELF does: argc, argv, envp and auxv.
+  */
+-static int uk_setup_stack(struct linux_binprm *bprm, struct uk_program *prog)
++static int uk_fill_stack(struct linux_binprm *bprm, struct uk_program *prog)
+ {
+ 	const struct cred *cred = current_cred();
+ 	struct mm_struct *mm = current->mm;
+-	size_t len = uk_strings_len(bprm);
+-	size_t args_len, envs_len;
+-	unsigned long *word;
+-	char *strings, *random, *s;
+-	int i;
+-
+-	strings = (char *)((prog->sp - len) & ~15UL);
+-	if (copy_from_user(strings, (void __user *)bprm->p, len))
+-		return -EFAULT;
+-	random = strings - 16;
+-	get_random_bytes(random, 16);
+-	word = (unsigned long *)(((unsigned long)random - uk_nr_words(bprm) * sizeof(long)) & ~15UL);
+-	prog->sp = (unsigned long)word;
++	size_t size = uk_nr_words(bprm) * sizeof(long);
++	unsigned long random = (bprm->p - 16) & ~15UL;
++	const unsigned long auxv[] = {
++		/* The program's own start code fills these in: it knows its TLS. */
++		AT_PHDR,	0,
++		AT_PHENT,	sizeof(Elf64_Phdr),
++		AT_PHNUM,	0,
++		AT_PAGESZ,	PAGE_SIZE,
++		AT_CLKTCK,	CLOCKS_PER_SEC,
++		AT_UID,		from_kuid_munged(cred->user_ns, cred->uid),
++		AT_EUID,	from_kuid_munged(cred->user_ns, cred->euid),
++		AT_GID,		from_kgid_munged(cred->user_ns, cred->gid),
++		AT_EGID,	from_kgid_munged(cred->user_ns, cred->egid),
++		AT_SECURE,	bprm->secureexec,
++		AT_RANDOM,	random,
++		AT_EXECFN,	bprm->exec,
++		AT_NULL,	0,
++	};
++	unsigned long *words, *word;
++	u8 random_bytes[16];
++	int ret = -EFAULT;
++
++	BUILD_BUG_ON(ARRAY_SIZE(auxv) != 2 * UK_AUXV_PAIRS);
++	words = word = kvmalloc(size, GFP_KERNEL);
++	if (!words)
++		return -ENOMEM;
+ 
+-	s = strings;
+ 	*word++ = bprm->argc;
+-	for (i = 0; i < bprm->argc; i++, s += strlen(s) + 1)
+-		*word++ = (unsigned long)s;
+-	*word++ = 0;
+-	args_len = s - strings;
+-	for (i = 0; i < bprm->envc; i++, s += strlen(s) + 1)
+-		*word++ = (unsigned long)s;
+-	*word++ = 0;
+-	envs_len = s - strings - args_len;
+-
+-	{
+-		const unsigned long auxv[] = {
+-			/* The program's own start code fills these in: it knows its TLS. */
+-			AT_PHDR,	0,
+-			AT_PHENT,	sizeof(Elf64_Phdr),
+-			AT_PHNUM,	0,
+-			AT_PAGESZ,	PAGE_SIZE,
+-			AT_CLKTCK,	CLOCKS_PER_SEC,
+-			AT_UID,		from_kuid_munged(cred->user_ns, cred->uid),
+-			AT_EUID,	from_kuid_munged(cred->user_ns, cred->euid),
+-			AT_GID,		from_kgid_munged(cred->user_ns, cred->gid),
+-			AT_EGID,	from_kgid_munged(cred->user_ns, cred->egid),
+-			AT_SECURE,	bprm->secureexec,
+-			AT_RANDOM,	(unsigned long)random,
+-			AT_EXECFN,	(unsigned long)strings + (bprm->exec - bprm->p),
+-			AT_NULL,	0,
+-		};
+-
+-		BUILD_BUG_ON(ARRAY_SIZE(auxv) > 2 * UK_AUXV_PAIRS);
+-		memcpy(word, auxv, sizeof(auxv));
+-	}
+-
+ 	mm->arg_start = bprm->p;
+-	mm->arg_end = mm->env_start = bprm->p + args_len;
+-	mm->env_end = mm->env_start + envs_len;
+-	mm->start_stack = bprm->p;
+-	return 0;
++	mm->arg_end = mm->env_start = uk_string_addrs(mm->arg_start, bprm->argc, &word);
++	if (!mm->arg_end)
++		goto out;
++	mm->env_end = uk_string_addrs(mm->env_start, bprm->envc, &word);
++	if (!mm->env_end)
++		goto out;
++	memcpy(word, auxv, sizeof(auxv));
++
++	get_random_bytes(random_bytes, sizeof(random_bytes));
++	prog->sp = mm->start_stack = (random - size) & ~15UL;
++	if (!copy_to_user((void __user *)random, random_bytes, sizeof(random_bytes)) &&
++	    !copy_to_user((void __user *)prog->sp, words, size))
++		ret = 0;
++out:
++	kvfree(words);
++	return ret;
+ }
+ 
+ static int uk_load_binary(struct linux_binprm *bprm);
+@@ -385,20 +469,13 @@ static int uk_load_binary(struct linux_binprm *bprm)
+ 	if (ret)
+ 		return ret;
+ 	setup_new_exec(bprm);
+-	/* The new mm's addresses are virtual: the arguments are read through it. */
++	/* A task of the program that is linked into the kernel has the kernel's addresses. */
+ 	clear_thread_flag(TIF_UNIKERNEL);
+-	if (prog->mmu) {
+-		ret = uk_mmu_setup_binary(bprm, prog);
+-		if (ret)
+-			return ret;
+-	} else {
+-		ret = setup_arg_pages(bprm, STACK_TOP, EXSTACK_DEFAULT);
+-		if (!ret)
+-			ret = uk_setup_stack(bprm, prog);
+-		set_thread_flag(TIF_UNIKERNEL);
+-		if (ret)
+-			return ret;
+-	}
++	ret = uk_map_program(bprm, prog);
++	if (!ret)
++		ret = uk_fill_stack(bprm, prog);
++	if (ret)
++		return ret;
+ 
+ 	finalize_exec(bprm);
+ 	set_binfmt(&uk_format);
+diff --git a/arch/wasm/kernel/uk_fork.c b/arch/wasm/kernel/uk_fork.c
+deleted file mode 100644
+--- a/arch/wasm/kernel/uk_fork.c
++++ /dev/null
+@@ -1,249 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * Memory of native wasm64 programs that fork() made of one (CONFIG_KW_UNIKERNEL).
+- *
+- * The child's memory has to be at the addresses of the parent's, as its
+- * pointers are the same, and there is only one address space. So the two take
+- * turns: a region that both have holds the contents of one of them, and the
+- * other's are kept aside until switch_mm() brings that one back in. All
+- * programs made of one run on the CPU whose function table has them
+- * (uk_clone_cpu()), so no two run at once, and whoever runs has its memory in
+- * place, in the kernel too: the kernel uses a program's memory only in the
+- * program's own tasks, and its own stacks are elsewhere.
+- *
+- * What a fork() copied is all of the program's private memory, as nothing
+- * tells which of it is written later. A child that execs or exits gives the
+- * parent its memory back for good. MAP_SHARED memory is simply left in place.
+- * A mapping is shared or private as a whole: a part of one that MAP_FIXED
+- * replaced with the other kind stays what the mapping is.
+- */
+-
+-#include <linux/kernel.h>
+-#include <linux/list.h>
+-#include <linux/percpu.h>
+-#include <linux/sched.h>
+-#include <linux/sizes.h>
+-#include <linux/slab.h>
+-#include <linux/spinlock.h>
+-#include <linux/string.h>
+-#include <asm/unikernel.h>
+-
+-/* Contents are kept aside in pieces of this size, which are easy to get. */
+-#define UK_PIECE	SZ_64K
+-
+-/* A piece of memory that several programs have. Under its image's lock. */
+-struct uk_region {
+-	struct uk_image *image;
+-	void *addr;
+-	size_t size;
+-	bool shared;			/* MAP_SHARED: one for all */
+-	unsigned int users;
+-	struct list_head views;		/* the users' */
+-	struct uk_view *resident;	/* whose contents are at addr; NULL: of one that is gone */
+-};
+-
+-/* What a program has in a region. */
+-struct uk_view {
+-	struct uk_region *region;
+-	struct list_head in_region;
+-	struct list_head in_program;	/* uk_program.views, while another program has the region */
+-	void **saved;			/* its contents, while another's are in place */
+-};
+-
+-static DEFINE_PER_CPU(u8 [SZ_2K], uk_bounce);
+-
+-static size_t uk_piece_len(const struct uk_region *region, size_t off)
+-{
+-	return min_t(size_t, region->size - off, UK_PIECE);
+-}
+-
+-static void uk_free_saved(const struct uk_region *region, void **saved)
+-{
+-	size_t i;
+-
+-	if (!saved)
+-		return;
+-	for (i = 0; i < DIV_ROUND_UP(region->size, UK_PIECE); i++)
+-		kfree(saved[i]);
+-	kfree(saved);
+-}
+-
+-/* A copy of the region's contents. */
+-static void **uk_save(const struct uk_region *region)
+-{
+-	void **saved = kcalloc(DIV_ROUND_UP(region->size, UK_PIECE), sizeof(*saved), GFP_KERNEL);
+-	size_t off;
+-
+-	if (!saved)
+-		return NULL;
+-	for (off = 0; off < region->size; off += UK_PIECE) {
+-		size_t len = uk_piece_len(region, off);
+-		void *piece = kmalloc(len, GFP_KERNEL | __GFP_NOWARN);
+-
+-		if (!piece) {
+-			uk_free_saved(region, saved);
+-			return NULL;
+-		}
+-		memcpy(piece, region->addr + off, len);
+-		saved[off / UK_PIECE] = piece;
+-	}
+-	return saved;
+-}
+-
+-static void uk_restore(const struct uk_region *region, void **saved)
+-{
+-	size_t off;
+-
+-	for (off = 0; off < region->size; off += UK_PIECE)
+-		memcpy(region->addr + off, saved[off / UK_PIECE], uk_piece_len(region, off));
+-}
+-
+-static void uk_exchange(const struct uk_region *region, void **saved)
+-{
+-	u8 *bounce = this_cpu_ptr(uk_bounce);
+-	size_t off, len;
+-
+-	for (off = 0; off < region->size; off += len) {
+-		void *place = region->addr + off;
+-		void *aside = saved[off / UK_PIECE] + off % UK_PIECE;
+-
+-		len = min_t(size_t, region->size - off, sizeof(uk_bounce));
+-		memcpy(bounce, place, len);
+-		memcpy(place, aside, len);
+-		memcpy(aside, bounce, len);
+-	}
+-}
+-
+-static void uk_bring_in(struct uk_view *view)
+-{
+-	struct uk_region *region = view->region;
+-	struct uk_view *old = region->resident;
+-
+-	if (old == view)
+-		return;
+-	if (old) {
+-		uk_exchange(region, view->saved);
+-		old->saved = view->saved;
+-	} else {
+-		uk_restore(region, view->saved);
+-		uk_free_saved(region, view->saved);
+-	}
+-	view->saved = NULL;
+-	region->resident = view;
+-}
+-
+-/* switch_mm(): a task of @prog runs next. */
+-void uk_program_switch_in(struct uk_program *prog)
+-{
+-	struct uk_image *image = prog->image;
+-	struct uk_view *view;
+-	unsigned long flags;
+-
+-	if (likely(list_empty(&prog->views))) {
+-		smp_rmb();	/* of uk_view_put(): the memory is as it left it */
+-		return;
+-	}
+-	/* Another CPU's switch would take the memory from who runs on this one. */
+-	if (WARN_ON_ONCE(image->cpu != raw_smp_processor_id()))
+-		return;
+-	raw_spin_lock_irqsave(&image->lock, flags);
+-	list_for_each_entry(view, &prog->views, in_program)
+-		uk_bring_in(view);
+-	raw_spin_unlock_irqrestore(&image->lock, flags);
+-}
+-
+-static struct uk_view *uk_new_region(struct uk_image *image, void *addr, size_t size, bool shared)
+-{
+-	struct uk_region *region = kzalloc(sizeof(*region), GFP_KERNEL);
+-	struct uk_view *view = kzalloc(sizeof(*view), GFP_KERNEL);
+-
+-	if (!region || !view) {
+-		kfree(region);
+-		kfree(view);
+-		return NULL;
+-	}
+-	region->image = image;
+-	region->addr = addr;
+-	region->size = size;
+-	region->shared = shared;
+-	region->users = 1;
+-	region->resident = view;
+-	INIT_LIST_HEAD(&region->views);
+-	view->region = region;
+-	INIT_LIST_HEAD(&view->in_program);
+-	list_add(&view->in_region, &region->views);
+-	return view;
+-}
+-
+-/*
+- * Give @child, a fork of the running program @parent, what the parent has at
+- * @addr. *@view is the parent's, or NULL if it never shared the memory.
+- * Returns the child's, or NULL without memory.
+- */
+-struct uk_view *uk_view_fork(struct uk_program *parent, struct uk_program *child,
+-			     struct uk_view **view, void *addr, size_t size, bool shared)
+-{
+-	struct uk_region *region;
+-	struct uk_view *copy;
+-	unsigned long flags;
+-
+-	if (!*view)
+-		*view = uk_new_region(parent->image, addr, size, shared);
+-	copy = kzalloc(sizeof(*copy), GFP_KERNEL);
+-	if (!*view || !copy)
+-		goto free_copy;
+-	region = (*view)->region;
+-	copy->region = region;
+-	INIT_LIST_HEAD(&copy->in_program);
+-	if (!shared) {
+-		copy->saved = uk_save(region);
+-		if (!copy->saved)
+-			goto free_copy;
+-	}
+-
+-	raw_spin_lock_irqsave(&region->image->lock, flags);
+-	list_add(&copy->in_region, &region->views);
+-	region->users++;
+-	if (!shared) {
+-		list_add(&copy->in_program, &child->views);
+-		if (list_empty(&(*view)->in_program))
+-			list_add(&(*view)->in_program, &parent->views);
+-	}
+-	raw_spin_unlock_irqrestore(&region->image->lock, flags);
+-	return copy;
+-
+-free_copy:
+-	kfree(copy);
+-	return NULL;
+-}
+-
+-/* A program no longer has the memory of @view. Returns whether another does. */
+-bool uk_view_put(struct uk_view *view)
+-{
+-	struct uk_region *region = view->region;
+-	raw_spinlock_t *lock = &region->image->lock;
+-	unsigned long flags;
+-	unsigned int users;
+-
+-	raw_spin_lock_irqsave(lock, flags);
+-	list_del(&view->in_region);
+-	list_del(&view->in_program);
+-	users = --region->users;
+-	if (region->resident == view)
+-		region->resident = NULL;
+-	if (users == 1 && !region->shared) {
+-		/* The memory is the last one's alone again. It does not run now, or its contents are in place. */
+-		struct uk_view *last = list_first_entry(&region->views, struct uk_view, in_region);
+-
+-		uk_bring_in(last);
+-		smp_wmb();	/* for uk_program_switch_in(), which looks without the lock */
+-		list_del_init(&last->in_program);
+-	}
+-	raw_spin_unlock_irqrestore(lock, flags);
+-
+-	uk_free_saved(region, view->saved);
+-	kfree(view);
+-	if (!users)
+-		kfree(region);
+-	return users;
+-}
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -1,7 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Isolated wasm64 programs, each in an address space of its own, and their
+- * Copy-on-Write fork() (CONFIG_KW_UNIKERNEL).
++ * The address spaces of wasm64 programs from files (CONFIG_KW_UNIKERNEL).
+  *
+  * Linux keeps the 4 GiB of each in its own Sv48 page tables
+  * (arch/wasm/mm/fault.c). The host has a copy of them (wasm_mmu_*()), in one
+@@ -23,31 +22,21 @@
+  *
+  * On fork(), Linux's dup_mmap() write-protects private PTEs, and the parent's
+  * copy after them, or it copies the pages at once (uk_copies_at_fork()).
+- * uk_mmu_fork() gives the child an empty copy and an instance of the program.
++ * uk_program_fork() gives the child an empty copy.
+  */
+ 
+-#include <linux/binfmts.h>
+-#include <linux/cred.h>
+-#include <linux/elf.h>
+-#include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+-#include <linux/random.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/signal.h>
+-#include <linux/slab.h>
+ #include <linux/smp.h>
+-#include <linux/string.h>
+-#include <linux/uaccess.h>
+-#include <linux/workqueue.h>
+ #include <asm/pgtable.h>
+ #include <asm/processor.h>
+ #include <asm/unikernel.h>
+ #include <asm/wasm.h>
+ 
+-#define UK_MMU_AUXV_PAIRS	13
+ #define UK_MMU_COPIED_AT_FORK	SZ_8M	/* in about a millisecond */
+ 
+ /* A change to the host's copy of a program's page tables. */
+@@ -202,11 +191,8 @@ void uk_mmu_remap(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep)
+ 
+ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start, unsigned long end)
+ {
+-	struct uk_program *prog = mm->context.program;
+ 	struct uk_mmu_change c = { };
+ 
+-	if (!prog || !prog->mmu || prog->pt_handle <= 0)
+-		return;
+ 	if (end && (start || end < UK_MMU_TASK_SIZE)) {
+ 		start &= PAGE_MASK;
+ 		end = PAGE_ALIGN(min(end, UK_MMU_TASK_SIZE));
+@@ -215,7 +201,7 @@ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start, unsigned long
+ 		c.addr = start;
+ 		c.size = end - start;
+ 	}
+-	uk_mmu_change(prog, &c);
++	uk_mmu_change(mm->context.program, &c);
+ }
+ 
+ /* The program can write nowhere any more: the next time is a fault. */
+@@ -383,8 +369,8 @@ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write)
+ 	unsigned int pfn = 0;
+ 	int err, sig;
+ 
+-	if (unlikely(!prog || !prog->mmu))
+-		panic("kw_uk_mmu_fault_pfn in non-MMU task %s[%d]", current->comm, task_pid_nr(current));
++	if (unlikely(!prog))
++		panic("kw_uk_mmu_fault_pfn: no program in %s[%d]", current->comm, task_pid_nr(current));
+ 
+ 	if (unlikely(addr >= UK_MMU_TASK_SIZE)) {
+ 		pr_info("%s[%d]: segfault at %lx (%s, above 4 GiB)\n",
+@@ -405,297 +391,3 @@ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write)
+ 	}
+ 	return pfn;
+ }
+-
+-static size_t uk_mmu_nr_words(struct linux_binprm *bprm)
+-{
+-	return 1 + bprm->argc + 1 + bprm->envc + 1 + 2 * UK_MMU_AUXV_PAIRS;
+-}
+-
+-static size_t uk_mmu_strings_len(struct linux_binprm *bprm)
+-{
+-	return bprm->exec - bprm->p + strlen(bprm->filename) + 1;
+-}
+-
+-/*
+- * Map the MMU program's .data/.bss VMA and user stack VMA into current->mm,
+- * and build the ELF-style initial stack (argc, argv, envp, auxv, AT_RANDOM)
+- * strictly through copy_to_user().
+- */
+-int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog)
+-{
+-	const struct cred *cred = current_cred();
+-	struct mm_struct *mm = current->mm;
+-	size_t slen = uk_mmu_strings_len(bprm);
+-	size_t nwords = uk_mmu_nr_words(bprm);
+-	unsigned long data_addr, stack_bottom, cur_vma_start;
+-	unsigned long strings_u, random_u, words_u, s_u;
+-	char *kstrings = NULL;
+-	unsigned long *kwords = NULL;
+-	u8 rand_bytes[16];
+-	size_t args_len, envs_len;
+-	int ret, i;
+-
+-	mm->task_size = UK_MMU_TASK_SIZE;
+-	mm->mmap_base = UK_MMU_MMAP_BASE;
+-	mm->mmap_legacy_base = 0x40000000UL;
+-
+-	/* The heap follows the data, in the same mapping. */
+-	data_addr = vm_mmap(NULL, UK_MMU_DATA_BASE,
+-			    arch_brk_align(mm, UK_MMU_DATA_BASE + prog->data_size) - UK_MMU_DATA_BASE,
+-			    PROT_READ | PROT_WRITE,
+-			    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
+-	if (IS_ERR_VALUE(data_addr))
+-		return (int)data_addr;
+-
+-	mm->start_data = UK_MMU_DATA_BASE;
+-	mm->end_data = UK_MMU_DATA_BASE + prog->data_size;
+-	mm->start_brk = mm->brk = mm->end_data;
+-
+-	ret = setup_arg_pages(bprm, UK_MMU_STACK_TOP, EXSTACK_DEFAULT);
+-	if (ret)
+-		return ret;
+-
+-	/* Reserve the full initial stack VMA below the argument pages so fork() has a known base. */
+-	stack_bottom = UK_MMU_STACK_TOP - prog->stack_size;
+-	cur_vma_start = bprm->vma->vm_start;
+-	if (stack_bottom < cur_vma_start) {
+-		unsigned long extra = vm_mmap(NULL, stack_bottom,
+-					      cur_vma_start - stack_bottom,
+-					      PROT_READ | PROT_WRITE,
+-					      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0);
+-		if (IS_ERR_VALUE(extra))
+-			return (int)extra;
+-	}
+-	prog->stack = stack_bottom;
+-
+-	/* Copy the strings out to compute argv/envp offsets cleanly without touching user memory directly. */
+-	kstrings = kmalloc(slen, GFP_KERNEL);
+-	kwords = kmalloc_array(nwords, sizeof(unsigned long), GFP_KERNEL);
+-	if (!kstrings || !kwords) {
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-	if (copy_from_user(kstrings, (void __user *)bprm->p, slen)) {
+-		ret = -EFAULT;
+-		goto out;
+-	}
+-
+-	strings_u = bprm->p;
+-	random_u = (strings_u - 16) & ~15UL;
+-	get_random_bytes(rand_bytes, sizeof(rand_bytes));
+-	if (copy_to_user((void __user *)random_u, rand_bytes, sizeof(rand_bytes))) {
+-		ret = -EFAULT;
+-		goto out;
+-	}
+-
+-	words_u = (random_u - nwords * sizeof(unsigned long)) & ~15UL;
+-	prog->sp = words_u;
+-
+-	{
+-		unsigned long *w = kwords;
+-		char *p = kstrings;
+-
+-		s_u = strings_u;
+-		*w++ = bprm->argc;
+-		for (i = 0; i < bprm->argc; i++) {
+-			size_t l = strnlen(p, slen - (size_t)(p - kstrings)) + 1;
+-
+-			*w++ = s_u;
+-			p += l;
+-			s_u += l;
+-		}
+-		*w++ = 0;
+-		args_len = (size_t)(p - kstrings);
+-
+-		for (i = 0; i < bprm->envc; i++) {
+-			size_t l = strnlen(p, slen - (size_t)(p - kstrings)) + 1;
+-
+-			*w++ = s_u;
+-			p += l;
+-			s_u += l;
+-		}
+-		*w++ = 0;
+-		envs_len = (size_t)(p - kstrings) - args_len;
+-
+-		{
+-			const unsigned long auxv[] = {
+-				AT_PHDR,	0,
+-				AT_PHENT,	sizeof(Elf64_Phdr),
+-				AT_PHNUM,	0,
+-				AT_PAGESZ,	PAGE_SIZE,
+-				AT_CLKTCK,	CLOCKS_PER_SEC,
+-				AT_UID,		from_kuid_munged(cred->user_ns, cred->uid),
+-				AT_EUID,	from_kuid_munged(cred->user_ns, cred->euid),
+-				AT_GID,		from_kgid_munged(cred->user_ns, cred->gid),
+-				AT_EGID,	from_kgid_munged(cred->user_ns, cred->egid),
+-				AT_SECURE,	bprm->secureexec,
+-				AT_RANDOM,	random_u,
+-				AT_EXECFN,	strings_u + (bprm->exec - bprm->p),
+-				AT_NULL,	0,
+-			};
+-
+-			BUILD_BUG_ON(ARRAY_SIZE(auxv) > 2 * UK_MMU_AUXV_PAIRS);
+-			memcpy(w, auxv, sizeof(auxv));
+-		}
+-	}
+-
+-	if (copy_to_user((void __user *)words_u, kwords, nwords * sizeof(unsigned long))) {
+-		ret = -EFAULT;
+-		goto out;
+-	}
+-
+-	mm->arg_start = bprm->p;
+-	mm->arg_end = mm->env_start = bprm->p + args_len;
+-	mm->env_end = mm->env_start + envs_len;
+-	mm->start_stack = words_u;
+-	ret = 0;
+-
+-out:
+-	kfree(kwords);
+-	kfree(kstrings);
+-	return ret;
+-}
+-
+-/*
+- * Give @prog an instance of its module, on this CPU, with no memory yet.
+- * @handle is one of the module for it alone, or the errno of not getting it.
+- */
+-int uk_mmu_start(struct uk_program *prog, int handle)
+-{
+-	struct wasm_mmu_exports exports;
+-	int ret;
+-
+-	if (handle < 0)
+-		return handle;
+-	ret = wasm_mmu_create();
+-	if (ret < 0)
+-		goto err_handle;
+-	prog->mmu_handle = handle;
+-	prog->pt_handle = ret;
+-	ret = wasm_program_start_mmu(handle, prog->pt_handle, UK_MMU_DATA_BASE, &exports);
+-	if (ret < 0)
+-		goto err_pt;
+-	prog->entry = (void *)(unsigned long)exports.entry;
+-	prog->init_data = (void *)(unsigned long)exports.init_data;
+-	prog->call_clone = (void *)(unsigned long)exports.call_clone;
+-	prog->call_sighandler = (void *)(unsigned long)exports.call_sighandler;
+-	prog->call_sigaction = (void *)(unsigned long)exports.call_sigaction;
+-	return 0;
+-
+-err_pt:
+-	wasm_mmu_destroy(prog->pt_handle);
+-err_handle:
+-	wasm_program_close(handle);
+-	return ret;
+-}
+-
+-/* On the CPU of @arg, a program whose module another CPU published. */
+-static long uk_mmu_start_published(void *arg)
+-{
+-	struct uk_program *prog = arg;
+-
+-	return uk_mmu_start(prog, wasm_program_import(prog->image->id));
+-}
+-
+-static long uk_image_publish_local(void *arg)
+-{
+-	struct uk_image *image = arg;
+-
+-	return wasm_program_publish(image->handle, image->id);
+-}
+-
+-/*
+- * Publish an immutable compiled module from image->cpu whenever target_cpu was
+- * not yet online during an earlier publication (e.g. deferred SMP bringup).
+- * Snapshot cpu_online_mask before posting so only CPUs whose BroadcastChannel
+- * is already open are marked covered; at most num_possible_cpus() publishes
+- * occur per image, all from image->cpu and strictly before unpublish/drop.
+- */
+-static int uk_image_ensure_published(struct uk_image *image, int target_cpu)
+-{
+-	int ret = 0;
+-
+-	if (cpumask_test_cpu(target_cpu, &image->shared_cpus))
+-		return 0;
+-	mutex_lock(&image->publish_lock);
+-	if (!cpumask_test_cpu(target_cpu, &image->shared_cpus)) {
+-		cpumask_t online;
+-
+-		cpumask_copy(&online, cpu_online_mask);
+-		ret = uk_call_on(image->cpu, uk_image_publish_local, image);
+-		if (ret == 0) {
+-			unsigned int c;
+-
+-			smp_store_release(&image->shared, true);
+-			for_each_cpu(c, &online)
+-				cpumask_set_cpu(c, &image->shared_cpus);
+-		}
+-	}
+-	mutex_unlock(&image->publish_lock);
+-	return ret;
+-}
+-
+-/*
+- * arch_dup_mmap() for an MMU program: Linux's dup_mmap() already copied all
+- * VMAs and Sv48 page tables with CoW write-protection and flushed what the
+- * host has of the parent's. The child gets an instance of its own, and
+- * nothing is copied.
+- */
+-int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
+-{
+-	struct uk_program *parent = oldmm->context.program;
+-	struct uk_program *prog;
+-	int target_cpu = current->thread.uk_mmu_fork_cpu;
+-	int ret;
+-
+-	if (uk_in_window(parent) || target_cpu < 0 || !cpu_online(target_cpu))
+-		target_cpu = parent->cpu;
+-
+-	prog = kzalloc(sizeof(*prog), GFP_KERNEL);
+-	if (!prog)
+-		return -ENOMEM;
+-
+-	refcount_inc(&parent->image->users);
+-	prog->image = parent->image;
+-	INIT_LIST_HEAD(&prog->views);
+-	uk_space_init(&prog->space);
+-	prog->mmu = true;
+-	prog->cpu = target_cpu;
+-	prog->stack = parent->stack;
+-	prog->stack_size = parent->stack_size;
+-	prog->data_size = parent->data_size;
+-
+-	if (target_cpu == parent->cpu) {
+-		ret = uk_mmu_start(prog, wasm_program_clone(parent->mmu_handle));
+-	} else {
+-		ret = uk_image_ensure_published(parent->image, target_cpu);
+-		if (!ret)
+-			ret = uk_call_on(target_cpu, uk_mmu_start_published, prog);
+-	}
+-	if (ret) {
+-		uk_space_free(&prog->space);
+-		refcount_dec(&parent->image->users);
+-		kfree(prog);
+-		return ret;
+-	}
+-
+-	mm->task_size = oldmm->task_size;
+-	mm->mmap_base = oldmm->mmap_base;
+-	mm->mmap_legacy_base = oldmm->mmap_legacy_base;
+-	mm->context.program = prog;
+-	return 0;
+-}
+-
+-static long uk_mmu_close_local(void *arg)
+-{
+-	struct uk_program *prog = arg;
+-
+-	wasm_mmu_destroy(prog->pt_handle);
+-	wasm_program_close(prog->mmu_handle);
+-	return 0;
+-}
+-
+-void uk_mmu_put_program(struct uk_program *prog)
+-{
+-	uk_call_on(prog->cpu, uk_mmu_close_local, prog);
+-}
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -234,7 +234,8 @@ static void uk_priv_free(unsigned long addr, size_t size)
+ }
+ 
+ /* -------------------------------------------------------------------------
+- * Shared linear memory allocator for MAP_SHARED mmap (Postgres shared_buffers!)
++ * What the program that is linked into the kernel mmap()s, but for private
++ * memory from the arena.
+  * ------------------------------------------------------------------------- */
+ struct uk_alloc {
+ 	struct list_head list;
+@@ -244,43 +245,18 @@ struct uk_alloc {
+ 	unsigned long *live_bits;
+ 	bool exact_pages;
+ 	bool owned_pages;
+-	bool shared;			/* MAP_SHARED: a fork() leaves it to both */
+ 	bool shared_writeback;
+ 	struct file *shared_file;
+ 	loff_t shared_off;
+ 	size_t shared_len;
+-	struct uk_view *view;		/* if another program has the pages too (uk_fork.c) */
+ };
+ 
+-/* The space of the tasks linked into the kernel image, which have no mm. */
+-static struct uk_space uk_kernel_space = {
+-	.lock = __MUTEX_INITIALIZER(uk_kernel_space.lock),
+-	.allocs = LIST_HEAD_INIT(uk_kernel_space.allocs),
+-	.list = LIST_HEAD_INIT(uk_kernel_space.list),
+-};
+-
+-/* uk_kernel_space.list has the spaces of all programs. */
+-static DEFINE_MUTEX(uk_spaces_lock);
++static LIST_HEAD(uk_allocs);
++static DEFINE_MUTEX(uk_allocs_lock);
+ 
+-/* Held for reading by who takes shared mappings off a space until they are written back. */
++/* Held for reading by who takes shared mappings off uk_allocs until they are written back. */
+ static DECLARE_RWSEM(uk_writeback_sem);
+ 
+-void uk_space_init(struct uk_space *space)
+-{
+-	mutex_init(&space->lock);
+-	INIT_LIST_HEAD(&space->allocs);
+-	mutex_lock(&uk_spaces_lock);
+-	list_add(&space->list, &uk_kernel_space.list);
+-	mutex_unlock(&uk_spaces_lock);
+-}
+-
+-static struct uk_space *uk_space(void)
+-{
+-	struct uk_program *prog = uk_current_program();
+-
+-	return prog ? &prog->space : &uk_kernel_space;
+-}
+-
+ static void *uk_alloc_pages_raw(size_t size, bool *exact_out)
+ {
+ 	size_t max_exact = (size_t)PAGE_SIZE << MAX_PAGE_ORDER;
+@@ -306,13 +282,6 @@ static void uk_free_pages_raw(void *addr, size_t size, bool exact)
+ 		vfree(addr);
+ }
+ 
+-/* A program gives up pages, which go with the last that has them. */
+-static void uk_put_pages(struct uk_view *view, void *addr, size_t size, bool exact)
+-{
+-	if (!view || !uk_view_put(view))
+-		uk_free_pages_raw(addr, size, exact);
+-}
+-
+ #ifdef CONFIG_FS_DAX
+ /*
+  * The DAX window's bytes of f's [off, off + len), for a mapping of it to use
+@@ -503,18 +472,17 @@ static bool uk_alloc_clear_live_range(struct uk_alloc *rec, unsigned long start,
+ 			      : (!rec->live_bits || bitmap_empty(rec->live_bits, nr_pages));
+ }
+ 
+-static void uk_alloc_mark_range_live(struct uk_space *space, unsigned long addr,
+-				     unsigned long len)
++static void uk_alloc_mark_range_live(unsigned long addr, unsigned long len)
+ {
+ 	unsigned long end = addr + len;
+ 	struct uk_alloc *rec;
+ 
+-	mutex_lock(&space->lock);
+-	list_for_each_entry(rec, &space->allocs, list) {
++	mutex_lock(&uk_allocs_lock);
++	list_for_each_entry(rec, &uk_allocs, list) {
+ 		if (rec->owned_pages)
+ 			uk_alloc_set_live_range(rec, addr, end);
+ 	}
+-	mutex_unlock(&space->lock);
++	mutex_unlock(&uk_allocs_lock);
+ }
+ 
+ struct uk_shared_flush {
+@@ -528,9 +496,8 @@ struct uk_shared_flush {
+ 	bool put_rec_file;
+ };
+ 
+-/* Take [addr, addr + len) off the space's shared file mappings, and write them back. */
+-static int __uk_alloc_detach_shared_range(struct uk_space *space, unsigned long addr,
+-					  unsigned long len)
++/* Take [addr, addr + len) off the shared file mappings, and write them back. */
++static int __uk_alloc_detach_shared_range(unsigned long addr, unsigned long len)
+ {
+ 	unsigned long end = addr + len;
+ 	struct uk_shared_flush batch[16];
+@@ -542,8 +509,8 @@ static int __uk_alloc_detach_shared_range(struct uk_space *space, unsigned long
+ 
+ 		n = 0;
+ 		more = false;
+-		mutex_lock(&space->lock);
+-		list_for_each_entry_safe(rec, tmp, &space->allocs, list) {
++		mutex_lock(&uk_allocs_lock);
++		list_for_each_entry_safe(rec, tmp, &uk_allocs, list) {
+ 			unsigned long rstart = (unsigned long)rec->addr;
+ 			unsigned long srend;
+ 			unsigned long ov_start, ov_end;
+@@ -586,7 +553,7 @@ static int __uk_alloc_detach_shared_range(struct uk_space *space, unsigned long
+ 					tail->shared_file = get_file(rec->shared_file);
+ 					tail->shared_off = rec->shared_off + (loff_t)tail_off;
+ 					tail->shared_len = tail_slen;
+-					list_add(&tail->list, &space->allocs);
++					list_add(&tail->list, &uk_allocs);
+ 				}
+ 			}
+ 			old_file = rec->shared_file;
+@@ -636,7 +603,7 @@ static int __uk_alloc_detach_shared_range(struct uk_space *space, unsigned long
+ 			}
+ 			n++;
+ 		}
+-		mutex_unlock(&space->lock);
++		mutex_unlock(&uk_allocs_lock);
+ 		for (i = 0; i < n; i++) {
+ 			if (batch[i].do_flush)
+ 				uk_alloc_flush_range(batch[i].file, batch[i].base, batch[i].file_off,
+@@ -650,123 +617,21 @@ static int __uk_alloc_detach_shared_range(struct uk_space *space, unsigned long
+ 	return err;
+ }
+ 
+-static int uk_alloc_detach_shared_range(struct uk_space *space, unsigned long addr,
+-					unsigned long len)
++static int uk_alloc_detach_shared_range(unsigned long addr, unsigned long len)
+ {
+ 	int err;
+ 
+ 	down_read(&uk_writeback_sem);
+-	err = __uk_alloc_detach_shared_range(space, addr, len);
++	err = __uk_alloc_detach_shared_range(addr, len);
+ 	up_read(&uk_writeback_sem);
+ 	return err;
+ }
+ 
+-/* Write back all shared file mappings there are, for good: the machine halts. */
++/* Write back all shared file mappings, for good: the machine halts. */
+ static void uk_writeback_all(void)
+ {
+-	struct uk_space *space;
+-
+ 	down_write(&uk_writeback_sem);
+-	mutex_lock(&uk_spaces_lock);
+-	__uk_alloc_detach_shared_range(&uk_kernel_space, 0, ULONG_MAX);
+-	list_for_each_entry(space, &uk_kernel_space.list, list)
+-		__uk_alloc_detach_shared_range(space, 0, ULONG_MAX);
+-	mutex_unlock(&uk_spaces_lock);
+-}
+-
+-/* Zeroed memory that belongs to @space until uk_space_free() or a munmap() of its program. */
+-void *uk_space_alloc(struct uk_space *space, size_t size)
+-{
+-	struct uk_alloc *rec = kzalloc(sizeof(*rec), GFP_KERNEL);
+-
+-	if (!rec)
+-		return NULL;
+-	rec->size = PAGE_ALIGN(size);
+-	rec->owned_pages = true;
+-	if (uk_alloc_init_live(rec))
+-		goto free_rec;
+-	rec->addr = uk_alloc_pages_raw(rec->size, &rec->exact_pages);
+-	if (!rec->addr)
+-		goto free_live;
+-
+-	mutex_lock(&space->lock);
+-	list_add(&rec->list, &space->allocs);
+-	mutex_unlock(&space->lock);
+-	return rec->addr;
+-
+-free_live:
+-	bitmap_free(rec->live_bits);
+-free_rec:
+-	kfree(rec);
+-	return NULL;
+-}
+-
+-/* The program is gone: write back its shared file mappings and free all it had. */
+-void uk_space_free(struct uk_space *space)
+-{
+-	struct uk_alloc *rec, *tmp;
+-
+-	(void)uk_alloc_detach_shared_range(space, 0, ULONG_MAX);
+-	mutex_lock(&uk_spaces_lock);
+-	list_del(&space->list);
+-	mutex_unlock(&uk_spaces_lock);
+-	list_for_each_entry_safe(rec, tmp, &space->allocs, list) {
+-		list_del(&rec->list);
+-		uk_put_pages(rec->view, rec->addr, rec->size, rec->exact_pages);
+-		bitmap_free(rec->live_bits);
+-		kfree(rec);
+-	}
+-}
+-
+-/* A copy of @rec for @child. */
+-static struct uk_alloc *uk_alloc_fork(struct uk_program *parent, struct uk_program *child,
+-				      struct uk_alloc *rec)
+-{
+-	struct uk_alloc *copy = kmemdup(rec, sizeof(*rec), GFP_KERNEL);
+-
+-	if (!copy)
+-		return NULL;
+-	if (rec->live_bits) {
+-		copy->live_bits = bitmap_alloc(rec->size >> PAGE_SHIFT, GFP_KERNEL);
+-		if (!copy->live_bits)
+-			goto free_copy;
+-		bitmap_copy(copy->live_bits, rec->live_bits, rec->size >> PAGE_SHIFT);
+-	}
+-	if (rec->owned_pages) {
+-		copy->view = uk_view_fork(parent, child, &rec->view, rec->addr, rec->size, rec->shared);
+-		if (!copy->view)
+-			goto free_live;
+-	}
+-	if (rec->shared_file)
+-		get_file(rec->shared_file);
+-	return copy;
+-
+-free_live:
+-	bitmap_free(copy->live_bits);
+-free_copy:
+-	kfree(copy);
+-	return NULL;
+-}
+-
+-/* Give @child, which has nothing yet, all that @parent has: it is a fork of it. */
+-int uk_space_fork(struct uk_program *parent, struct uk_program *child)
+-{
+-	struct uk_alloc *rec, *copy;
+-	int ret = 0;
+-
+-	mutex_lock(&parent->space.lock);
+-	mutex_lock_nested(&child->space.lock, SINGLE_DEPTH_NESTING);
+-	list_for_each_entry(rec, &parent->space.allocs, list) {
+-		copy = uk_alloc_fork(parent, child, rec);
+-		if (!copy) {
+-			ret = -ENOMEM;
+-			break;
+-		}
+-		list_add_tail(&copy->list, &child->space.allocs);
+-	}
+-	mutex_unlock(&child->space.lock);
+-	mutex_unlock(&parent->space.lock);
+-	return ret;
++	__uk_alloc_detach_shared_range(0, ULONG_MAX);
+ }
+ 
+ /* Whether @fd has memory of a device, such as /dev/fb0. /dev/zero has none. */
+@@ -785,7 +650,6 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 			unsigned long prot, unsigned long flags,
+ 			unsigned long fd, unsigned long off)
+ {
+-	struct uk_space *space = uk_space();
+ 	struct uk_alloc *rec;
+ 	struct file *shared_file = NULL;
+ 	size_t orig_len = len;
+@@ -800,7 +664,7 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 	if (!uk_page_align_checked(len, &alen) || alen > memory_end - memory_start)
+ 		return -ENOMEM;
+ 	len = alen;
+-	/* Programs in the kernel's memory get copies of files, and that would not be the device's. */
++	/* This gives copies of files, and one would not be the device's memory. */
+ 	if (!(flags & MAP_ANONYMOUS) && (long)fd >= 0 && uk_is_device_memory(fd))
+ 		return -ENODEV;
+ 
+@@ -817,13 +681,13 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 			if (!f)
+ 				return -EBADF;
+ 		}
+-		derr = uk_alloc_detach_shared_range(space, addr, len);
++		derr = uk_alloc_detach_shared_range(addr, len);
+ 		if (derr) {
+ 			if (f)
+ 				fput(f);
+ 			return derr;
+ 		}
+-		uk_alloc_mark_range_live(space, addr, len);
++		uk_alloc_mark_range_live(addr, len);
+ 		if (flags & MAP_ANONYMOUS) {
+ 			memset((void *)addr, 0, len);
+ 			return (long)addr;
+@@ -845,9 +709,9 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 			rec->shared_file = f;
+ 			rec->shared_off = off;
+ 			rec->shared_len = orig_len;
+-			mutex_lock(&space->lock);
+-			list_add(&rec->list, &space->allocs);
+-			mutex_unlock(&space->lock);
++			mutex_lock(&uk_allocs_lock);
++			list_add(&rec->list, &uk_allocs);
++			mutex_unlock(&uk_allocs_lock);
+ 		}
+ 		return (long)addr;
+ 	}
+@@ -872,8 +736,7 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 	(void)prot;
+ #endif
+ 
+-	if ((flags & MAP_ANONYMOUS) && !(flags & MAP_SHARED) && uk_priv_cur &&
+-	    space == &uk_kernel_space) {
++	if ((flags & MAP_ANONYMOUS) && !(flags & MAP_SHARED) && uk_priv_cur) {
+ 		ptr = uk_priv_alloc(len);
+ 		if (ptr)
+ 			return (long)ptr;
+@@ -905,7 +768,6 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 	rec->size = len;
+ 	rec->exact_pages = exact;
+ 	rec->owned_pages = true;
+-	rec->shared = flags & MAP_SHARED;
+ 	rec->shared_writeback = writable_shared;
+ 	rec->shared_file = shared_file;
+ 	rec->shared_off = off;
+@@ -918,9 +780,9 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 		return -ENOMEM;
+ 	}
+ 
+-	mutex_lock(&space->lock);
+-	list_add(&rec->list, &space->allocs);
+-	mutex_unlock(&space->lock);
++	mutex_lock(&uk_allocs_lock);
++	list_add(&rec->list, &uk_allocs);
++	mutex_unlock(&uk_allocs_lock);
+ 
+ 	return (long)ptr;
+ }
+@@ -930,12 +792,10 @@ struct uk_free_work {
+ 	size_t size;
+ 	unsigned long *live_bits;
+ 	bool exact;
+-	struct uk_view *view;
+ };
+ 
+ static long uk_sys_munmap(unsigned long addr, unsigned long len)
+ {
+-	struct uk_space *space = uk_space();
+ 	unsigned long ulen, uend;
+ 	bool freed_owned = false;
+ 	struct uk_free_work batch[16];
+@@ -957,14 +817,14 @@ static long uk_sys_munmap(unsigned long addr, unsigned long len)
+ 		struct uk_alloc *rec;
+ 
+ 		ulen = 0;
+-		mutex_lock(&space->lock);
+-		list_for_each_entry(rec, &space->allocs, list) {
++		mutex_lock(&uk_allocs_lock);
++		list_for_each_entry(rec, &uk_allocs, list) {
+ 			if ((unsigned long)rec->addr == addr) {
+ 				ulen = rec->size;
+ 				break;
+ 			}
+ 		}
+-		mutex_unlock(&space->lock);
++		mutex_unlock(&uk_allocs_lock);
+ 		if (!ulen) {
+ 			if (uk_priv_owns(addr))
+ 				uk_priv_free(addr, len);
+@@ -974,7 +834,7 @@ static long uk_sys_munmap(unsigned long addr, unsigned long len)
+ 	uend = addr + ulen;
+ 
+ 	/* Flush and trim/split/delete all overlapping file-backed records by exact interval. */
+-	derr = uk_alloc_detach_shared_range(space, addr, ulen);
++	derr = uk_alloc_detach_shared_range(addr, ulen);
+ 	if (derr)
+ 		return derr;
+ 
+@@ -984,8 +844,8 @@ static long uk_sys_munmap(unsigned long addr, unsigned long len)
+ 
+ 		n = 0;
+ 		more = false;
+-		mutex_lock(&space->lock);
+-		list_for_each_entry_safe(rec, tmp, &space->allocs, list) {
++		mutex_lock(&uk_allocs_lock);
++		list_for_each_entry_safe(rec, tmp, &uk_allocs, list) {
+ 			unsigned long rstart = (unsigned long)rec->addr;
+ 			unsigned long rend = rstart + rec->size;
+ 
+@@ -1001,16 +861,15 @@ static long uk_sys_munmap(unsigned long addr, unsigned long len)
+ 				batch[n].size = rec->size;
+ 				batch[n].live_bits = rec->live_bits;
+ 				batch[n].exact = rec->exact_pages;
+-				batch[n].view = rec->view;
+ 				kfree(rec);
+ 				freed_owned = true;
+ 				n++;
+ 			}
+ 		}
+-		mutex_unlock(&space->lock);
++		mutex_unlock(&uk_allocs_lock);
+ 		for (i = 0; i < n; i++) {
+ 			bitmap_free(batch[i].live_bits);
+-			uk_put_pages(batch[i].view, batch[i].addr, batch[i].size, batch[i].exact);
++			uk_free_pages_raw(batch[i].addr, batch[i].size, batch[i].exact);
+ 		}
+ 	} while (more);
+ 
+@@ -1021,7 +880,6 @@ static long uk_sys_munmap(unsigned long addr, unsigned long len)
+ 
+ static long uk_sys_msync(unsigned long addr, unsigned long len, int flags)
+ {
+-	struct uk_space *space = uk_space();
+ 	struct uk_alloc *rec;
+ 	unsigned long alen, aend;
+ 	struct uk_shared_flush stack_work[16];
+@@ -1044,8 +902,8 @@ static long uk_sys_msync(unsigned long addr, unsigned long len, int flags)
+ 		return -ENOMEM;
+ 	aend = addr + alen;
+ 
+-	mutex_lock(&space->lock);
+-	list_for_each_entry(rec, &space->allocs, list) {
++	mutex_lock(&uk_allocs_lock);
++	list_for_each_entry(rec, &uk_allocs, list) {
+ 		unsigned long rstart = (unsigned long)rec->addr;
+ 		unsigned long rend = rstart + rec->size;
+ 
+@@ -1055,12 +913,12 @@ static long uk_sys_msync(unsigned long addr, unsigned long len, int flags)
+ 	if (count > cap) {
+ 		work = kmalloc_array(count, sizeof(*work), GFP_KERNEL);
+ 		if (!work) {
+-			mutex_unlock(&space->lock);
++			mutex_unlock(&uk_allocs_lock);
+ 			return -ENOMEM;
+ 		}
+ 		cap = count;
+ 	}
+-	list_for_each_entry(rec, &space->allocs, list) {
++	list_for_each_entry(rec, &uk_allocs, list) {
+ 		unsigned long rstart = (unsigned long)rec->addr;
+ 		unsigned long rend = rstart + rec->size;
+ 		unsigned long ov_start, ov_end;
+@@ -1079,7 +937,7 @@ static long uk_sys_msync(unsigned long addr, unsigned long len, int flags)
+ 		work[nwork].flush_len = ov_end - ov_start;
+ 		nwork++;
+ 	}
+-	mutex_unlock(&space->lock);
++	mutex_unlock(&uk_allocs_lock);
+ 
+ 	for (i = 0; i < nwork; i++) {
+ 		uk_alloc_flush_range(work[i].file, work[i].base, work[i].file_off,
+@@ -1094,7 +952,6 @@ static long uk_sys_msync(unsigned long addr, unsigned long len, int flags)
+ 
+ static long uk_sys_madvise(unsigned long addr, unsigned long len, int advice)
+ {
+-	struct uk_space *space = uk_space();
+ 	unsigned long alen;
+ 
+ 	if (!len)
+@@ -1115,7 +972,7 @@ static long uk_sys_madvise(unsigned long addr, unsigned long len, int advice)
+ 			unsigned long cur = addr;
+ 			unsigned long aend = addr + alen;
+ 
+-			mutex_lock(&space->lock);
++			mutex_lock(&uk_allocs_lock);
+ 			while (cur < aend) {
+ 				struct uk_alloc *rec;
+ 				struct file *reload_file = NULL;
+@@ -1124,7 +981,7 @@ static long uk_sys_madvise(unsigned long addr, unsigned long len, int advice)
+ 				unsigned long next_file = aend;
+ 				unsigned long skip_end = cur;
+ 
+-				list_for_each_entry(rec, &space->allocs, list) {
++				list_for_each_entry(rec, &uk_allocs, list) {
+ 					unsigned long rstart, srend;
+ 
+ 					if (!rec->shared_file || rec->shared_len == 0)
+@@ -1159,14 +1016,14 @@ static long uk_sys_madvise(unsigned long addr, unsigned long len, int advice)
+ 				if (reload_file) {
+ 					size_t span = skip_end - cur;
+ 
+-					mutex_unlock(&space->lock);
++					mutex_unlock(&uk_allocs_lock);
+ 					memset((void *)cur, 0, span);
+ 					if (reload_len > 0)
+ 						kernel_read(reload_file, (void *)cur,
+ 							    reload_len, &reload_pos);
+ 					fput(reload_file);
+ 					cur = skip_end;
+-					mutex_lock(&space->lock);
++					mutex_lock(&uk_allocs_lock);
+ 				} else if (next_file > cur) {
+ 					memset((void *)cur, 0, next_file - cur);
+ 					cur = next_file;
+@@ -1174,7 +1031,7 @@ static long uk_sys_madvise(unsigned long addr, unsigned long len, int advice)
+ 					cur = skip_end > cur ? skip_end : aend;
+ 				}
+ 			}
+-			mutex_unlock(&space->lock);
++			mutex_unlock(&uk_allocs_lock);
+ 		}
+ 		return 0;
+ 	}
+@@ -1237,10 +1094,6 @@ static long uk_sys_brk(unsigned long new_brk)
+ {
+ 	long ret;
+ 
+-	/* A program has no heap below its brk: its malloc() maps memory instead. */
+-	if (uk_current_program())
+-		return 0;
+-
+ 	mutex_lock(&uk_brk_lock);
+ 	if (!uk_brk_base) {
+ 		size_t sz = 32UL << 20;
+@@ -1266,7 +1119,8 @@ static long uk_sys_brk(unsigned long new_brk)
+ }
+ 
+ /* -------------------------------------------------------------------------
+- * Shared linear-address futex (works across threads AND forked processes!)
++ * Futexes of the program that is linked into the kernel, which has no mm: by
++ * their addresses.
+  * ------------------------------------------------------------------------- */
+ #define UK_FUTEX_BUCKETS 128
+ 
+@@ -1277,7 +1131,6 @@ struct uk_futex_waiter {
+ 	struct task_struct *task;
+ 	struct uk_futex_bucket *bucket;
+ 	const void *uaddr;
+-	struct mm_struct *mm;
+ 	u32 bitset;
+ 	bool woken;
+ };
+@@ -1309,39 +1162,8 @@ static struct uk_futex_bucket *uk_futex_bucket_for(const void *uaddr)
+ 	return &uk_futex_table[h & (UK_FUTEX_BUCKETS - 1)];
+ }
+ 
+-/*
+- * Whose waiters at @uaddr a wake by the running task reaches: everyone's
+- * (NULL), but programs that fork() made of one have memory of their own at
+- * the same addresses.
+- */
+-static struct mm_struct *uk_futex_mm(const void *uaddr)
+-{
+-	struct uk_program *prog = uk_current_program();
+-	unsigned long addr = (unsigned long)uaddr;
+-	struct mm_struct *mm = NULL;
+-	struct uk_alloc *rec;
+-
+-	if (!prog || refcount_read(&prog->image->users) == 1)
+-		return NULL;
+-	mutex_lock(&prog->space.lock);
+-	list_for_each_entry(rec, &prog->space.allocs, list) {
+-		if (rec->owned_pages && !rec->shared && addr - (unsigned long)rec->addr < rec->size) {
+-			mm = current->mm;
+-			break;
+-		}
+-	}
+-	mutex_unlock(&prog->space.lock);
+-	return mm;
+-}
+-
+-static bool uk_futex_match(const struct uk_futex_waiter *w, const void *uaddr,
+-			   const struct mm_struct *mm)
+-{
+-	return w->uaddr == uaddr && (!mm || w->mm == mm);
+-}
+-
+ static int uk_futex_wake_locked(struct uk_futex_bucket *b, const void *uaddr,
+-				const struct mm_struct *mm, int nr_wake, u32 bitset)
++				int nr_wake, u32 bitset)
+ {
+ 	struct uk_futex_waiter *w, *tmp;
+ 	int woken = 0;
+@@ -1349,7 +1171,7 @@ static int uk_futex_wake_locked(struct uk_futex_bucket *b, const void *uaddr,
+ 	if (nr_wake <= 0 || !bitset)
+ 		return 0;
+ 	list_for_each_entry_safe(w, tmp, &b->waiters, entry) {
+-		if (!uk_futex_match(w, uaddr, mm) || !(w->bitset & bitset))
++		if (w->uaddr != uaddr || !(w->bitset & bitset))
+ 			continue;
+ 		list_del_init(&w->entry);
+ 		w->woken = true;
+@@ -1364,14 +1186,13 @@ static int uk_futex_wake_locked(struct uk_futex_bucket *b, const void *uaddr,
+ static int uk_futex_wake_addr(const void *uaddr, int nr_wake)
+ {
+ 	struct uk_futex_bucket *b = uk_futex_bucket_for(uaddr);
+-	struct mm_struct *mm = uk_futex_mm(uaddr);
+ 	unsigned long flags;
+ 	int woken;
+ 
+ 	if (nr_wake <= 0)
+ 		return 0;
+ 	spin_lock_irqsave(&b->lock, flags);
+-	woken = uk_futex_wake_locked(b, uaddr, mm, nr_wake, FUTEX_BITSET_MATCH_ANY);
++	woken = uk_futex_wake_locked(b, uaddr, nr_wake, FUTEX_BITSET_MATCH_ANY);
+ 	spin_unlock_irqrestore(&b->lock, flags);
+ 	return woken;
+ }
+@@ -1426,7 +1247,6 @@ static long uk_sys_futex(u32 *uaddr, int op, u32 val,
+ 		w.task = current;
+ 		w.bucket = b;
+ 		w.uaddr = uaddr;
+-		w.mm = current->mm;
+ 		w.bitset = bitset;
+ 		w.woken = false;
+ 
+@@ -1468,16 +1288,14 @@ static long uk_sys_futex(u32 *uaddr, int op, u32 val,
+ 	case FUTEX_WAKE:
+ 	case FUTEX_WAKE_BITSET: {
+ 		u32 bitset = (cmd == FUTEX_WAKE_BITSET) ? val3 : FUTEX_BITSET_MATCH_ANY;
+-		struct mm_struct *mm;
+ 		int woken;
+ 
+ 		if (!bitset)
+ 			return -EINVAL;
+ 		if ((int)val <= 0)
+ 			return 0;
+-		mm = uk_futex_mm(uaddr);
+ 		spin_lock_irqsave(&b->lock, flags);
+-		woken = uk_futex_wake_locked(b, uaddr, mm, (int)val, bitset);
++		woken = uk_futex_wake_locked(b, uaddr, (int)val, bitset);
+ 		spin_unlock_irqrestore(&b->lock, flags);
+ 		return woken;
+ 	}
+@@ -1487,7 +1305,6 @@ static long uk_sys_futex(u32 *uaddr, int op, u32 val,
+ 		int nr_requeue = (int)(unsigned long)utime;
+ 		struct uk_futex_bucket *b2;
+ 		struct uk_futex_waiter *w, *tmp;
+-		struct mm_struct *mm;
+ 		int woken = 0, requeued = 0;
+ 
+ 		if (nr_wake < 0 || nr_requeue < 0)
+@@ -1497,7 +1314,6 @@ static long uk_sys_futex(u32 *uaddr, int op, u32 val,
+ 		if ((unsigned long)uaddr2 & (sizeof(u32) - 1))
+ 			return -EINVAL;
+ 		b2 = uk_futex_bucket_for(uaddr2);
+-		mm = uk_futex_mm(uaddr);
+ 
+ 		if (b == b2) {
+ 			spin_lock_irqsave(&b->lock, flags);
+@@ -1516,11 +1332,11 @@ static long uk_sys_futex(u32 *uaddr, int op, u32 val,
+ 			return -EAGAIN;
+ 		}
+ 
+-		woken = uk_futex_wake_locked(b, uaddr, mm, nr_wake, FUTEX_BITSET_MATCH_ANY);
++		woken = uk_futex_wake_locked(b, uaddr, nr_wake, FUTEX_BITSET_MATCH_ANY);
+ 		list_for_each_entry_safe(w, tmp, &b->waiters, entry) {
+ 			if (requeued >= nr_requeue)
+ 				break;
+-			if (!uk_futex_match(w, uaddr, mm))
++			if (w->uaddr != uaddr)
+ 				continue;
+ 			w->uaddr = uaddr2;
+ 			WRITE_ONCE(w->bucket, b2);
+@@ -1588,15 +1404,15 @@ void kw_uk_power_ready(void)
+  * ------------------------------------------------------------------------- */
+ /*
+  * What a handler gets, and how the system call that it interrupted goes on.
+- * It is on the program's stack, and the kernel's is empty while a handler
+- * runs: a handler may make system calls, and may leave with siglongjmp().
++ * That of the program linked into the kernel is on the program's stack, and the
++ * kernel's is empty while a handler runs: a handler may make system calls, and
++ * may leave with siglongjmp(). A program from a file finds a copy of info and
++ * uc on its stack.
+  */
+ struct uk_signal_frame {
+ 	int sig;
+ 	bool siginfo;			/* SA_SIGINFO */
+ 	bool restart;			/* no handler so far ends the call with EINTR */
+-	bool mmu;			/* frame lives in kernel slab, info/uc copied to user stack */
+-	unsigned long saved_usp;	/* MMU program's user sp before handler */
+ 	__sighandler_t handler;
+ 	siginfo_t info;
+ 	struct ucontext uc;
+@@ -1616,13 +1432,11 @@ static bool uk_call_interrupted(long ret)
+ }
+ 
+ static void uk_fill_signal_frame(struct uk_signal_frame *frame,
+-				 const struct ksignal *ksig, long ret,
+-				 bool restart, bool is_mmu)
++				 const struct ksignal *ksig, long ret, bool restart)
+ {
+ 	sigset_t mask;
+ 
+ 	memset(frame, 0, sizeof(*frame));
+-	frame->mmu = is_mmu;
+ 	frame->sig = ksig->sig;
+ 	frame->siginfo = ksig->ka.sa.sa_flags & SA_SIGINFO;
+ 	frame->handler = ksig->ka.sa.sa_handler;
+@@ -1649,12 +1463,12 @@ static bool uk_setup_handler(struct uk_signal_frame *frame, long ret, bool resta
+ 	if (WARN_ON_ONCE(uk_on_kstack((unsigned long)frame)))
+ 		return false;
+ 
+-	uk_fill_signal_frame(frame, &ksig, ret, restart, false);
++	uk_fill_signal_frame(frame, &ksig, ret, restart);
+ 	return true;
+ }
+ 
+-/* Dequeue a caught signal before allocating slab storage (keeps kstack frame tiny). */
+-static struct uk_signal_frame *uk_setup_mmu_handler(long ret, bool restart)
++/* The same for a program from a file, whose frame is the kernel's: NULL if there is none. */
++static struct uk_signal_frame *uk_setup_program_handler(long ret, bool restart)
+ {
+ 	struct ksignal ksig;
+ 	struct uk_signal_frame *frame;
+@@ -1664,7 +1478,7 @@ static struct uk_signal_frame *uk_setup_mmu_handler(long ret, bool restart)
+ 	frame = kmalloc(sizeof(*frame), GFP_KERNEL);
+ 	if (!frame)
+ 		do_group_exit(SIGSEGV);
+-	uk_fill_signal_frame(frame, &ksig, ret, restart, true);
++	uk_fill_signal_frame(frame, &ksig, ret, restart);
+ 	return frame;
+ }
+ 
+@@ -1675,22 +1489,18 @@ static struct uk_signal_frame *uk_setup_mmu_handler(long ret, bool restart)
+  */
+ static int uk_deliver_pending_signals(long *retp)
+ {
+-	if (uk_current_is_mmu()) {
+-		struct uk_signal_frame *frame = uk_setup_mmu_handler(*retp, true);
++	struct uk_signal_frame *frame;
+ 
+-		if (frame) {
+-			frame->saved_usp = kw_uk_usp_load();
+-			current->thread.uk_frame = frame;
+-			return 0;
+-		}
++	if (uk_current_program()) {
++		frame = uk_setup_program_handler(*retp, true);
+ 	} else {
+-		struct uk_signal_frame *frame = (void *)
+-			((current->thread.uk_sp - UK_RED_ZONE - sizeof(*frame)) & ~15UL);
+-
+-		if (uk_setup_handler(frame, *retp, true)) {
+-			current->thread.uk_frame = frame;
+-			return 0;
+-		}
++		frame = (void *)((current->thread.uk_sp - UK_RED_ZONE - sizeof(*frame)) & ~15UL);
++		if (!uk_setup_handler(frame, *retp, true))
++			frame = NULL;
++	}
++	if (frame) {
++		current->thread.uk_frame = frame;
++		return 0;
+ 	}
+ 	/* No handler took the mask of a sigsuspend() or ppoll() that ended. */
+ 	restore_saved_sigmask();
+@@ -1712,195 +1522,159 @@ static long uk_end_handler(void *arg)
+ 	return uk_setup_handler(frame, frame->ret, frame->restart);
+ }
+ 
+-/*
+- * A handler may fork(), and returns in the child as well: as another task, for
+- * which the compiler would take `current` from before. So what comes after it is
+- * a function of its own.
+- */
+-static noinline void uk_call_handler(struct uk_signal_frame *frame)
+-{
+-	uk_leave_kernel(1);
+-	/* Functions of two types, which Wasm calls only as what they are. */
+-	if (frame->siginfo)
+-		((void (*)(int, siginfo_t *, void *))(void *)frame->handler)
+-			(frame->sig, &frame->info, &frame->uc);
+-	else
+-		frame->handler(frame->sig);
+-}
+-
+-static noinline long uk_handler_returned(struct uk_signal_frame *frame)
+-{
+-	uk_enter_kernel();
+-	return kw_uk_call_on_stack(uk_end_handler, frame, uk_kstack_top());
+-}
+-
+ static long uk_run_handlers(void *arg)
+ {
+ 	struct uk_signal_frame *frame = arg;
+ 
+-	do
+-		uk_call_handler(frame);
+-	while (uk_handler_returned(frame));
++	do {
++		uk_leave_kernel(1);
++		/* Functions of two types, which Wasm calls only as what they are. */
++		if (frame->siginfo)
++			((void (*)(int, siginfo_t *, void *))(void *)frame->handler)
++				(frame->sig, &frame->info, &frame->uc);
++		else
++			frame->handler(frame->sig);
++		uk_enter_kernel();
++	} while (kw_uk_call_on_stack(uk_end_handler, frame, uk_kstack_top()));
+ 
+ 	if (!uk_call_interrupted(frame->ret))
+ 		return frame->ret;
+ 	return frame->restart ? -ERESTARTNOINTR : -EINTR;
+ }
+ 
+-/*
+- * Run the handler in thread.uk_frame, and those of the signals that are
+- * pending after it. Returns what the interrupted system call is to return,
+- * or -ERESTARTNOINTR if it has to run again. Its caller is still on the
+- * program's stack, whose red zone may be in use: this must not use that.
+- */
+-static long uk_run_mmu_handlers(struct uk_signal_frame *frame)
++/* The stack pointer of a program from a file, which has a stack of its own beside the kernel's. */
++static void uk_set_usp(unsigned long sp)
++{
++	current->thread.uk_usp = sp;
++	kw_uk_usp_store(sp);
++}
++
++static long uk_run_program_handlers(struct uk_signal_frame *frame)
+ {
+ 	struct uk_program *prog = uk_current_program();
+-	unsigned long saved_usp = frame->saved_usp;
+-	unsigned long user_sp = (saved_usp - UK_RED_ZONE - sizeof(frame->info) - sizeof(frame->uc)) & ~15UL;
+-	unsigned long user_info = user_sp;
+-	unsigned long user_uc = user_sp + sizeof(frame->info);
+-	unsigned long ksp = kw_uk_stack_pointer();
+-	unsigned long kbase = (unsigned long)task_stack_page(current);
+-	long ret;
++	unsigned long usp = kw_uk_usp_load();
++	unsigned long uc = (usp - UK_RED_ZONE - sizeof(frame->uc)) & ~15UL;
++	unsigned long info = (uc - sizeof(frame->info)) & ~15UL;
+ 	bool restart;
++	long ret;
+ 
+-	/* Bound nested signal delivery before exhausting the 32 KiB kernel stack. */
+-	if (ksp <= kbase + 4096) {
++	/* Another signal can interrupt a handler, but each time takes some of this stack. */
++	if (kw_uk_stack_pointer() <= (unsigned long)task_stack_page(current) + SZ_4K) {
+ 		kfree(frame);
+ 		do_group_exit(SIGSEGV);
+ 	}
+ 
+-	for (;;) {
+-		int sig = frame->sig;
++	do {
++		unsigned long handler = (unsigned long)frame->handler;
++		sigset_t mask = frame->uc.uc_sigmask;
+ 		bool siginfo = frame->siginfo;
+-		__sighandler_t handler = frame->handler;
+-		sigset_t sigmask = frame->uc.uc_sigmask;
++		int sig = frame->sig;
++		bool lost;
+ 
+ 		ret = frame->ret;
+ 		restart = frame->restart;
+-		if (siginfo) {
+-			if (copy_to_user((void __user *)user_info, &frame->info, sizeof(frame->info)) ||
+-			    copy_to_user((void __user *)user_uc, &frame->uc, sizeof(frame->uc))) {
+-				kfree(frame);
+-				do_group_exit(SIGSEGV);
+-			}
+-		}
+-		/* Free before calling user code so siglongjmp() or a fatal signal leaks nothing. */
++		lost = siginfo &&
++		       (copy_to_user((void __user *)info, &frame->info, sizeof(frame->info)) ||
++			copy_to_user((void __user *)uc, &frame->uc, sizeof(frame->uc)));
++		/* Not later: the handler may leave with siglongjmp(). */
+ 		kfree(frame);
++		if (lost)
++			do_group_exit(SIGSEGV);
+ 
+-		kw_uk_usp_store(user_sp);
+-		current->thread.uk_usp = user_sp;
++		uk_set_usp(info);
+ 		uk_leave_kernel(1);
+ 		if (siginfo)
+-			prog->call_sigaction((unsigned long)handler, sig,
+-					     (void *)user_info, (void *)user_uc);
++			prog->call_sigaction(handler, sig, (void *)info, (void *)uc);
+ 		else
+-			prog->call_sighandler((unsigned long)handler, sig);
++			prog->call_sighandler(handler, sig);
+ 		uk_enter_kernel();
++		uk_set_usp(usp);
++		/* As in uk_end_handler(). */
+ 		if (siginfo)
+-			(void)copy_from_user(&sigmask,
+-					     (void __user *)(user_uc + offsetof(struct ucontext, uc_sigmask)),
+-					     sizeof(sigmask));
+-		kw_uk_usp_store(saved_usp);
+-		current->thread.uk_usp = saved_usp;
+-		set_current_blocked(&sigmask);
+-
+-		frame = uk_setup_mmu_handler(ret, restart);
+-		if (!frame)
+-			break;
+-	}
++			(void)copy_from_user(&mask, (void __user *)(uc + offsetof(struct ucontext, uc_sigmask)),
++					     sizeof(mask));
++		set_current_blocked(&mask);
++		frame = uk_setup_program_handler(ret, restart);
++	} while (frame);
+ 
+ 	if (!uk_call_interrupted(ret))
+ 		return ret;
+ 	return restart ? -ERESTARTNOINTR : -EINTR;
+ }
+ 
++/*
++ * Run the handler in thread.uk_frame, and those of the signals that are
++ * pending after it. Returns what the interrupted system call is to return,
++ * or -ERESTARTNOINTR if it has to run again. Its caller is still on the
++ * program's stack, whose red zone may be in use: this must not use that.
++ */
+ long __uk_run_signal_handlers(void)
+ {
+ 	struct uk_signal_frame *frame = current->thread.uk_frame;
+ 
+ 	current->thread.uk_frame = NULL;
+-	if (frame->mmu)
+-		return uk_run_mmu_handlers(frame);
++	if (uk_current_program())
++		return uk_run_program_handlers(frame);
+ 	return kw_uk_call_on_stack(uk_run_handlers, frame, (unsigned long)frame);
+ }
+ 
+ /* -------------------------------------------------------------------------
+  * Threads and vfork() children (kw_uk_clone)
+  * ------------------------------------------------------------------------- */
+-static void __noreturn uk_exit_task(long code)
++/* A mapping of the running program's own, or -errno. */
++static long uk_map_stack(size_t size)
+ {
+-	/* The threads of the program linked into the kernel are kthreads. */
+-	if (current->flags & PF_KTHREAD)
+-		kthread_exit(code);
+-	do_exit(code);
++	if (uk_current_program())
++		return vm_mmap(NULL, 0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
++	return uk_sys_mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ }
+ 
+-void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size)
++static int uk_unmap_stack(void *stack, size_t size)
+ {
+-	void *owned_stack = current->thread.uk_stack;
+-	size_t owned_stack_size = current->thread.uk_stack_size;
+-	bool unmap_freed = false;
+-	bool stack_freed = false;
++	if (uk_current_program())
++		return vm_munmap((unsigned long)stack, size);
++	return uk_sys_munmap((unsigned long)stack, size);
++}
+ 
+-	uk_enter_kernel();
+-	if (uk_current_is_mmu()) {
+-		if (unmap_base && unmap_size)
+-			vm_munmap((unsigned long)unmap_base, unmap_size);
+-		if (owned_stack) {
+-			current->thread.uk_stack = NULL;
+-			current->thread.uk_stack_size = 0;
+-			vm_munmap((unsigned long)owned_stack, owned_stack_size);
+-		}
+-		if (current->thread.uk_clear_child_tid) {
+-			int __user *tidp = current->thread.uk_clear_child_tid;
++/* Can a thread's ID be at @p, in the running program's memory? */
++static bool uk_tid_ptr_ok(const int *p)
++{
++	if (!IS_ALIGNED((unsigned long)p, sizeof(*p)))
++		return false;
++	return uk_current_program() ? access_ok((const void __user *)p, sizeof(*p))
++				    : uk_valid_ram_range((unsigned long)p, sizeof(*p));
++}
+ 
+-			current->thread.uk_clear_child_tid = NULL;
+-			if (put_user(0, tidp) == 0)
+-				__se_sys_futex((long)tidp, FUTEX_WAKE, 1, 0, 0, 0);
+-		}
+-		uk_exit_task(0);
+-	}
++/* Unmap the memory of a thread that ends. Returns whether @tidp was in it. */
++static bool uk_unmap_with_tid(void *base, size_t size, const int *tidp)
++{
++	if (!base || !size || uk_unmap_stack(base, size))
++		return false;
++	return (void *)(tidp + 1) > base && (void *)tidp < base + size;
++}
+ 
+-	if (unmap_base && unmap_size)
+-		unmap_freed = (uk_sys_munmap((unsigned long)unmap_base, unmap_size) == 0);
+-	if (current->thread.uk_stack) {
+-		void *s = current->thread.uk_stack;
+-		size_t sz = current->thread.uk_stack_size;
+-		current->thread.uk_stack = NULL;
+-		current->thread.uk_stack_size = 0;
+-		stack_freed = (uk_sys_munmap((unsigned long)s, sz) == 0);
+-	}
+-	if (current->thread.uk_clear_child_tid) {
+-		int *tidp = (int *)current->thread.uk_clear_child_tid;
+-		unsigned long taddr = (unsigned long)tidp;
+-		unsigned long ub = (unsigned long)unmap_base;
+-		unsigned long os = (unsigned long)owned_stack;
+-		bool freed = false;
+-
+-		current->thread.uk_clear_child_tid = NULL;
+-		if (uk_valid_ram_range(taddr, sizeof(*tidp)) &&
+-		    ((taddr & (sizeof(*tidp) - 1)) == 0)) {
+-			/*
+-			 * Do not write into memory we just unmapped above (a non-musl caller whose
+-			 * clear_child_tid lived inside the thread's own stack/TCB mapping).
+-			 */
+-			if (unmap_freed && unmap_base && unmap_size &&
+-			    uk_valid_ram_range(ub, unmap_size) &&
+-			    taddr + sizeof(*tidp) > ub && taddr < ub + unmap_size)
+-				freed = true;
+-			if (stack_freed && owned_stack && owned_stack_size &&
+-			    uk_valid_ram_range(os, owned_stack_size) &&
+-			    taddr + sizeof(*tidp) > os && taddr < os + owned_stack_size)
+-				freed = true;
+-			if (!freed) {
+-				smp_store_release(tidp, 0);
+-				uk_futex_wake_addr(tidp, 1);
+-			}
++void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size)
++{
++	int *tidp = (int __force *)current->thread.uk_clear_child_tid;
++	bool tid_gone;
++
++	uk_enter_kernel();
++	/* musl gives up its thread's memory here, another libc may have the ID in that. */
++	tid_gone = uk_unmap_with_tid(unmap_base, unmap_size, tidp);
++	tid_gone |= uk_unmap_with_tid(current->thread.uk_stack, current->thread.uk_stack_size, tidp);
++
++	if (tidp && !tid_gone && uk_tid_ptr_ok(tidp)) {
++		if (!uk_current_program()) {
++			smp_store_release(tidp, 0);
++			uk_futex_wake_addr(tidp, 1);
++		} else if (!put_user(0, (int __user *)tidp)) {
++			__se_sys_futex((long)tidp, FUTEX_WAKE, 1, 0, 0, 0);
+ 		}
+ 	}
+-	uk_exit_task(0);
++	/* The threads of the program linked into the kernel are kthreads. */
++	if (current->flags & PF_KTHREAD)
++		kthread_exit(0);
++	do_exit(0);
+ }
+ 
+ void kw_uk_unmap_exit(void *base, unsigned long size)
+@@ -1915,44 +1689,27 @@ struct uk_thread_ctx {
+ 	void *owned_stack;
+ 	size_t owned_stack_size;
+ 	unsigned long tls;
+-	int *ptid;
+ 	int *ctid;
+ 	int flags;
+ };
+ 
+ static void __noreturn uk_do_process_exit(long code);
+ 
+-static long uk_end_clone(void *code)
+-{
+-	if (thread_group_leader(current))
+-		uk_do_process_exit((long)code);
+-	kw_uk_finish_thread(NULL, 0);
+-}
+-
+ /*
+- * What a task of an MMU program was to call returned @code. In a window, the
+- * program may have changed CPUs since it was called: nothing of the kernel is
+- * left on the stack then, and the host calls this in place of the return.
++ * What a task was to call returned @code. In a window, the program may have
++ * changed CPUs since it was called: nothing of the kernel is left on the stack
++ * then, and the host calls this in place of the return.
+  */
+ void __noreturn kw_uk_program_ended(long code)
+ {
+ 	uk_enter_kernel();
+-	uk_end_clone((void *)code);
+-	BUG();
+-}
+-
+-/*
+- * The function of a clone() returned, or in a child that it forked, as after
+- * uk_call_handler(): the task ends on its own kernel stack, whichever it is.
+- */
+-static noinline void __noreturn uk_clone_returned(long code)
+-{
+-	uk_enter_kernel();
+-	kw_uk_call_on_stack(uk_end_clone, (void *)code, uk_kstack_top());
+-	BUG();
++	if (thread_group_leader(current))
++		uk_do_process_exit(code);
++	kw_uk_finish_thread(NULL, 0);
+ }
+ 
+-static long uk_thread_call_adapter(void *p)
++/* On the stack that a clone() of the program linked into the kernel gave the task. */
++static long uk_call_thread(void *p)
+ {
+ 	struct uk_thread_ctx *ctx = p;
+ 	int (*fn)(void *) = ctx->fn;
+@@ -1960,13 +1717,13 @@ static long uk_thread_call_adapter(void *p)
+ 
+ 	kfree(ctx);
+ 	uk_leave_kernel(1);
+-	uk_clone_returned(fn(arg));
++	return fn(arg);
+ }
+ 
+ static int uk_thread_entry(void *p)
+ {
+ 	struct uk_thread_ctx *ctx = p;
+-	unsigned long stack_top = (unsigned long)ctx->stack_top;
++	unsigned long stack_top = (unsigned long)ctx->stack_top & ~15UL;
+ 	struct uk_program *prog = uk_current_program();
+ 
+ 	current->thread.uk_tls = ctx->tls;
+@@ -1977,32 +1734,25 @@ static int uk_thread_entry(void *p)
+ 	current->thread.uk_in_handler = 0;
+ 	current->thread.uk_clear_child_tid =
+ 		(ctx->flags & CLONE_CHILD_CLEARTID) ? (int __user *)ctx->ctid : NULL;
+-	current->thread.uk_mmu_fork_cpu = -1;
++	current->thread.uk_fork_cpu = -1;
+ 	current->thread.uk_any_cpu = uk_in_window(prog);
+ 	if (ctx->flags & CLONE_VM)
+ 		current->thread.uk_on_given_stack = 1;
+ 
+-	if (prog && prog->mmu) {
++	if (prog) {
+ 		unsigned long fn_idx = (unsigned long)ctx->fn;
+ 		void *arg = ctx->arg;
+ 
+-		clear_thread_flag(TIF_UNIKERNEL);
++		/* In its own memory, if that is a copy. */
+ 		if ((ctx->flags & CLONE_CHILD_SETTID) && !(ctx->flags & CLONE_VM) && ctx->ctid)
+ 			(void)put_user(task_pid_vnr(current), (int __user *)ctx->ctid);
+ 		kfree(ctx);
+-		current->thread.uk_usp = stack_top & ~15UL;
+-		kw_uk_usp_store(current->thread.uk_usp);
++		uk_set_usp(stack_top);
+ 		uk_leave_kernel(1);
+ 		kw_uk_program_ended(prog->call_clone(fn_idx, arg));
+ 	}
+ 
+-	set_thread_flag(TIF_UNIKERNEL);
+-	/* In its own memory. */
+-	if ((ctx->flags & CLONE_CHILD_SETTID) && !(ctx->flags & CLONE_VM) && ctx->ctid)
+-		*ctx->ctid = task_pid_vnr(current);
+-
+-	kw_uk_call_on_stack(uk_thread_call_adapter, ctx, stack_top & ~15UL);
+-	BUG();
++	kw_uk_program_ended(kw_uk_call_on_stack(uk_call_thread, ctx, stack_top));
+ }
+ 
+ #ifdef CONFIG_SMP
+@@ -2019,25 +1769,24 @@ static int uk_next_cpu(void)
+ #endif
+ 
+ /*
+- * The CPU a new program thread runs on, for good: its stack is a fiber of that CPU's host thread,
+- * which can't move. The online CPUs in turn, so that a program's threads run in parallel, each
+- * CPU a host thread over the one memory.
++ * The CPU that a new task of the running program is to run on, for good: its stack is a fiber of
++ * that CPU's host thread, which can't move. The threads of the program linked into the kernel
++ * take the online CPUs in turn, so that they run in parallel, each CPU a host thread over the one
++ * memory. Its vfork() children, which call a function of its, stay here.
+  *
+- * A program from a file is in the function table of the one CPU that ran its exec, so its
+- * threads stay there, and so does a vfork() child, which returns into its parent's code. One in a
+- * window (uk_mmu.c) is in those of all CPUs, and its tasks can move: -1, for the scheduler to choose.
++ * A program from a file is an instance that one CPU's host thread has, so its threads stay there
++ * and so do its vfork() children, but a fork() makes another, on the next CPU. One in a window
++ * (uk_mmu.c) is there for all CPUs, and its tasks can move: -1, for the scheduler to choose.
+  */
+ static int uk_clone_cpu(unsigned long flags)
+ {
+ #ifdef CONFIG_SMP
+-	if (uk_in_window(uk_current_program()))
++	struct uk_program *prog = uk_current_program();
++
++	if (uk_in_window(prog))
+ 		return -1;
+-	if (uk_current_program()) {
+-		if (!uk_current_is_mmu() || (flags & CLONE_VM))
+-			return (int)raw_smp_processor_id();
+-	} else if (!(flags & CLONE_THREAD)) {
++	if (prog ? flags & CLONE_VM : !(flags & CLONE_THREAD))
+ 		return (int)raw_smp_processor_id();
+-	}
+ 	return uk_next_cpu();
+ #else
+ 	return 0;
+@@ -2067,47 +1816,30 @@ static long uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 		/* As the program linked into the kernel, which PID 1 runs. */
+ 		.kthread = is_thread && !current->mm,
+ 	};
++	int target_cpu = uk_clone_cpu(flags);
+ 	pid_t tid;
+ 	int *parent_tid = NULL;
+ 	int *child_tid = NULL;
+ 
+ 	if (!fn)
+ 		return -EINVAL;
+-	/* A copy of the memory (uk_fork.c), which the child then calls @fn on, not a return from here. */
++	/* fork(): the child calls @fn, in a copy of the memory, and does not return from here. */
+ 	if (!(flags & CLONE_VM)) {
+ 		if (!uk_current_program())
+ 			return -ENOSYS;
+ 		if (!stack)
+ 			return -EINVAL;
+ 	}
+-	if (uk_current_is_mmu()) {
+-		if ((flags & CLONE_PARENT_SETTID) && ptid) {
+-			if (!access_ok((void __user *)ptid, sizeof(*ptid)) ||
+-			    ((unsigned long)ptid & (sizeof(*ptid) - 1)))
+-				return -EFAULT;
+-			parent_tid = ptid;
+-		}
+-		if ((flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) && ctid) {
+-			if (!access_ok((void __user *)ctid, sizeof(*ctid)) ||
+-			    ((unsigned long)ctid & (sizeof(*ctid) - 1)))
+-				return -EFAULT;
+-			if ((flags & CLONE_CHILD_SETTID) && (flags & CLONE_VM))
+-				child_tid = ctid;
+-		}
+-	} else {
+-		if ((flags & CLONE_PARENT_SETTID) && ptid) {
+-			if (!uk_valid_ram_range((unsigned long)ptid, sizeof(*ptid)) ||
+-			    (((unsigned long)ptid & (sizeof(*ptid) - 1)) != 0))
+-				return -EFAULT;
+-			parent_tid = ptid;
+-		}
+-		if ((flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) && ctid) {
+-			if (!uk_valid_ram_range((unsigned long)ctid, sizeof(*ctid)) ||
+-			    (((unsigned long)ctid & (sizeof(*ctid) - 1)) != 0))
+-				return -EFAULT;
+-			if ((flags & CLONE_CHILD_SETTID) && (flags & CLONE_VM))
+-				child_tid = ctid;
+-		}
++	if ((flags & CLONE_PARENT_SETTID) && ptid) {
++		if (!uk_tid_ptr_ok(ptid))
++			return -EFAULT;
++		parent_tid = ptid;
++	}
++	if ((flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) && ctid) {
++		if (!uk_tid_ptr_ok(ctid))
++			return -EFAULT;
++		if ((flags & CLONE_CHILD_SETTID) && (flags & CLONE_VM))
++			child_tid = ctid;
+ 	}
+ 
+ 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+@@ -2117,45 +1849,31 @@ static long uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 	ctx->fn = fn;
+ 	ctx->arg = arg;
+ 	ctx->tls = (flags & CLONE_SETTLS) ? (unsigned long)tls : current->thread.uk_tls;
+-	ctx->ptid = ptid;
+ 	ctx->ctid = ctid;
+ 	ctx->flags = flags;
+ 
+ 	if (stack) {
+ 		ctx->stack_top = stack;
+ 	} else {
+-		size_t sz = 256UL << 10;
+-		unsigned long s = uk_current_is_mmu()
+-			? vm_mmap(NULL, 0, sz, PROT_READ | PROT_WRITE,
+-				  MAP_PRIVATE | MAP_ANONYMOUS, 0)
+-			: (unsigned long)uk_sys_mmap(0, sz, PROT_READ | PROT_WRITE,
+-						     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-		if (IS_ERR_VALUE(s)) {
++		long s = uk_map_stack(SZ_256K);
++
++		if (s < 0) {
+ 			kfree(ctx);
+ 			return -ENOMEM;
+ 		}
+ 		ctx->owned_stack = (void *)s;
+-		ctx->owned_stack_size = sz;
+-		ctx->stack_top = (char *)s + sz;
++		ctx->owned_stack_size = SZ_256K;
++		ctx->stack_top = ctx->owned_stack + SZ_256K;
+ 	}
+ 
+ 	kargs.fn_arg = ctx;
+-	{
+-		int target_cpu = uk_clone_cpu(flags);
+-
+-		current->thread.uk_mmu_fork_cpu = (uk_current_is_mmu() && !(flags & CLONE_VM)) ? target_cpu : -1;
+-		tid = kw_uk_clone_held(&kargs, target_cpu, parent_tid, child_tid);
+-		current->thread.uk_mmu_fork_cpu = -1;
+-	}
++	current->thread.uk_fork_cpu = target_cpu;
++	tid = kw_uk_clone_held(&kargs, target_cpu, parent_tid, child_tid);
++	current->thread.uk_fork_cpu = -1;
+ 	if (tid < 0) {
+-		if (ctx->owned_stack) {
+-			if (uk_current_is_mmu())
+-				vm_munmap((unsigned long)ctx->owned_stack, ctx->owned_stack_size);
+-			else
+-				uk_sys_munmap((unsigned long)ctx->owned_stack, ctx->owned_stack_size);
+-		}
++		if (ctx->owned_stack)
++			uk_unmap_stack(ctx->owned_stack, ctx->owned_stack_size);
+ 		kfree(ctx);
+-		return tid;
+ 	}
+ 	return tid;
+ }
+@@ -2167,10 +1885,7 @@ static long uk_clone_kstack(void *arg)
+ 	return uk_clone(c->fn, c->stack, c->flags, c->arg, c->ptid, c->tls, c->ctid);
+ }
+ 
+-/*
+- * On the kernel's stack: this sleeps, for a vfork() child too, and meanwhile
+- * the program's own may hold the contents of another's (uk_fork.c).
+- */
++/* On the kernel's stack: the program's may have little room left. */
+ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 		 int *ptid, void *tls, int *ctid)
+ {
+@@ -2221,7 +1936,7 @@ static void uk_reset_thread(void)
+ 	current->thread.uk_clear_child_tid = NULL;
+ 	current->thread.uk_in_handler = 0;
+ 	current->thread.uk_on_given_stack = 0;
+-	current->thread.uk_mmu_fork_cpu = -1;
++	current->thread.uk_fork_cpu = -1;
+ 	current->thread.uk_any_cpu = 0;
+ }
+ 
+@@ -2229,53 +1944,37 @@ static void uk_reset_thread(void)
+ void __noreturn uk_enter_program(void)
+ {
+ 	struct uk_program *prog = uk_current_program();
+-	long ret;
+ 
+ 	uk_reset_thread();
+ 	kw_uk_tls_set(0);
+-	if (prog->mmu) {
+-		current->thread.uk_usp = prog->sp;
+-		kw_uk_usp_store(prog->sp);
+-		uk_leave_kernel(1);
+-		prog->init_data();
+-		/* That returned to here, which is on this CPU's stack only. */
+-		current->thread.uk_any_cpu = uk_in_window(prog);
+-		kw_uk_program_ended(prog->entry((void *)prog->sp));
+-	}
++	uk_set_usp(prog->sp);
+ 	uk_leave_kernel(1);
+-	ret = kw_uk_call_on_stack(prog->entry, (void *)prog->sp, prog->sp);
+-	uk_enter_kernel();
+-	uk_do_process_exit(ret);
++	prog->init_data();
++	/* That returned to here, which is on this CPU's stack only. */
++	current->thread.uk_any_cpu = uk_in_window(prog);
++	kw_uk_program_ended(prog->entry((void *)prog->sp));
+ }
+ 
+ /*
+  * The wasm stack of the running task ended in a trap (an access outside of
+- * the memory, unreachable, the engine's stack overflow), with the program's
+- * or the kernel's __stack_pointer at @sp. The host calls this on a fresh
+- * stack. A program that trapped in its own code dies of @sig, with all its
+- * threads: a handler could not return to where it trapped. A trap in the
+- * kernel, or in the program linked into it, ends the session: this returns
+- * and leaves that to the host.
++ * the memory, unreachable, the engine's stack overflow). The host calls this on
++ * a fresh stack. A program from a file that trapped in its own code dies of
++ * @sig, with all its threads: a handler could not return to where it trapped. A
++ * trap in the kernel, or in the program linked into it, ends the session: this
++ * returns and leaves that to the host.
+  */
+-void __kw_uk_trap(int sig, unsigned long sp)
++void __kw_uk_trap(int sig)
+ {
+-	struct uk_program *prog = uk_current_program();
+-
+-	if (!prog || irqs_disabled() || preempt_count())
++	if (!uk_current_program() || !current->thread.uk_in_user ||
++	    irqs_disabled() || preempt_count())
+ 		return;
+-	if (prog->mmu) {
+-		if (!current->thread.uk_in_user)
+-			return;
+-	} else if (uk_on_kstack(sp)) {
+-		return;
+-	}
+ 	uk_enter_kernel();
+ 	pr_info("%s[%d]: trapped in user code, signal %d\n", current->comm,
+ 		task_pid_nr(current), sig);
+ 	do_group_exit(sig);
+ }
+ 
+-/* A loop of a program polls (rekernel's wasm_pic pass): as a timer interrupt there. */
++/* A loop of a program polls (rekernel's wasm_task pass): as a timer interrupt there. */
+ long __uk_kstack_preempt(void)
+ {
+ 	long ret = 0;
+@@ -2326,22 +2025,21 @@ void __noreturn uk_resume_program(void)
+ /*
+  * May the caller fork()? Its call stack is unwound for that to the start of
+  * the program, or of the task in it, and wound up again, in the child too, so
+- * nothing of the kernel may be in it: not a signal handler's caller. Nor may
+- * the task be another one than the program's first where the child gets no
+- * addresses of its own. Returns the lowest address of the program's stack, if
+- * all from there to the caller's stack pointer is free, or 0.
++ * nothing of the kernel may be in it: not a signal handler's caller. Returns
++ * the lowest address of the program's stack, if all from there to the caller's
++ * stack pointer is free, or 0.
+  */
+ long __uk_kstack_fork_stack(void)
+ {
+ 	struct uk_program *prog = uk_current_program();
+-	unsigned long sp = (prog && prog->mmu) ? kw_uk_usp_load() : current->thread.uk_sp;
+ 
+ 	if (!prog || current->thread.uk_in_handler)
+ 		return -ENOSYS;
+ 	/* The stack that a clone() gives may be in its caller's (posix_spawn()). */
+-	if (!current->thread.uk_on_given_stack && sp - prog->stack < prog->stack_size)
+-		return prog->stack;
+-	return prog->mmu ? 0 : -ENOSYS;
++	if (current->thread.uk_on_given_stack ||
++	    kw_uk_usp_load() - prog->stack >= prog->stack_size)
++		return 0;
++	return prog->stack;
+ }
+ 
+ long __section(".text.__uk_kstack_execve")
+@@ -2461,7 +2159,7 @@ __uk_kstack_mprotect(long a0, long a1, long a2)
+ {
+ 	long ret;
+ restart:
+-	if (uk_current_is_mmu())
++	if (uk_current_program())
+ 		ret = __se_sys_mprotect(a0, a1, a2);
+ 	else
+ 		ret = 0;
+@@ -2563,7 +2261,7 @@ restart:
+ long __section(".text.kw_sys_clone")
+ kw_sys_clone(long a0, long a1, long a2, long a3, long a4)
+ {
+-	/* fork() is kw_uk_clone(), of a program with an address space of its own. */
++	/* fork() is kw_uk_clone(), of a program from a file. */
+ 	if (!(a0 & CLONE_VM))
+ 		return -ENOSYS;
+ 	return __uk_enter_clone(a0, a1, a2, a3, a4);
+@@ -2576,7 +2274,7 @@ __uk_kstack_mmap(long a0, long a1, long a2, long a3, long a4, long a5)
+ {
+ 	long ret;
+ restart:
+-	if (uk_current_is_mmu())
++	if (uk_current_program())
+ 		ret = __se_sys_mmap(a0, a1, a2, a3, a4, a5);
+ 	else
+ 		ret = uk_sys_mmap(a0, a1, a2, a3, a4, a5);
+@@ -2588,7 +2286,7 @@ __uk_kstack_munmap(long a0, long a1)
+ {
+ 	long ret;
+ restart:
+-	if (uk_current_is_mmu())
++	if (uk_current_program())
+ 		ret = __se_sys_munmap(a0, a1);
+ 	else
+ 		ret = uk_sys_munmap(a0, a1);
+@@ -2600,7 +2298,7 @@ __uk_kstack_mremap(long a0, long a1, long a2, long a3, long a4)
+ {
+ 	long ret;
+ restart:
+-	if (uk_current_is_mmu())
++	if (uk_current_program())
+ 		ret = __se_sys_mremap(a0, a1, a2, a3, a4);
+ 	else
+ 		ret = uk_sys_mremap(a0, a1, a2, a3);
+@@ -2612,7 +2310,7 @@ __uk_kstack_msync(long a0, long a1, long a2)
+ {
+ 	long ret;
+ restart:
+-	if (uk_current_is_mmu())
++	if (uk_current_program())
+ 		ret = __se_sys_msync(a0, a1, a2);
+ 	else
+ 		ret = uk_sys_msync(a0, a1, (int)a2);
+@@ -2624,7 +2322,7 @@ __uk_kstack_madvise(long a0, long a1, long a2)
+ {
+ 	long ret;
+ restart:
+-	if (uk_current_is_mmu())
++	if (uk_current_program())
+ 		ret = __se_sys_madvise(a0, a1, a2);
+ 	else
+ 		ret = uk_sys_madvise(a0, a1, (int)a2);
+@@ -2636,7 +2334,7 @@ __uk_kstack_brk(long a0)
+ {
+ 	long ret;
+ restart:
+-	if (uk_current_is_mmu())
++	if (uk_current_program())
+ 		ret = __se_sys_brk(a0);
+ 	else
+ 		ret = uk_sys_brk(a0);
+@@ -2648,7 +2346,7 @@ __uk_kstack_futex(long a0, long a1, long a2, long a3, long a4, long a5)
+ {
+ 	long ret;
+ restart:
+-	if (uk_current_is_mmu())
++	if (uk_current_program())
+ 		ret = __se_sys_futex(a0, a1, a2, a3, a4, a5);
+ 	else
+ 		ret = uk_sys_futex((u32 *)a0, (int)a1, (u32)a2,
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -419,7 +419,7 @@ EXPORT_SYMBOL(__clear_user);
+ 
+ #ifdef CONFIG_KW_UNIKERNEL
+ /*
+- * For the isolated wasm64 programs (uk_mmu.c), in the running task's memory.
++ * For wasm64 programs from files (uk_mmu.c), in the running task's memory.
+  *
+  * The entry for @addr, if it allows the access. As a hardware walker does,
+  * this sets its A and D bits.
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -326,10 +326,6 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ 	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
+ #endif
+ 	kw_loaded_mm = next;
+-#ifdef CONFIG_KW_UNIKERNEL
+-	if (next->context.program && !next->context.program->mmu)
+-		uk_program_switch_in(next->context.program);
+-#endif
+ }
+ 
+ struct kw_flush {
+@@ -474,7 +470,7 @@ void flush_tlb_all(void)
+ void flush_tlb_mm(struct mm_struct *mm)
+ {
+ #ifdef CONFIG_KW_UNIKERNEL
+-	if (mm->context.program && mm->context.program->mmu)
++	if (mm->context.program)
+ 		uk_mmu_flush_range(mm, 0, 0);
+ #endif
+ 	kw_flush_mm(mm, 0, 0);
+@@ -487,7 +483,7 @@ void uk_flush_tlb_dup_mm(struct mm_struct *mm)
+ 	if (!mm->context.wrprotected)
+ 		return;
+ 	mm->context.wrprotected = false;
+-	if (mm->context.program && mm->context.program->mmu)
++	if (mm->context.program)
+ 		uk_mmu_wrprotect(mm);
+ 	kw_flush_mm(mm, 0, 0);
+ }
+@@ -496,7 +492,7 @@ void uk_flush_tlb_dup_mm(struct mm_struct *mm)
+ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+ {
+ #ifdef CONFIG_KW_UNIKERNEL
+-	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
++	if (vma->vm_mm->context.program)
+ 		uk_mmu_flush_range(vma->vm_mm, addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
+ #endif
+ 	kw_flush_mm(vma->vm_mm, addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
+@@ -506,7 +502,7 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 		     unsigned long end)
+ {
+ #ifdef CONFIG_KW_UNIKERNEL
+-	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
++	if (vma->vm_mm->context.program)
+ 		uk_mmu_flush_range(vma->vm_mm, start, end);
+ #endif
+ 	kw_flush_mm(vma->vm_mm, start, end);
+@@ -565,7 +561,7 @@ void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
+ 			    unsigned long addr, pte_t *ptep, unsigned int nr)
+ {
+ #ifdef CONFIG_KW_UNIKERNEL
+-	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
++	if (vma->vm_mm->context.program)
+ 		uk_mmu_new_ptes(vma->vm_mm, addr, ptep, nr);
+ #endif
+ 	if (vma->vm_mm == kw_loaded_mm)

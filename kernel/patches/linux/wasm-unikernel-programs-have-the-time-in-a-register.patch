@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 27 Dec 2026 08:10:37 +0200
+Subject: [PATCH] wasm: unikernel: programs have the time in a register
+
+A program with an address space of its own reads a clock at the price of a
+system call that switches to the kernel stack, goes through the POSIX clocks,
+and finds the page to put the time into: 80 ns, of which the clock itself is
+25. Redis reads the clock a few times for each command.
+
+kw_sys_clock_ns() returns the time instead, and libc stores it. The programs
+in the kernel's memory have had the host's clocks rather than the kernel's
+from clock_gettime(): not what the kernel's timers go by, and not what
+clock_settime() set. They get the same as the others now.
+---
+ arch/wasm/include/asm/unikernel.h |  1 +
+ arch/wasm/kernel/unikernel.c      | 53 +++++++++++++++++++++++--------
+ 2 files changed, 41 insertions(+), 13 deletions(-)
+
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -158,6 +158,7 @@ long kw_uk_syscall(long nr, long a0, long a1, long a2,
+ 		   long a3, long a4, long a5);
+ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 		 int *ptid, void *tls, int *ctid);
++long kw_sys_clock_ns(long clock);
+ unsigned long kw_uk_tls_get(void);
+ void kw_uk_tls_set(unsigned long tp);
+ void kw_uk_poll(void);
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -50,6 +50,8 @@
+ #include <linux/syscalls.h>
+ #include <linux/task_work.h>
+ #include <linux/time64.h>
++#include <linux/time_namespace.h>
++#include <linux/timekeeping.h>
+ #include <linux/uaccess.h>
+ #include <linux/uio.h>
+ #include <linux/vmalloc.h>
+@@ -3295,7 +3297,7 @@ long __section(".text.kw_sys_getegid") kw_sys_getegid(void)
+ long __section(".text.kw_sys_gettimeofday") kw_sys_gettimeofday(long a0, long a1)
+ {
+ 	if (a0 != 0) {
+-		u64 ns = wasm_clock_get_realtime();
++		u64 ns = ktime_get_real_ns();
+ 		s64 tv[2] = { (s64)(ns / 1000000000ULL), (s64)((ns % 1000000000ULL) / 1000ULL) };
+ 
+ 		if (test_thread_flag(TIF_UNIKERNEL))
+@@ -3363,21 +3365,46 @@ restart:
+ 	UK_KSTACK_EPILOGUE(ret, restart);
+ }
+ 
++/*
++ * The time of @clock in ns, or less than 0 for what only clock_gettime() knows:
++ * other clocks, and those of a time namespace. No system call of Linux. libc's
++ * clock_gettime() has the time in a register, and stores it itself: nothing here
++ * has to find the page of the program that it belongs into. That, and the kernel
++ * stack, would take longer than all else.
++ */
++long __section(".text.kw_sys_clock_ns") kw_sys_clock_ns(long clock)
++{
++	if (IS_ENABLED(CONFIG_TIME_NS) &&
++	    unlikely(current->nsproxy->time_ns != &init_time_ns))
++		return -ENOSYS;
++	switch (clock) {
++	case CLOCK_REALTIME:
++		return ktime_get_real_ns();
++	case CLOCK_REALTIME_COARSE:
++		return ktime_get_coarse_real_ns();
++	case CLOCK_MONOTONIC:
++		return ktime_get_ns();
++	case CLOCK_MONOTONIC_COARSE:
++		return ktime_get_coarse_ns();
++	case CLOCK_MONOTONIC_RAW:
++		return ktime_get_raw_ns();
++	case CLOCK_BOOTTIME:
++		return ktime_get_boottime_ns();
++	default:
++		return -ENOSYS;
++	}
++}
++
+ long __section(".text.kw_sys_clock_gettime") kw_sys_clock_gettime(long a0, long a1)
+ {
+ 	if (likely(a1 != 0 && test_thread_flag(TIF_UNIKERNEL))) {
+-		if (a0 == CLOCK_MONOTONIC || a0 == CLOCK_MONOTONIC_COARSE || a0 == CLOCK_MONOTONIC_RAW) {
+-			u64 ns = wasm_cpu_clock_get_monotonic();
+-			struct __kernel_timespec *ts = (struct __kernel_timespec *)a1;
+-			ts->tv_sec = (s64)(ns / 1000000000ULL);
+-			ts->tv_nsec = (s64)(ns % 1000000000ULL);
+-			return 0;
+-		}
+-		if (a0 == CLOCK_REALTIME || a0 == CLOCK_REALTIME_COARSE) {
+-			u64 ns = wasm_clock_get_realtime();
+-			struct __kernel_timespec *ts = (struct __kernel_timespec *)a1;
+-			ts->tv_sec = (s64)(ns / 1000000000ULL);
+-			ts->tv_nsec = (s64)(ns % 1000000000ULL);
++		s64 ns = kw_sys_clock_ns(a0);
++
++		if (likely(ns >= 0)) {
++			*(struct __kernel_timespec *)a1 = (struct __kernel_timespec){
++				.tv_sec = ns / NSEC_PER_SEC,
++				.tv_nsec = ns % NSEC_PER_SEC,
++			};
+ 			return 0;
+ 		}
+ 	}

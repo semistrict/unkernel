@@ -111,17 +111,17 @@ jobs="${JOBS:-$(nproc)}"
 what="${1:-all}"
 use_real_host_tools
 
-# Kernel base: Linux v7.3.4 from kernel.org, fetched by exact commit (shallow).
+# Kernel base: Linux v7.4 from kernel.org, fetched by exact commit (shallow).
 # arch/wasm is based on Joel Severin's linux-wasm (joelseverin/linux, branch
 # wasm-7.0); see .agents/kernel.md.
 LINUX_REPO="${LINUX_REPO:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}"
-LINUX_BASE=7595a62d45ee1a2297eafa5f2ef5d0a45142d84d
+LINUX_BASE=87b69755cfd30f028f8f8822a7f1ea88036f7d88
 LLVM_REPO=https://github.com/llvm/llvm-project.git
 LLVM_TAG=llvmorg-22.1.8
 LLVM_COMMIT=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
-BINARYEN_VERSION=133
-BINARYEN_SHA256_x86_64=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
-BINARYEN_SHA256_aarch64=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8
+BINARYEN_VERSION=134.a
+BINARYEN_SHA256_x86_64=1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+BINARYEN_SHA256_aarch64=9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df
 
 ksrc="${KSRC:-$vendor/src/linux-wasm-kernel}"
 kout="${KOUT:-$build/kernel}"
@@ -166,9 +166,24 @@ build_toolchain() {
 		fi
 		mv "$src.tmp" "$src"
 	fi
-	if ! git -C "$src" log --oneline -3 | grep -q "linker scripts"; then
-		git_am "$src" "$root"/kernel/patches/llvm/*.patch
-	fi
+	# Each patch the checkout lacks (by its subject's first line), in order:
+	# a checkout from before a new patch gets it, local commits stay. One it
+	# has by subject but with other content (a patch changed since) stops
+	# the build: the stamp below must not claim it.
+	local p s have ids missing=()
+	have=$(git -C "$src" log --format=%s "$LLVM_COMMIT..HEAD")
+	ids=$(git -C "$src" log -p "$LLVM_COMMIT..HEAD" | git patch-id --stable | cut -d' ' -f1)
+	for p in "$root"/kernel/patches/llvm/*.patch; do
+		s=$(sed -n 's/^Subject: \(\[PATCH[^]]*\] \)\{0,1\}//p' "$p" | head -1)
+		if ! grep -qF -- "$s" <<< "$have"; then
+			missing+=("$p")
+		elif ! grep -qxF -- "$(git patch-id --stable < "$p" | cut -d' ' -f1)" <<< "$ids"; then
+			echo "$p differs from the commit of its subject in $src:" >&2
+			echo "  git -C $src reset --hard $LLVM_COMMIT, then kernel/build.sh toolchain" >&2
+			exit 1
+		fi
+	done
+	[ ${#missing[@]} = 0 ] || git_am "$src" "${missing[@]}"
 	if [ ! -f "$out/build.ninja" ]; then
 		cmake -G Ninja -S "$src/llvm" -B "$out" -DCMAKE_BUILD_TYPE=Release \
 			-DLLVM_ENABLE_PROJECTS=lld -DLLVM_TARGETS_TO_BUILD=WebAssembly \
@@ -182,6 +197,14 @@ build_toolchain() {
 		ln -sf "$(real_bin $t)" "$toolchain/$t"
 	done
 	ln -sf "$out/bin/lld" "$toolchain/wasm-ld"
+	llvm_patches_sum > "$toolchain/.llvm-patches"
+}
+
+# The wasm-ld patches a toolchain was built with (build_toolchain's stamp):
+# a kernel build rebuilds one from before a patch was added or changed,
+# instead of linking with a wasm-ld that lacks it.
+llvm_patches_sum() {
+	cat "$root"/kernel/patches/llvm/*.patch | sha256sum | cut -d' ' -f1
 }
 
 prepare_kernel_tree() {
@@ -286,7 +309,7 @@ kernel_stamps() {
 			git -C "$ksrc" --no-optional-locks diff --binary HEAD
 			(cd "$ksrc" && git --no-optional-locks ls-files -z -o --exclude-standard | xargs -0r sha256sum)
 			digest_files "$root" src include build.zig build.zig.zon kernel/patches/llvm kernel/tools/fake-llvm
-			echo "zig $("${zig:-zig}" version 2>/dev/null) jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
+			echo "zig $("$zig" version 2>/dev/null || echo "$ZIG_VERSION") jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
 		} | sha256sum | cut -c1-12
 	)"
 	when="$({
@@ -333,7 +356,7 @@ check_config() {
 # kernel (kw_defconfig + kw_smp.config, kwemu with atomics) into KOUT_SMP,
 # from the same tree, then lowered (vmlinux32.wasm).
 build_kernel() {
-	local variant="${1:-up}" out="$kout" frags=(kw_defconfig) f stale= kwemu
+	local variant="${1:-up}" out="$kout" frags=("${KW_DEFCONFIG:-kw_defconfig}") f stale= kwemu
 	if [ "$variant" = smp ]; then
 		out="$kout_smp"
 		frags+=(kw_smp.config)
@@ -341,7 +364,8 @@ build_kernel() {
 		out="$kout_dax"
 		frags+=(kw_dax.config)
 	fi
-	[ -x "$toolchain/wasm-ld" ] || build_toolchain
+	[ -x "$toolchain/wasm-ld" ] && [ "$(cat "$toolchain/.llvm-patches" 2>/dev/null)" = "$(llvm_patches_sum)" ] ||
+		build_toolchain
 	prepare_kernel_tree
 	kernel_stamps
 	kwemu="$(kwemu_obj "$variant")" || exit 1
@@ -385,15 +409,17 @@ fetch_binaryen() {
 }
 
 find_wasm_opt() {
-	local w
+	local w ver
 	for w in "${WASM_OPT:-}" "$vendor/toolchain/binaryen/bin/wasm-opt" "$(command -v wasm-opt || true)"; do
 		[ -n "$w" ] && [ -x "$w" ] || continue
-		# Older releases cannot lower table64 (call_indirect with an i64 index).
-		if [[ "$("$w" --help 2>/dev/null)" == *--table64-lowering* ]]; then
+		# Older releases cannot lower table64, and Binaryen <= 133 drops
+		# atomic.fence in --precompute (-O2), breaking SMP barriers.
+		ver="$("$w" --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p')"
+		if [ "${ver:-0}" -ge 134 ] && [[ "$("$w" --help 2>/dev/null)" == *--table64-lowering* ]]; then
 			echo "$w"
 			return
 		fi
-		echo "warning: $w ($("$w" --version 2>/dev/null)) has no --table64-lowering; too old" >&2
+		echo "warning: $w ($("$w" --version 2>/dev/null)) is < 134 or has no --table64-lowering; too old" >&2
 	done
 }
 
@@ -546,6 +572,102 @@ refresh_index() {
 	"$root/guest/build.sh" index || echo "warning: distros.json in $distro_out not updated" >&2
 }
 
+# Native wasm64 unikernel base kit: lean Linux arch/wasm kernel built with
+# CONFIG_KW_UNIKERNEL=y and no kwemu, exported as a fast relink kit
+# ($KW_BUILD/unikernel/kernel/{vmlinux.a,vmlinux.lds,link-kit.json,...}), plus
+# the wasm64 musl libc sysroot ($KW_BUILD/unikernel/sysroot/).
+build_unikernel_base() {
+	local uk_out="${KW_UNIKERNEL_OUT:-$build/unikernel}"
+	local out="$uk_out/kernel-build"
+	local kit="$uk_out/kernel"
+	local stale=
+	[ -x "$toolchain/wasm-ld" ] && [ "$(cat "$toolchain/.llvm-patches" 2>/dev/null)" = "$(llvm_patches_sum)" ] ||
+		build_toolchain
+	prepare_kernel_tree
+	kernel_stamps
+	local make_cmd=(make -C "$ksrc" O="$out" ARCH=wasm
+		LLVM="$root/kernel/tools/fake-llvm/" REAL_LLVM="$toolchain/"
+		CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc KWEMU=)
+	mkdir -p "$out" "$kit"
+	[ -f "$out/.config" ] || stale=1
+	[ "$ksrc/arch/wasm/configs/kw_unikernel_defconfig" -nt "$out/.config" ] && stale=1
+	if [ -n "$stale" ]; then
+		"${make_cmd[@]}" kw_unikernel_defconfig
+		check_config "$out" kw_unikernel_defconfig || exit 1
+	fi
+	"${make_cmd[@]}" -j"$jobs" vmlinux
+	# Copy the self-contained relocatable kernel object (vmlinux.o, already
+	# pre-linked from vmlinux.a + lib/lib.a + arch/wasm/lib/lib.a) and linker
+	# script so `unkernel build` links any user app in ~1-2 seconds.
+	cp "$out/arch/wasm/kernel/vmlinux.lds" "$kit/vmlinux.lds"
+	# Ensure user application .tdata/.tbss and any extra .data.*/.bss.* sections
+	# land BEFORE _end so Linux's memblock never hands them out as free RAM pages.
+	python3 - "$kit/vmlinux.lds" << 'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+needle = " _end = .;"
+assert needle in s, "could not find _end in vmlinux.lds"
+extra = (
+    " . = ALIGN(16); .tdata : AT(ADDR(.tdata) - 0) { *(.tdata .tdata.*) }\n"
+    " . = ALIGN(16); .uk.data : AT(ADDR(.uk.data) - 0) { *(.data.*) *(.sdata .sdata.*) *(.PyRuntime) }\n"
+    " . = ALIGN(16); .tbss : AT(ADDR(.tbss) - 0) { *(.tbss .tbss.*) }\n"
+    " . = ALIGN(16); .uk.bss : AT(ADDR(.uk.bss) - 0) { *(.bss.*) }\n"
+    " . = ALIGN(4096);\n"
+    " _end = .;"
+)
+s = s.replace(needle, extra, 1)
+open(p, "w").write(s)
+PYEOF
+	cp "$out/vmlinux.o" "$kit/vmlinux.o"
+	cp "$out/init/version-timestamp.o" "$kit/version-timestamp.o"
+	local exp_entry=""
+	if [ -f "$out/.vmlinux.export.o" ]; then
+		cp "$out/.vmlinux.export.o" "$kit/vmlinux.export.o"
+		exp_entry='"vmlinux.export.o",'
+	fi
+	cat > "$kit/link-kit.json" << JSON
+{
+  "version": 1,
+  "lds": "vmlinux.lds",
+  "flags": [
+    "-no-gc-sections",
+    "--no-merge-data-segments",
+    "--no-entry",
+    "--import-memory",
+    "--max-memory=17179869184",
+    "--import-undefined",
+    "--export-table",
+    "--export=_start",
+    "--export=ret_from_fork",
+    "--export=kw_resume",
+    "--export=wasm_host_irqs",
+    "--export=linux_banner",
+    "--export=_end",
+    "--export=kw_prof",
+    "--export-if-defined=kw_secondary_entry",
+    "--export-if-defined=kw_secondary_resume",
+    "--export-if-defined=__wasm_init_memory_flag",
+    "--export-if-defined=kw_abi_version"
+  ],
+  "inputs": [
+    "vmlinux.o",
+    ${exp_entry}
+    "version-timestamp.o"
+  ]
+}
+JSON
+	echo "unikernel kernel kit ready: $kit (vmlinux $(du -h "$out/vmlinux" | cut -f1))"
+	# Install Linux UAPI headers (linux/*, asm/*, asm-generic/*) into the sysroot
+	# before musl headers so musl's POSIX headers remain authoritative.
+	mkdir -p "$uk_out/sysroot/include"
+	"${make_cmd[@]}" headers_install INSTALL_HDR_PATH="$uk_out/uapi-headers" >/dev/null
+	cp -a "$uk_out/uapi-headers/include/." "$uk_out/sysroot/include/"
+	echo "unikernel Linux UAPI headers installed: $uk_out/sysroot/include/linux"
+	CLANG="$toolchain/clang" LLVM_AR="$toolchain/llvm-ar" LLVM_RANLIB="$toolchain/llvm-ranlib" \
+		KW_UNIKERNEL_OUT="$uk_out" "$root/unikernel/musl/build-musl.sh"
+}
+
 case "$what" in
 patches) "$root/kernel/tools/export-patches.sh" "$ksrc" "$LINUX_BASE..HEAD" "$root/kernel/patches/linux" ;;
 toolchain) build_toolchain ;;
@@ -561,6 +683,13 @@ lower)
 datadisk) build_datadisk; refresh_bundle ;;
 base) "$root/guest/build.sh" base; bundle_base; refresh_index ;;
 distro) shift; "$root/guest/build.sh" distro "$@" ;;   # <name>.{erofs,ext4,id}, distros.json
+unikernel-base) build_unikernel_base ;;
+fs-hardened)
+	KW_DEFCONFIG="${KW_DEFCONFIG:-kw_fs_hardened_defconfig}"
+	KWEMU_JIT="${KWEMU_JIT:-0}"
+	kout="${KOUT:-$build/kernel-fs-hardened}"
+	build_kernel up
+	;;
 stats)
 	KWEMU_STATS=1
 	kout="${KOUT:-$build/kernel-stats}"
@@ -578,5 +707,5 @@ all)
 	bundle_base
 	"$root/guest/build.sh" distro   # every distro, then distros.json
 	;;
-*) echo "usage: $0 [toolchain|binaryen|kernel|smp|dax|lower|datadisk|base|distro|stats|patches|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [toolchain|binaryen|kernel|smp|dax|lower|datadisk|base|distro|unikernel-base|fs-hardened|stats|patches|all]" >&2; exit 2 ;;
 esac

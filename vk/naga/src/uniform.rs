@@ -60,6 +60,8 @@ const SC_STORAGE_BUFFER: u32 = 12;
 
 // A load of a whole array/struct expands to this many word loads at most.
 const MAX_WORDS: usize = 4096;
+const MAX_TYPE_DEPTH: u32 = 64;
+const MAX_ARRAY_LEN: u32 = 65536;
 
 fn name(out: &mut Vec<u32>, op: u32, ids: &[u32], s: &str) {
 	let mut b = s.as_bytes().to_vec();
@@ -100,10 +102,12 @@ struct Info {
 	row_major: HashSet<(u32, u32)>,
 	block: HashSet<u32>,
 	buffer_block: HashSet<u32>,
+	size_cache: HashMap<(u32, Option<(bool, u32)>), Option<u32>>,
+	fits_cache: HashMap<(u32, u32, Option<(bool, u32)>), Option<bool>>,
 }
 
-fn round16(n: u32) -> u32 {
-	(n + 15) & !15
+fn round16(n: u32) -> Option<u32> {
+	n.checked_add(15).map(|x| x & !15)
 }
 
 impl Info {
@@ -118,97 +122,246 @@ impl Info {
 	}
 
 	// Bytes the type covers in its Vulkan layout (None: not 32-bit data).
-	fn size(&self, t: u32, mat: Option<(bool, u32)>) -> Option<u32> {
-		match self.ty.get(&t)? {
+	fn size(&mut self, t: u32, mat: Option<(bool, u32)>, depth: u32) -> Result<Option<u32>, String> {
+		if depth > MAX_TYPE_DEPTH {
+			return Err("SPIR-V: uniform type nesting depth exceeds limit".into());
+		}
+		if let Some(&cached) = self.size_cache.get(&(t, mat)) {
+			return Ok(cached);
+		}
+		let ty = match self.ty.get(&t).cloned() {
+			Some(ty) => ty,
+			None => {
+				self.size_cache.insert((t, mat), None);
+				return Ok(None);
+			}
+		};
+		let res = match ty {
 			Ty::Int { width: 32, .. } | Ty::Float { width: 32 } => Some(4),
-			Ty::Vec(c, n) if self.scalar32(*c) => Some(4 * n),
-			Ty::Mat(col, n) => {
-				let (rm, ms) = mat?;
-				let Some(Ty::Vec(_, r)) = self.ty.get(col) else { return None };
-				Some(if rm { (r - 1) * ms + 4 * n } else { (n - 1) * ms + 4 * r })
-			}
-			Ty::Arr(el, len) => {
-				let n = *self.consts.get(len)?;
-				let s = *self.stride.get(&t)?;
-				Some(if n == 0 { 0 } else { (n - 1) * s + self.size(*el, mat)? })
-			}
-			Ty::Struct(ms) => {
-				let mut end = 0;
-				for (k, &m) in ms.iter().enumerate() {
-					let o = *self.off.get(&(t, k as u32))?;
-					end = end.max(o + self.size(m, self.mat_of(t, k as u32))?);
+			Ty::Vec(c, n) if self.scalar32(c) => {
+				if !(2..=4).contains(&n) {
+					return Err(format!("SPIR-V: invalid vector width {}", n));
 				}
-				Some(end)
+				4u32.checked_mul(n)
+			}
+			Ty::Mat(col, n) => {
+				if !(2..=4).contains(&n) {
+					return Err(format!("SPIR-V: invalid matrix column count {}", n));
+				}
+				match mat {
+					Some((rm, ms)) => match self.ty.get(&col) {
+						Some(&Ty::Vec(_, r)) => {
+							if !(2..=4).contains(&r) {
+								return Err(format!("SPIR-V: invalid vector width {}", r));
+							}
+							if rm {
+								(r - 1).checked_mul(ms).and_then(|x| x.checked_add(4 * n))
+							} else {
+								(n - 1).checked_mul(ms).and_then(|x| x.checked_add(4 * r))
+							}
+						}
+						_ => None,
+					},
+					None => None,
+				}
+			}
+			Ty::Arr(el, len) => match (self.consts.get(&len).copied(), self.stride.get(&t).copied()) {
+				(Some(n), Some(s)) => {
+					if n > MAX_ARRAY_LEN {
+						return Err(format!("SPIR-V: uniform array length {} exceeds limit", n));
+					}
+					if n == 0 {
+						Some(0)
+					} else {
+						match self.size(el, mat, depth + 1)? {
+							Some(es) => (n - 1).checked_mul(s).and_then(|x| x.checked_add(es)),
+							None => None,
+						}
+					}
+				}
+				_ => None,
+			},
+			Ty::Struct(ms) => {
+				let mut end = Some(0u32);
+				for (k, m) in ms.into_iter().enumerate() {
+					let Some(o) = self.off.get(&(t, k as u32)).copied() else {
+						end = None;
+						break;
+					};
+					let Some(msz) = self.size(m, self.mat_of(t, k as u32), depth + 1)? else {
+						end = None;
+						break;
+					};
+					let Some(m_end) = o.checked_add(msz) else {
+						end = None;
+						break;
+					};
+					end = end.map(|e| e.max(m_end));
+				}
+				end
 			}
 			_ => None,
-		}
+		};
+		self.size_cache.insert((t, mat), res);
+		Ok(res)
 	}
 
-	fn align(&self, t: u32) -> u32 {
+	fn align(&self, t: u32, depth: u32) -> u32 {
+		if depth > MAX_TYPE_DEPTH {
+			return 4;
+		}
 		match self.ty.get(&t) {
 			Some(Ty::Vec(_, 2)) => 8,
 			Some(Ty::Vec(..)) => 16,
-			Some(Ty::Mat(col, _)) => self.align(*col),
+			Some(Ty::Mat(col, _)) => self.align(*col, depth + 1),
 			Some(Ty::Arr(..)) | Some(Ty::Struct(_)) => 16,
 			_ => 4,
 		}
 	}
 
 	// WGSL's natural size of a non-struct type (the stride its arrays get).
-	fn natural(&self, t: u32) -> Option<u32> {
-		match self.ty.get(&t)? {
-			Ty::Int { width: 32, .. } | Ty::Float { width: 32 } => Some(4),
-			Ty::Vec(_, 3) => Some(16),
-			Ty::Vec(_, n) => Some(4 * n),
-			Ty::Mat(col, n) => Some(n * self.natural(*col)?),
-			Ty::Arr(_, len) => Some(self.consts.get(len)? * self.stride.get(&t)?),
-			_ => None,
+	fn natural(&self, t: u32, depth: u32) -> Result<Option<u32>, String> {
+		if depth > MAX_TYPE_DEPTH {
+			return Err("SPIR-V: uniform type nesting depth exceeds limit".into());
 		}
+		Ok(match self.ty.get(&t) {
+			Some(Ty::Int { width: 32, .. } | Ty::Float { width: 32 }) => Some(4),
+			Some(Ty::Vec(_, 3)) => Some(16),
+			Some(&Ty::Vec(_, n)) => {
+				if !(2..=4).contains(&n) {
+					return Err(format!("SPIR-V: invalid vector width {}", n));
+				}
+				4u32.checked_mul(n)
+			}
+			Some(&Ty::Mat(col, n)) => {
+				if !(2..=4).contains(&n) {
+					return Err(format!("SPIR-V: invalid matrix column count {}", n));
+				}
+				match self.natural(col, depth + 1)? {
+					Some(cs) => n.checked_mul(cs),
+					None => None,
+				}
+			}
+			Some(&Ty::Arr(_, len)) => match (self.consts.get(&len).copied(), self.stride.get(&t).copied()) {
+				(Some(n), Some(s)) => {
+					if n > MAX_ARRAY_LEN {
+						return Err(format!("SPIR-V: uniform array length {} exceeds limit", n));
+					}
+					n.checked_mul(s)
+				}
+				_ => None,
+			},
+			_ => None,
+		})
 	}
 
 	// Whether WGSL's uniform address space lays the type out at offset `o`
 	// as Vulkan does; None for types this pass cannot repack.
-	fn fits(&self, t: u32, o: u32, mat: Option<(bool, u32)>) -> Option<bool> {
-		Some(match self.ty.get(&t)? {
-			Ty::Int { width: 32, .. } | Ty::Float { width: 32 } => o % 4 == 0,
-			Ty::Vec(c, _) if self.scalar32(*c) => o % self.align(t) == 0,
-			Ty::Mat(col, _) => {
-				let (rm, ms) = mat?;
-				let Some(Ty::Vec(c, r)) = self.ty.get(col) else { return None };
-				if !self.scalar32(*c) {
-					return None;
-				}
-				let Some(Ty::Mat(_, n)) = self.ty.get(&t) else { return None };
-				// naga's spv-in loads a square row-major matrix transposed.
-				let nat = if *r == 2 { 8 } else { 16 };
-				(!rm || r == n) && ms == nat && o % self.align(t) == 0
+	fn fits(&mut self, t: u32, o: u32, mat: Option<(bool, u32)>, depth: u32) -> Result<Option<bool>, String> {
+		if depth > MAX_TYPE_DEPTH {
+			return Err("SPIR-V: uniform type nesting depth exceeds limit".into());
+		}
+		let key = (t, o % 16, mat);
+		if let Some(&cached) = self.fits_cache.get(&key) {
+			return Ok(cached);
+		}
+		let ty = match self.ty.get(&t).cloned() {
+			Some(ty) => ty,
+			None => {
+				self.fits_cache.insert(key, None);
+				return Ok(None);
 			}
-			Ty::Arr(el, _) => {
-				let s = *self.stride.get(&t)?;
-				let el_fits = self.fits(*el, 0, mat)?;
-				let stride_ok = if let Some(Ty::Struct(_)) = self.ty.get(el) { s >= round16(self.size(*el, None)?) } else { s == self.natural(*el)? };
-				el_fits && stride_ok && s % 16 == 0 && o % 16 == 0
+		};
+		let res = match ty {
+			Ty::Int { width: 32, .. } | Ty::Float { width: 32 } => Some(o % 4 == 0),
+			Ty::Vec(c, n) if self.scalar32(c) => {
+				if !(2..=4).contains(&n) {
+					return Err(format!("SPIR-V: invalid vector width {}", n));
+				}
+				Some(o % self.align(t, 0) == 0)
+			}
+			Ty::Mat(col, n) => {
+				if !(2..=4).contains(&n) {
+					return Err(format!("SPIR-V: invalid matrix column count {}", n));
+				}
+				match (mat, self.ty.get(&col).cloned()) {
+					(Some((rm, ms)), Some(Ty::Vec(c, r))) if self.scalar32(c) => {
+						if !(2..=4).contains(&r) {
+							return Err(format!("SPIR-V: invalid vector width {}", r));
+						}
+						// naga's spv-in loads a square row-major matrix transposed.
+						let nat = if r == 2 { 8 } else { 16 };
+						Some((!rm || r == n) && ms == nat && o % self.align(t, 0) == 0)
+					}
+					_ => None,
+				}
+			}
+			Ty::Arr(el, len) => {
+				if let Some(&n) = self.consts.get(&len) {
+					if n > MAX_ARRAY_LEN {
+						return Err(format!("SPIR-V: uniform array length {} exceeds limit", n));
+					}
+				}
+				match self.stride.get(&t).copied() {
+					Some(s) => match self.fits(el, 0, mat, depth + 1)? {
+						Some(el_fits) => {
+							let stride_ok = if matches!(self.ty.get(&el), Some(Ty::Struct(_))) {
+								match self.size(el, None, depth + 1)?.and_then(round16) {
+									Some(r16) => Some(s >= r16),
+									None => None,
+								}
+							} else {
+								self.natural(el, depth + 1)?.map(|nat| s == nat)
+							};
+							stride_ok.map(|ok| el_fits && ok && s % 16 == 0 && o % 16 == 0)
+						}
+						None => None,
+					},
+					None => None,
+				}
 			}
 			Ty::Struct(ms) => {
-				let mut order: Vec<(u32, u32, u32)> = Vec::new();
-				for (k, &m) in ms.iter().enumerate() {
-					order.push((*self.off.get(&(t, k as u32))?, k as u32, m));
-				}
-				order.sort();
-				let mut ok = o % 16 == 0;
-				for (j, &(mo, k, m)) in order.iter().enumerate() {
-					ok &= self.fits(m, mo, self.mat_of(t, k))?;
-					if let Some(Ty::Struct(_)) = self.ty.get(&m) {
-						// The next member starts past the struct's rounded size.
-						if let Some(&(next, _, _)) = order.get(j + 1) {
-							ok &= next >= mo + round16(self.size(m, None)?);
+				let mut order: Vec<(u32, u32, u32)> = Vec::with_capacity(ms.len());
+				let mut complete = true;
+				for (k, m) in ms.into_iter().enumerate() {
+					match self.off.get(&(t, k as u32)).copied() {
+						Some(mo) => order.push((mo, k as u32, m)),
+						None => {
+							complete = false;
+							break;
 						}
 					}
 				}
-				ok
+				if !complete {
+					None
+				} else {
+					order.sort();
+					let mut ok = Some(o % 16 == 0);
+					for (j, &(mo, k, m)) in order.iter().enumerate() {
+						let Some(m_fits) = self.fits(m, mo, self.mat_of(t, k), depth + 1)? else {
+							ok = None;
+							break;
+						};
+						let mut cur = ok.unwrap() && m_fits;
+						if matches!(self.ty.get(&m), Some(Ty::Struct(_))) {
+							// The next member starts past the struct's rounded size.
+							if let Some(&(next, _, _)) = order.get(j + 1) {
+								let Some(r16) = self.size(m, None, depth + 1)?.and_then(round16) else {
+									ok = None;
+									break;
+								};
+								cur &= mo.checked_add(r16).is_some_and(|end| next >= end);
+							}
+						}
+						ok = Some(cur);
+					}
+					ok
+				}
 			}
-			_ => return None,
-		})
+			_ => None,
+		};
+		self.fits_cache.insert(key, res);
+		Ok(res)
 	}
 }
 
@@ -271,7 +424,14 @@ impl Gen {
 
 	// The value of type `t` at p, built from word loads; `want` names the
 	// final result.
-	fn load(&mut self, out: &mut Vec<u32>, info: &Info, t: u32, p: &Ptr, want: Option<u32>) -> Option<u32> {
+	fn load(&mut self, out: &mut Vec<u32>, info: &Info, t: u32, p: &Ptr, want: Option<u32>, depth: u32) -> Option<u32> {
+		if depth > MAX_TYPE_DEPTH {
+			return None;
+		}
+		self.words += 1;
+		if self.words > MAX_WORDS {
+			return None;
+		}
 		let ty = info.ty.get(&t)?.clone();
 		let construct = |g: &mut Gen, out: &mut Vec<u32>, parts: Vec<u32>| {
 			let r = want.unwrap_or_else(|| g.id());
@@ -282,10 +442,6 @@ impl Gen {
 		};
 		match ty {
 			Ty::Int { width: 32, .. } | Ty::Float { width: 32 } => {
-				self.words += 1;
-				if self.words > MAX_WORDS {
-					return None;
-				}
 				let u = self.uint;
 				let (i0, i1) = match p.dyn_ {
 					None => (self.c(p.off / 16), self.c(p.off % 16 / 4)),
@@ -310,37 +466,56 @@ impl Gen {
 				Some(r)
 			}
 			Ty::Vec(c, n) => {
-				let mut parts = Vec::new();
+				if !(2..=4).contains(&n) {
+					return None;
+				}
+				let mut parts = Vec::with_capacity(n as usize);
 				for j in 0..n {
-					let q = Ptr { ty: c, off: p.off + j * p.vstride, ..p.clone() };
-					parts.push(self.load(out, info, c, &q, None)?);
+					let off = p.off.checked_add(j.checked_mul(p.vstride)?)?;
+					let q = Ptr { ty: c, off, ..p.clone() };
+					parts.push(self.load(out, info, c, &q, None, depth + 1)?);
 				}
 				Some(construct(self, out, parts))
 			}
 			Ty::Mat(col, n) => {
+				if !(2..=4).contains(&n) {
+					return None;
+				}
 				let (rm, ms) = p.mat?;
-				let mut parts = Vec::new();
+				let mut parts = Vec::with_capacity(n as usize);
 				for j in 0..n {
-					let q = if rm { Ptr { ty: col, off: p.off + 4 * j, vstride: ms, mat: None, ..p.clone() } } else { Ptr { ty: col, off: p.off + ms * j, vstride: 4, mat: None, ..p.clone() } };
-					parts.push(self.load(out, info, col, &q, None)?);
+					let q = if rm {
+						Ptr { ty: col, off: p.off.checked_add(4u32.checked_mul(j)?)?, vstride: ms, mat: None, ..p.clone() }
+					} else {
+						Ptr { ty: col, off: p.off.checked_add(ms.checked_mul(j)?)?, vstride: 4, mat: None, ..p.clone() }
+					};
+					parts.push(self.load(out, info, col, &q, None, depth + 1)?);
 				}
 				Some(construct(self, out, parts))
 			}
 			Ty::Arr(el, len) => {
 				let n = *info.consts.get(&len)?;
+				if n as usize > MAX_WORDS {
+					return None;
+				}
 				let s = *info.stride.get(&t)?;
-				let mut parts = Vec::new();
+				let mut parts = Vec::with_capacity(n as usize);
 				for i in 0..n {
-					let q = Ptr { ty: el, off: p.off + i * s, ..p.clone() };
-					parts.push(self.load(out, info, el, &q, None)?);
+					let off = p.off.checked_add(i.checked_mul(s)?)?;
+					let q = Ptr { ty: el, off, ..p.clone() };
+					parts.push(self.load(out, info, el, &q, None, depth + 1)?);
 				}
 				Some(construct(self, out, parts))
 			}
 			Ty::Struct(ms) => {
-				let mut parts = Vec::new();
+				if ms.len() > MAX_WORDS {
+					return None;
+				}
+				let mut parts = Vec::with_capacity(ms.len());
 				for (k, &m) in ms.iter().enumerate() {
-					let q = Ptr { ty: m, off: p.off + info.off.get(&(t, k as u32))?, vstride: 4, mat: info.mat_of(t, k as u32), ..p.clone() };
-					parts.push(self.load(out, info, m, &q, None)?);
+					let off = p.off.checked_add(*info.off.get(&(t, k as u32))?)?;
+					let q = Ptr { ty: m, off, vstride: 4, mat: info.mat_of(t, k as u32), ..p.clone() };
+					parts.push(self.load(out, info, m, &q, None, depth + 1)?);
 				}
 				Some(construct(self, out, parts))
 			}
@@ -349,11 +524,14 @@ impl Gen {
 	}
 }
 
-pub fn repack_uniform_blocks(words: Vec<u32>) -> Vec<u32> {
-	repack(&words).unwrap_or(words)
+pub fn repack_uniform_blocks(words: Vec<u32>) -> Result<Vec<u32>, String> {
+	match repack(&words)? {
+		Some(v) => Ok(v),
+		None => Ok(words),
+	}
 }
 
-fn repack(words: &[u32]) -> Option<Vec<u32>> {
+fn repack(words: &[u32]) -> Result<Option<Vec<u32>>, String> {
 	let mut info = Info::default();
 	let mut i = 5;
 	let mut vars: Vec<(u32, u32, u32)> = Vec::new(); // (var, sc, block struct)
@@ -438,38 +616,43 @@ fn repack(words: &[u32]) -> Option<Vec<u32>> {
 		if !matches!(info.ty.get(&st), Some(Ty::Struct(_))) || !info.block.contains(&st) || info.buffer_block.contains(&st) {
 			continue;
 		}
-		if info.fits(st, 0, None) != Some(false) {
+		if info.fits(st, 0, None, 0)? != Some(false) {
 			continue;
 		}
-		let Some(size) = info.size(st, None) else { continue };
-		targets.insert(v, (sc, st, (size + 15) / 16));
+		let Some(size) = info.size(st, None, 0)? else { continue };
+		targets.insert(v, (sc, st, size.div_ceil(16)));
 	}
 	if targets.is_empty() {
-		return None;
+		return Ok(None);
 	}
 	// The old block types stay declared, and naga's spv-in refuses some
 	// matrix layouts even unused (a non-square row-major matrix): their
 	// matrix decorations go, unless a buffer that keeps its type shares
 	// the struct.
-	fn reach(info: &Info, t: u32, set: &mut HashSet<u32>) {
+	fn reach(info: &Info, t: u32, set: &mut HashSet<u32>, depth: u32) -> Result<(), String> {
+		if depth > MAX_TYPE_DEPTH {
+			return Err("SPIR-V: uniform type nesting depth exceeds limit".into());
+		}
+		if !set.insert(t) {
+			return Ok(());
+		}
 		match info.ty.get(&t) {
 			Some(Ty::Struct(ms)) => {
-				if set.insert(t) {
-					for &m in ms {
-						reach(info, m, set);
-					}
+				for &m in ms {
+					reach(info, m, set, depth + 1)?;
 				}
 			}
-			Some(Ty::Arr(el, _)) => reach(info, *el, set),
+			Some(Ty::Arr(el, _)) => reach(info, *el, set, depth + 1)?,
 			_ => {}
 		}
+		Ok(())
 	}
 	let (mut gone, mut kept) = (HashSet::default(), HashSet::default());
 	for &(v, _, st) in &vars {
-		reach(&info, st, if targets.contains_key(&v) { &mut gone } else { &mut kept });
+		reach(&info, st, if targets.contains_key(&v) { &mut gone } else { &mut kept }, 0)?;
 	}
 	for t in &buffers {
-		reach(&info, *t, &mut kept);
+		reach(&info, *t, &mut kept, 0)?;
 	}
 	let drop_mat: HashSet<u32> = gone.difference(&kept).copied().collect();
 
@@ -522,20 +705,24 @@ fn repack(words: &[u32]) -> Option<Vec<u32>> {
 			OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if a.len() >= 3 && ptrs.contains_key(&a[2]) => {
 				let mut p = ptrs[&a[2]].clone();
 				for &idx in &a[3..] {
-					match info.ty.get(&p.ty)?.clone() {
+					let Some(cur_ty) = info.ty.get(&p.ty).cloned() else { return Ok(None) };
+					match cur_ty {
 						Ty::Struct(ms) => {
-							let k = *info.consts.get(&idx)?;
-							p.off += *info.off.get(&(p.ty, k))?;
+							let Some(&k) = info.consts.get(&idx) else { return Ok(None) };
+							let Some(&mo) = info.off.get(&(p.ty, k)) else { return Ok(None) };
+							let Some(next_off) = p.off.checked_add(mo) else { return Ok(None) };
+							p.off = next_off;
 							p.mat = info.mat_of(p.ty, k).or(p.mat);
-							p.ty = *ms.get(k as usize)?;
+							let Some(&mt) = ms.get(k as usize) else { return Ok(None) };
+							p.ty = mt;
 						}
 						Ty::Arr(el, _) => {
-							let s = *info.stride.get(&p.ty)?;
+							let Some(&s) = info.stride.get(&p.ty) else { return Ok(None) };
 							g.index(&mut out, &info, &mut p, idx, s);
 							p.ty = el;
 						}
 						Ty::Mat(col, _) => {
-							let (rm, ms) = p.mat?;
+							let Some((rm, ms)) = p.mat else { return Ok(None) };
 							if rm {
 								g.index(&mut out, &info, &mut p, idx, 4);
 								p.vstride = ms;
@@ -551,7 +738,7 @@ fn repack(words: &[u32]) -> Option<Vec<u32>> {
 							g.index(&mut out, &info, &mut p, idx, s);
 							p.ty = c;
 						}
-						_ => return None,
+						_ => return Ok(None),
 					}
 				}
 				ptrs.insert(a[1], p);
@@ -559,18 +746,20 @@ fn repack(words: &[u32]) -> Option<Vec<u32>> {
 			OP_LOAD if a.len() >= 3 && ptrs.contains_key(&a[2]) => {
 				let p = ptrs[&a[2]].clone();
 				g.words = 0;
-				g.load(&mut out, &info, a[0], &p, Some(a[1]))?;
+				if g.load(&mut out, &info, a[0], &p, Some(a[1]), 0).is_none() {
+					return Ok(None);
+				}
 			}
 			_ => {
 				// Any other use of a repacked pointer: leave the module alone.
 				if in_fn && a.iter().any(|w| ptrs.contains_key(w)) {
-					return None;
+					return Ok(None);
 				}
 				inst(&mut out, o, a);
 			}
 		}
 	}
-	let (dec_at, var_at) = (dec_at?, var_at?);
+	let (Some(dec_at), Some(var_at)) = (dec_at, var_at) else { return Ok(None) };
 	let mut decl = Vec::new();
 	inst(&mut decl, OP_TYPE_INT, &[g.uint, 32, 0]);
 	let lens: Vec<u32> = tv.iter().map(|v| g.c(targets[v].2)).collect();
@@ -602,5 +791,5 @@ fn repack(words: &[u32]) -> Option<Vec<u32>> {
 	out.splice(var_at..var_at, decl);
 	out.splice(dec_at..dec_at, decs);
 	out[3] = g.bound;
-	Some(out)
+	Ok(Some(out))
 }

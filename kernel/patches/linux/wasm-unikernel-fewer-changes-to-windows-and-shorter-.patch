@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sat, 26 Dec 2026 22:02:04 +0200
+Subject: [PATCH] wasm: unikernel: fewer changes to windows, and shorter ones
+
+Each change to a window is a system call that has the host's lock of all
+windows, and one that takes a page away interrupts all of its CPUs too.
+Most of the 150,000 in a build with 16 compilers were not needed:
+
+- Fault-around told the host of each page of a file by itself, where most
+  are side by side in the RAM. filemap_map_pages() is a section of the lazy
+  MMU mode now, at whose end the host is told of all of them.
+- After a fork(), each page of the parent had a fault of its own at the first
+  write, to find that the child had let go of it. The first one in a folio
+  does it for the whole folio now.
+- A copy on write took the page away first, and then put the copy there. The
+  host does that in one step.
+
+flush_tlb_*() are the same for kernels with one CPU and with more now.
+---
+ arch/wasm/Kconfig                 |   1 +
+ arch/wasm/include/asm/pgtable.h   |   9 ++
+ arch/wasm/include/asm/processor.h |  12 +++
+ arch/wasm/include/asm/unikernel.h |   2 +-
+ arch/wasm/kernel/uk_mmu.c         |  34 +++++++-
+ arch/wasm/mm/tlb.c                | 137 ++++++++++++------------------
+ mm/filemap.c                      |   3 +
+ mm/memory.c                       |  57 ++++++++++++-
+ 8 files changed, 170 insertions(+), 85 deletions(-)
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -45,6 +45,7 @@ config WASM
+ 	select HAVE_PAGE_SIZE_16KB if KW_UNIKERNEL
+ 	# For folios smaller than a PMD. No entry of a PMD is ever a page itself.
+ 	select HAVE_ARCH_TRANSPARENT_HUGEPAGE if KW_UNIKERNEL
++	select ARCH_HAS_LAZY_MMU_MODE if KW_UNIKERNEL
+ 	select ARCH_ENABLE_MEMORY_HOTPLUG
+ 	select VMALLOC_FLAT
+ 	select CMA
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -532,9 +532,18 @@ bool uk_mm_in_window(struct mm_struct *mm);
+ #define mm_forbids_zeropage uk_mm_in_window
+ unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders);
+ #define arch_anon_orders uk_anon_orders
++#define arch_reuses_folios uk_mm_in_window
++pte_t uk_ptep_clear_flush_for_copy(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
++#define ptep_clear_flush_for_copy uk_ptep_clear_flush_for_copy
+ #define UK_MMU_BRK_STEP		SZ_1M
+ #define arch_brk_align(mm, brk)	\
+ 	(uk_mm_in_window(mm) ? ALIGN(brk, UK_MMU_BRK_STEP) : PAGE_ALIGN(brk))
++
++/* In a section of the lazy MMU mode, the host is told of new entries side by side at once. */
++void uk_mmu_end_batch(void);
++static inline void arch_enter_lazy_mmu_mode(void) { }
++static inline void arch_flush_lazy_mmu_mode(void) { uk_mmu_end_batch(); }
++static inline void arch_leave_lazy_mmu_mode(void) { uk_mmu_end_batch(); }
+ #endif
+ 
+ /* --- swap entries (riscv layout) --------------------------------------- */
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -4,6 +4,7 @@
+ #define _ASM_WASM_PROCESSOR_H
+ 
+ #include <linux/const.h>
++#include <asm/page.h>
+ 
+ /* Calling C code requires the stack to be 16-byte alignment (LLVM mandated). */
+ #define STACK_ALIGN 16
+@@ -65,6 +66,16 @@ extern unsigned int kw_cpu_gen[];
+ void kw_stack_host_replaced(unsigned int cpu);
+ #endif
+ 
++#ifdef CONFIG_KW_UNIKERNEL
++/* Entries side by side in a page table of @mm, from that of @addr on. */
++struct uk_mmu_batch {
++	struct mm_struct *mm;
++	unsigned long addr;
++	pte_t *ptep;
++	unsigned int nr;	/* 0: none */
++};
++#endif
++
+ struct thread_struct {
+ 	int (*fn)(void *);	/* kernel thread entry (until first run) */
+ 	void *fn_arg;
+@@ -87,6 +98,7 @@ struct thread_struct {
+ 	size_t uk_stack_size;
+ 	int __user *uk_clear_child_tid;
+ 	int uk_fork_cpu;	/* the CPU slot it holds (kw_uk_cpu_hold()), or 0 */
++	struct uk_mmu_batch uk_batch; /* new entries that the host is yet to be told of */
+ #endif
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -181,7 +181,7 @@ long __uk_kstack_fork_stack(void);
+ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write);
+ bool kw_mmu_walk(unsigned long addr, bool write, pte_t *pte);
+ int kw_mmu_fault(unsigned long addr, bool write);
+-void uk_mmu_map_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsigned int nr);
++void uk_mmu_new_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsigned int nr);
+ void uk_mmu_remap(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
+ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start,
+ 			unsigned long end);
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -104,7 +104,8 @@ static unsigned int uk_mmu_access(pte_t pte)
+  * Nothing is to do for one that allows no access: whoever takes access away
+  * changes the entry first and flushes then, so nothing stale is left.
+  */
+-void uk_mmu_map_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsigned int nr)
++static void uk_mmu_map_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep,
++			    unsigned int nr)
+ {
+ 	unsigned int i, n;
+ 
+@@ -131,6 +132,37 @@ void uk_mmu_map_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsi
+ 	}
+ }
+ 
++void uk_mmu_end_batch(void)
++{
++	struct uk_mmu_batch *batch = &current->thread.uk_batch;
++	unsigned int nr = batch->nr;
++
++	batch->nr = 0;
++	if (nr)
++		uk_mmu_map_ptes(batch->mm, batch->addr, batch->ptep, nr);
++}
++
++/*
++ * The @nr entries at @ptep, whose lock is held, are new. In a section of the
++ * lazy MMU mode, which ends before the lock is given up, they wait for those
++ * next to them: the host is told of what the entries say then.
++ */
++void uk_mmu_new_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsigned int nr)
++{
++	struct uk_mmu_batch *batch = &current->thread.uk_batch;
++
++	if (!is_lazy_mmu_mode_active()) {
++		uk_mmu_map_ptes(mm, addr, ptep, nr);
++		return;
++	}
++	if (batch->nr && ptep == batch->ptep + batch->nr) {
++		batch->nr += nr;
++		return;
++	}
++	uk_mmu_end_batch();
++	*batch = (struct uk_mmu_batch){ .mm = mm, .addr = addr, .ptep = ptep, .nr = nr };
++}
++
+ /*
+  * A fault of a program in a window at an entry, whose lock is held, that
+  * allowed the access already: the window had lost the page, to the flush of a
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -332,7 +332,6 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
+ #endif
+ }
+ 
+-#ifdef CONFIG_SMP
+ struct kw_flush {
+ 	struct mm_struct *mm;	/* NULL: every mm */
+ 	unsigned long start, end;	/* end 0: the whole mm */
+@@ -350,6 +349,7 @@ static void kw_flush_local(void *info)
+ 		kw_flush_tlb_all(wasm_kw_cpu);
+ }
+ 
++#ifdef CONFIG_SMP
+ /*
+  * Whether @cpu may flush later instead of answering a flush now: it is in
+  * lazy TLB mode (above; kw_yield_to_host() too), or its kwemu is inside a
+@@ -414,76 +414,6 @@ static void kw_flush_cpus(const struct cpumask *mask, struct kw_flush *f)
+ 	put_cpu();
+ }
+ 
+-/* Flush here and on every other CPU that has @mm loaded. */
+-static void kw_flush_mm(struct mm_struct *mm, unsigned long start,
+-			unsigned long end)
+-{
+-	struct kw_flush f = { .mm = mm, .start = start, .end = end };
+-
+-	kw_flush_cpus(mm_cpumask(mm), &f);
+-}
+-
+-/*
+- * Every CPU. One in lazy TLB mode need not answer either: it flushes when
+- * it takes its mm again, and another mm drops everything (kw_set_pgd()).
+- */
+-void flush_tlb_all(void)
+-{
+-	struct kw_flush f = { };
+-
+-	kw_flush_cpus(NULL, &f);
+-}
+-
+-void flush_tlb_mm(struct mm_struct *mm)
+-{
+-#ifdef CONFIG_KW_UNIKERNEL
+-	if (mm->context.program && mm->context.program->mmu)
+-		uk_mmu_flush_range(mm, 0, 0);
+-#endif
+-	kw_flush_mm(mm, 0, 0);
+-}
+-
+-void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+-{
+-#ifdef CONFIG_KW_UNIKERNEL
+-	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
+-		uk_mmu_flush_range(vma->vm_mm, addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
+-#endif
+-	kw_flush_mm(vma->vm_mm, addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
+-}
+-
+-void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+-		     unsigned long end)
+-{
+-#ifdef CONFIG_KW_UNIKERNEL
+-	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
+-		uk_mmu_flush_range(vma->vm_mm, start, end);
+-#endif
+-	kw_flush_mm(vma->vm_mm, start, end);
+-}
+-
+-/*
+- * A PTE that became present, writable, young or dirty with the same page
+- * (the cases that end here, and the spurious-fault flush) needs no other
+- * CPU's flush: kwemu caches only translations that allowed the access
+- * when they were filled, never a non-present or narrower entry that would
+- * hide the new one (separate read and write TLBs; a miss walks the table),
+- * so another CPU at worst walks again. Every change that removes access or
+- * moves the page flushes first (ptep_clear_flush(), flush_tlb_*()). The
+- * local flush only mirrors riscv's update_mmu_cache_range().
+- */
+-void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
+-			    unsigned long addr, pte_t *ptep, unsigned int nr)
+-{
+-#ifdef CONFIG_KW_UNIKERNEL
+-	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
+-		uk_mmu_map_ptes(vma->vm_mm, addr, ptep, nr);
+-#endif
+-	if (vma->vm_mm == kw_loaded_mm)
+-		kw_flush_tlb_range(wasm_kw_cpu, addr,
+-				   addr + (unsigned long)nr * PAGE_SIZE);
+-}
+-
+ void kw_flush_tlb_fix_spurious_fault(struct vm_area_struct *vma,
+ 				     unsigned long addr)
+ {
+@@ -515,9 +445,30 @@ int ptep_set_access_flags(struct vm_area_struct *vma, unsigned long address,
+ 	return 1;
+ }
+ #else
++static void kw_flush_cpus(const struct cpumask *mask, struct kw_flush *f)
++{
++	kw_flush_local(f);	/* there is no other CPU */
++}
++#endif
++
++/* Flush here and on every other CPU that has @mm loaded. */
++static void kw_flush_mm(struct mm_struct *mm, unsigned long start,
++			unsigned long end)
++{
++	struct kw_flush f = { .mm = mm, .start = start, .end = end };
++
++	kw_flush_cpus(mm_cpumask(mm), &f);
++}
++
++/*
++ * Every CPU. One in lazy TLB mode need not answer either: it flushes when
++ * it takes its mm again, and another mm drops everything (kw_set_pgd()).
++ */
+ void flush_tlb_all(void)
+ {
+-	kw_flush_tlb_all(wasm_kw_cpu);
++	struct kw_flush f = { };
++
++	kw_flush_cpus(NULL, &f);
+ }
+ 
+ void flush_tlb_mm(struct mm_struct *mm)
+@@ -526,8 +477,7 @@ void flush_tlb_mm(struct mm_struct *mm)
+ 	if (mm->context.program && mm->context.program->mmu)
+ 		uk_mmu_flush_range(mm, 0, 0);
+ #endif
+-	if (mm == kw_loaded_mm)
+-		kw_flush_tlb_all(wasm_kw_cpu);
++	kw_flush_mm(mm, 0, 0);
+ }
+ 
+ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+@@ -536,9 +486,7 @@ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+ 	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
+ 		uk_mmu_flush_range(vma->vm_mm, addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
+ #endif
+-	if (vma->vm_mm == kw_loaded_mm)
+-		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
+-				   (addr & PAGE_MASK) + PAGE_SIZE);
++	kw_flush_mm(vma->vm_mm, addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
+ }
+ 
+ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+@@ -548,22 +496,49 @@ void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+ 	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
+ 		uk_mmu_flush_range(vma->vm_mm, start, end);
+ #endif
+-	if (vma->vm_mm == kw_loaded_mm)
+-		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++	kw_flush_mm(vma->vm_mm, start, end);
+ }
+ 
++#ifdef CONFIG_KW_UNIKERNEL
++/*
++ * For wp_page_copy(), which sets the entry for the copy next: the host puts
++ * that in the page's place in one step, until when the program's other threads
++ * read the page. Only the kernel's own accesses to it are to be waited for.
++ */
++pte_t uk_ptep_clear_flush_for_copy(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep)
++{
++	pte_t pte;
++
++	if (!uk_mm_in_window(vma->vm_mm))
++		return ptep_clear_flush(vma, addr, ptep);
++	addr &= PAGE_MASK;
++	pte = ptep_get_and_clear(vma->vm_mm, addr, ptep);
++	kw_flush_mm(vma->vm_mm, addr, addr + PAGE_SIZE);
++	return pte;
++}
++#endif
++
++/*
++ * A PTE that became present, writable, young or dirty with the same page
++ * (the cases that end here, and the spurious-fault flush) needs no other
++ * CPU's flush: kwemu caches only translations that allowed the access
++ * when they were filled, never a non-present or narrower entry that would
++ * hide the new one (separate read and write TLBs; a miss walks the table),
++ * so another CPU at worst walks again. Every change that removes access or
++ * moves the page flushes first (ptep_clear_flush(), flush_tlb_*()). The
++ * local flush only mirrors riscv's update_mmu_cache_range().
++ */
+ void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
+ 			    unsigned long addr, pte_t *ptep, unsigned int nr)
+ {
+ #ifdef CONFIG_KW_UNIKERNEL
+ 	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
+-		uk_mmu_map_ptes(vma->vm_mm, addr, ptep, nr);
++		uk_mmu_new_ptes(vma->vm_mm, addr, ptep, nr);
+ #endif
+ 	if (vma->vm_mm == kw_loaded_mm)
+ 		kw_flush_tlb_range(wasm_kw_cpu, addr,
+ 				   addr + (unsigned long)nr * PAGE_SIZE);
+ }
+-#endif
+ 
+ /*
+  * The kernel wrote user code (copy_to_user_page(): ptrace's POKETEXT,
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -3972,6 +3972,8 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
+ 	}
+ 
+ 	folio_type = mm_counter_file(folio);
++	/* Folios next to each other are often so in memory too: map them at once. */
++	lazy_mmu_mode_enable();
+ 	do {
+ 		unsigned long end;
+ 		vm_fault_t map_ret;
+@@ -4026,6 +4028,7 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
+ 
+ 		folio_unlock(folio);
+ 	} while ((folio = next_uptodate_folio(&xas, mapping, end_pgoff)) != NULL);
++	lazy_mmu_mode_disable();
+ 	add_mm_counter(vma->vm_mm, folio_type, rss);
+ 	pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 	trace_mm_filemap_map_pages(mapping, start_pgoff, end_pgoff);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -4057,6 +4057,11 @@ vm_fault_t __vmf_anon_prepare(struct vm_fault *vmf)
+ 	return ret;
+ }
+ 
++#ifndef ptep_clear_flush_for_copy
++/* ptep_clear_flush() where the entry for the copy follows, under the same lock. */
++#define ptep_clear_flush_for_copy ptep_clear_flush
++#endif
++
+ /*
+  * Handle the case of a page which we actually need to copy to a new page,
+  * either due to COW or unsharing.
+@@ -4170,7 +4175,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 		 * that left a window where the new PTE could be loaded into
+ 		 * some TLBs while the old PTE remains in others.
+ 		 */
+-		ptep_clear_flush(vma, vmf->address, vmf->pte);
++		ptep_clear_flush_for_copy(vma, vmf->address, vmf->pte);
+ 		folio_add_new_anon_rmap(new_folio, vma, vmf->address, RMAP_EXCLUSIVE);
+ 		folio_add_lru_vma(new_folio, vma);
+ 		BUG_ON(unshare && pte_write(entry));
+@@ -4455,6 +4460,48 @@ static bool wp_can_reuse_anon_folio(struct folio *folio,
+ 	return true;
+ }
+ 
++#ifndef arch_reuses_folios
++/* Whether a fault of @mm costs so much that wp_folio_reuse() is worth it for pages that may not be written. */
++#define arch_reuses_folios(mm)	false
++#endif
++
++/*
++ * As wp_page_reuse(), but for all of a large @folio that is exclusive to the
++ * mm, as it is again after a fork() once the child has let go of it: each of
++ * its pages that is mapped here would have a fault of its own.
++ */
++static void wp_folio_reuse(struct vm_fault *vmf, struct folio *folio)
++	__releases(vmf->ptl)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	unsigned long before = folio_page_idx(folio, vmf->page) * PAGE_SIZE;
++	unsigned long table = vmf->address & PMD_MASK;
++	unsigned long low = max(table, vma->vm_start);
++	unsigned long high = min(table + PMD_SIZE, vma->vm_end);
++	unsigned long addr = vmf->address - min(before, vmf->address - low);
++	unsigned long end = min(vmf->address - before + folio_size(folio), high);
++	pte_t *ptep = vmf->pte - ((vmf->address - addr) >> PAGE_SHIFT);
++	unsigned long pfn = pte_pfn(vmf->orig_pte) - ((vmf->address - addr) >> PAGE_SHIFT);
++
++	flush_cache_range(vma, addr, end);
++	lazy_mmu_mode_enable();
++	for (; addr < end; addr += PAGE_SIZE, ptep++, pfn++) {
++		pte_t pte = ptep_get(ptep);
++
++		if (!pte_present(pte) || pte_protnone(pte) || pte_uffd(pte) ||
++		    pte_write(pte) || pte_pfn(pte) != pfn)
++			continue;
++		if (!PageAnonExclusive(pfn_to_page(pfn)))
++			SetPageAnonExclusive(pfn_to_page(pfn));
++		pte = maybe_mkwrite(pte_mkdirty(pte_mkyoung(pte)), vma);
++		if (ptep_set_access_flags(vma, addr, ptep, pte, 1))
++			update_mmu_cache_range(vmf, vma, addr, ptep, 1);
++	}
++	lazy_mmu_mode_disable();
++	pte_unmap_unlock(vmf->pte, vmf->ptl);
++	count_vm_event(PGREUSE);
++}
++
+ /*
+  * This routine handles present pages, when
+  * * users try to write to a shared page (FAULT_FLAG_WRITE)
+@@ -4549,13 +4596,19 @@ static vm_fault_t do_wp_page(struct vm_fault *vmf)
+ 	 */
+ 	if (folio && folio_test_anon(folio) &&
+ 	    (PageAnonExclusive(vmf->page) || wp_can_reuse_anon_folio(folio, vma))) {
++		/* Then all of the folio is, not only a page that was before. */
++		bool all = !PageAnonExclusive(vmf->page) && folio_test_large(folio);
++
+ 		if (!PageAnonExclusive(vmf->page))
+ 			SetPageAnonExclusive(vmf->page);
+ 		if (unlikely(unshare)) {
+ 			pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 			return 0;
+ 		}
+-		wp_page_reuse(vmf, folio);
++		if (all && arch_reuses_folios(vma->vm_mm))
++			wp_folio_reuse(vmf, folio);
++		else
++			wp_page_reuse(vmf, folio);
+ 		return 0;
+ 	}
+ 	/*

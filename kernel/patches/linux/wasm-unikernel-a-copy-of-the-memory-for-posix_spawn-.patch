@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 19:38:32 +0000
+Subject: [PATCH] wasm: unikernel: a copy of the memory for posix_spawn()'s
+ child
+
+Where a process of the program linked into the kernel is a host process,
+its memory is that host process's. A child of clone(CLONE_VM), as musl's
+posix_spawn() and vfork_call() make, was in the same one, so when it called
+execve() the new program took the place of its parent's. Make it with a
+fork(), and call the function there: neither caller looks at what the child
+wrote to memory.
+---
+ arch/wasm/kernel/unikernel.c | 46 ++++++++++++++++++++++++++++++++----
+ kernel/fork.c                | 22 +++++++++--------
+ 2 files changed, 54 insertions(+), 14 deletions(-)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -70,7 +70,7 @@
+ extern void * const sys_call_table[];
+ extern char __uk_cow_start[] __weak;
+ extern struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu);
+-extern void kw_uk_fork_wake(struct task_struct *p);
++extern void kw_uk_fork_wake(struct task_struct *p, bool vfork);
+ extern pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
+ 				int *parent_tid, int *child_tid);
+ extern void schedule_tail(struct task_struct *prev);
+@@ -2195,6 +2195,39 @@ static long uk_clone_kstack(void *arg)
+ 	return uk_clone(c->fn, c->stack, c->flags, c->arg, c->ptid, c->tls, c->ctid);
+ }
+ 
++static long uk_sys_fork(unsigned long clone_flags);
++extern long kw_sys_exit_group(long code);
++
++struct uk_vfork_call {
++	int (*fn)(void *);
++	void *arg;
++};
++
++static long uk_vfork_child(void *p)
++{
++	const struct uk_vfork_call *call = p;
++
++	return kw_sys_exit_group(call->fn(call->arg));
++}
++
++/*
++ * The child of posix_spawn() and vfork_call(), which is to share the memory of
++ * its waiting parent until it execs. Where that memory is a host process's,
++ * the new program would take the place of the parent's, so the child gets a
++ * copy instead. (What uk_sys_fork() says of `current` goes for this too.)
++ */
++static noinline long uk_vfork_copy(int (*fn)(void *), void *stack, void *arg)
++{
++	long pid = uk_sys_fork(CLONE_VFORK | SIGCHLD);
++
++	if (pid == 0) {
++		struct uk_vfork_call call = { fn, arg };
++
++		kw_uk_call_on_stack(uk_vfork_child, &call, (unsigned long)stack & ~15UL);
++	}
++	return pid;
++}
++
+ /*
+  * On the kernel's stack: this sleeps, for a vfork() child too, and meanwhile
+  * the program's own may hold the contents of another's (uk_fork.c).
+@@ -2202,9 +2235,14 @@ static long uk_clone_kstack(void *arg)
+ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 		 int *ptid, void *tls, int *ctid)
+ {
+-	unsigned long saved_in_user = current->thread.uk_in_user;
++	unsigned long saved_in_user;
+ 	long ret;
+ 
++	if (__uk_cow_start && fn && stack && !uk_current_program() &&
++	    flags == (CLONE_VM | CLONE_VFORK | SIGCHLD))
++		return uk_vfork_copy(fn, stack, arg);
++
++	saved_in_user = current->thread.uk_in_user;
+ 	current->thread.uk_in_user = 0;
+ 	if (uk_on_kstack(kw_uk_stack_pointer())) {
+ 		ret = uk_clone(fn, stack, flags, arg, ptid, tls, ctid);
+@@ -2295,7 +2333,7 @@ static void uk_fork_undo(struct task_struct *child)
+ 	/* A signal would end the wait before the child has ended. */
+ 	sigfillset(&all);
+ 	sigprocmask(SIG_SETMASK, &all, &blocked);
+-	kw_uk_fork_wake(child);
++	kw_uk_fork_wake(child, false);
+ 	kernel_wait4(pid, NULL, __WALL, NULL);
+ 	sigprocmask(SIG_SETMASK, &blocked, NULL);
+ }
+@@ -2332,7 +2370,7 @@ static long uk_fork_parent_finish_kstack(void *arg)
+ 	}
+ 	/* It may end, and be gone, as soon as it runs. */
+ 	pid = task_pid_vnr(st->child);
+-	kw_uk_fork_wake(st->child);
++	kw_uk_fork_wake(st->child, st->clone_flags & CLONE_VFORK);
+ 	return pid;
+ }
+ 
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -3448,15 +3448,24 @@ struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu
+ 	return p;
+ }
+ 
+-void kw_uk_fork_wake(struct task_struct *p)
++/* If @vfork, return when @p has ended, or has done an exec. */
++void kw_uk_fork_wake(struct task_struct *p, bool vfork)
+ {
++	struct completion done;
++
++	if (vfork) {
++		p->vfork_done = &done;
++		init_completion(&done);
++		get_task_struct(p);
++	}
+ 	wake_up_new_task(p);
++	if (vfork)
++		wait_for_vfork_done(p, &done);
+ }
+ 
+ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
+ 			 int *parent_tid, int *child_tid)
+ {
+-	struct completion vfork;
+ 	struct task_struct *p;
+ 	pid_t nr;
+ 
+@@ -3495,14 +3504,7 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
+ 		else
+ 			smp_store_release(child_tid, nr);
+ 	}
+-	if (args->flags & CLONE_VFORK) {
+-		p->vfork_done = &vfork;
+-		init_completion(&vfork);
+-		get_task_struct(p);
+-	}
+-	wake_up_new_task(p);
+-	if (args->flags & CLONE_VFORK)
+-		wait_for_vfork_done(p, &vfork);
++	kw_uk_fork_wake(p, args->flags & CLONE_VFORK);
+ 	return nr;
+ }
+ #endif

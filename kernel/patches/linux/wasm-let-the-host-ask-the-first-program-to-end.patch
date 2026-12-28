@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 16:42:35 +0200
+Subject: [PATCH] wasm: let the host ask the first program to end
+
+A machine has a power button, and a container's runtime sends SIGTERM. The
+host of a unikernel had only its own end, with whatever the file systems
+had not written yet.
+
+PID 1 does not get a SIGTERM that it has no handler for, and before it is
+there nobody does. So a request that comes while the machine boots waits
+until the first program says that it is ready (kw_uk_power_ready()).
+---
+ arch/wasm/include/asm/irq.h       |  6 ++++++
+ arch/wasm/include/asm/unikernel.h |  1 +
+ arch/wasm/kernel/irq.c            | 23 +++++++++++++++++++++++
+ arch/wasm/kernel/unikernel.c      |  8 ++++++++
+ 4 files changed, 38 insertions(+)
+
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+--- a/arch/wasm/include/asm/irq.h
++++ b/arch/wasm/include/asm/irq.h
+@@ -22,6 +22,7 @@
+ #define WASM_IRQ_BT			14	/* host: kwbt packets received, room to send, or a controller attached or detached */
+ #define WASM_IRQ_DAX			15	/* host: kwdax async completions or online resize */
+ #define WASM_IRQ_TCP			16	/* events of the host's connections, for this CPU or for any (net/ipv4/kwtcp.c) */
++#define WASM_IRQ_POWER			17	/* host: ask the first program to end, with SIGTERM */
+ 
+ /*
+  * SMP: inter-processor interrupts are bits of the target CPU's pending word
+@@ -47,6 +48,11 @@ struct pt_regs;
+ bool wasm_poll_irqs(struct pt_regs *regs);
+ /* Nanoseconds until the next timer expiry, -1 if none. */
+ long long wasm_timer_timeout(void);
++/*
++ * WASM_IRQ_POWER is for the first program from now on, and so is one that came
++ * before. Until then that has no handler for SIGTERM, and would never get it.
++ */
++void wasm_power_ready(void);
+ /*
+  * Whether @cpu, when it is idle, waits in the host for connections: not CPU 0
+  * while it has to wait for console input, unless there is no other.
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -161,6 +161,7 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ unsigned long kw_uk_tls_get(void);
+ void kw_uk_tls_set(unsigned long tp);
+ void kw_uk_poll(void);
++void kw_uk_power_ready(void);
+ void kw_uk_unmap_exit(void *base, unsigned long size);
+ int kw_unikernel_entry(int argc, char **argv, char **envp);
+ int kw_unikernel_exec(void);
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -15,6 +15,7 @@
+ #include <linux/hardirq.h>
+ #include <linux/interrupt.h>
+ #include <linux/sched.h>
++#include <linux/sched/signal.h>
+ #include <linux/atomic.h>
+ #include <linux/export.h>
+ #include <asm/irq.h>
+@@ -170,6 +171,23 @@ static u32 wasm_pending_irqs(void)
+ 	return pending;
+ }
+ 
++/* Only the program that is linked into the kernel says when it is ready. */
++static unsigned int power_ready = !IS_ENABLED(CONFIG_KW_UNIKERNEL);
++static unsigned int power_asked;
++
++static void tell_first_program(void)
++{
++	if (READ_ONCE(power_ready) && xchg(&power_asked, 0))
++		kill_cad_pid(SIGTERM, 1);
++}
++
++void wasm_power_ready(void)
++{
++	/* Whichever comes last of this and the interrupt sees the other. */
++	smp_store_mb(power_ready, 1);
++	tell_first_program();
++}
++
+ /* Caller did irqentry_enter*(): we are "in the interrupt" with irqs off. */
+ /* True if anything was pending. */
+ bool wasm_poll_irqs(struct pt_regs *regs)
+@@ -196,6 +214,11 @@ bool wasm_poll_irqs(struct pt_regs *regs)
+ 		kwtcp_interrupt();
+ 		pending &= ~BIT(WASM_IRQ_TCP);
+ 	}
++	if (pending & BIT(WASM_IRQ_POWER)) {
++		smp_store_mb(power_asked, 1);
++		tell_first_program();
++		pending &= ~BIT(WASM_IRQ_POWER);
++	}
+ 	for (irq = 0; pending; irq++, pending >>= 1)
+ 		if (pending & 1)
+ 			generic_handle_irq(irq);
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -1584,6 +1584,14 @@ void kw_uk_poll(void)
+ 	uk_leave_kernel(in_user);
+ }
+ 
++void kw_uk_power_ready(void)
++{
++	unsigned long in_user = uk_enter_kernel();
++
++	wasm_power_ready();
++	uk_leave_kernel(in_user);
++}
++
+ #ifdef CONFIG_SMP
+ /*
+  * A process that uk_sys_fork() makes has a CPU slot: a CPU brought up in a

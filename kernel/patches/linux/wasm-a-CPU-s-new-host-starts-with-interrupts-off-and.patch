@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Fri, 25 Dec 2026 18:30:36 +0000
+Subject: [PATCH] wasm: a CPU's new host starts with interrupts off and no
+ stacks to drop
+
+A CPU that uk_sys_fork() brings up again is in a new host process. Tasks
+that had their stack in the old one and started again elsewhere may still
+be on the CPU's list of stacks to drop, and be freed by now: the new host
+then dropped the stack of whichever task got the same address, the forked
+child's for one. Empty the list as the host is replaced, and do not add to
+it what an earlier host had.
+
+The new host has the wasm globals of the CPU that forked, with interrupts
+on. A CPU comes up with interrupts off.
+---
+ arch/wasm/include/asm/processor.h |  8 +++++++-
+ arch/wasm/kernel/process.c        | 25 +++++++++++++++++++++++--
+ arch/wasm/kernel/smp.c            |  7 ++++++-
+ kernel/fork.c                     |  7 ++-----
+ 4 files changed, 38 insertions(+), 9 deletions(-)
+
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -59,6 +59,11 @@ void kw_cond_resched_poll(void);
+ #define arch_cond_resched_poll kw_cond_resched_poll
+ /* Take what is due and let the host run, if it is time for that. */
+ void kw_poll_clock(void);
++#ifdef CONFIG_SMP
++/* How many hosts a CPU has had: each uk_sys_fork() onto it gives it a new one. */
++extern unsigned int kw_cpu_gen[];
++void kw_stack_host_replaced(unsigned int cpu);
++#endif
+ 
+ struct thread_struct {
+ 	int (*fn)(void *);	/* kernel thread entry (until first run) */
+@@ -80,11 +85,12 @@ struct thread_struct {
+ 	size_t uk_stack_size;
+ 	int __user *uk_clear_child_tid;
+ 	int uk_fork_cpu;
+-	unsigned int stack_gen;
+ #endif
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+ 	int stack_cpu;
++	/* Which of that CPU's hosts, one after another: its kw_cpu_gen then. */
++	unsigned int stack_gen;
+ 	/*
+ 	 * Switched in on another CPU than stack_cpu, the task starts there on
+ 	 * a fresh stack: a user task switched out at the reschedule on its way
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -84,13 +84,18 @@ struct kw_move_stats {
+ 
+ static DEFINE_PER_CPU(struct kw_move_stats, kw_move_stats);
+ 
+-/* @t started on a fresh stack here: @cpu's host must drop its old one. */
++/*
++ * @t started on a fresh stack here: @cpu's host must drop its old one, unless
++ * the old one went with the host that had it (kw_stack_host_replaced()).
++ */
+ static void kw_stack_drop(int cpu, struct task_struct *t)
+ {
+ 	struct kw_stack_drops *d = per_cpu_ptr(&kw_stack_drops, cpu);
+ 
+ 	raw_spin_lock(&d->lock);
+-	if (d->n < KW_STACK_DROPS) {
++	if (t->thread.stack_gen != kw_cpu_gen[cpu]) {
++		/* Nothing to drop. */
++	} else if (d->n < KW_STACK_DROPS) {
+ 		d->task[d->n] = t;
+ 		WRITE_ONCE(d->n, d->n + 1);
+ 	} else {
+@@ -100,6 +105,22 @@ static void kw_stack_drop(int cpu, struct task_struct *t)
+ 	raw_spin_unlock(&d->lock);
+ }
+ 
++/*
++ * @cpu, which is offline, gets a new host: no stack that was on @cpu exists
++ * any more. What the old host had yet to drop must not reach the new one,
++ * where a task_struct allocated at the same address may have its stack.
++ */
++void kw_stack_host_replaced(unsigned int cpu)
++{
++	struct kw_stack_drops *d = per_cpu_ptr(&kw_stack_drops, cpu);
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&d->lock, flags);
++	kw_cpu_gen[cpu]++;
++	WRITE_ONCE(d->n, 0);
++	raw_spin_unlock_irqrestore(&d->lock, flags);
++}
++
+ /*
+  * Tell this CPU's host to drop the stacks that started again elsewhere.
+  * Called before every switch, so before this CPU could hold a newer stack
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -40,7 +40,7 @@ void kw_fork_init_completion(unsigned int cpu)
+ {
+ 	init_completion(&kw_cpu_running[cpu]);
+ 	atomic_set(&kw_fork_go[cpu], 0);
+-	kw_cpu_gen[cpu]++;
++	kw_stack_host_replaced(cpu);
+ }
+ 
+ /*
+@@ -222,6 +222,11 @@ asmlinkage void __noreturn kw_secondary_start(void)
+ 	unsigned int cpu = smp_processor_id();
+ 	struct mm_struct *mm = &init_mm;
+ 
++	/*
++	 * A CPU starts with interrupts off, but one that uk_sys_fork() made has
++	 * the globals of the CPU that forked, which had them on.
++	 */
++	local_irq_disable();
+ 	kw_irq_word_set(kw_irq_word_of(cpu));
+ 	while (!atomic_read_acquire(&kw_fork_go[cpu]))
+ 		cpu_relax();
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -3436,11 +3436,8 @@ struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu
+ 	p->thread.uk_tls = current->thread.uk_tls;
+ 	p->thread.uk_fork_cpu = target_cpu;
+ #ifdef CONFIG_SMP
+-	{
+-		extern unsigned int kw_cpu_gen[NR_CPUS];
+-		p->thread.stack_cpu = target_cpu;
+-		p->thread.stack_gen = kw_cpu_gen[target_cpu];
+-	}
++	p->thread.stack_cpu = target_cpu;
++	p->thread.stack_gen = kw_cpu_gen[target_cpu];
+ 	p->thread_info.cpu = target_cpu;
+ 	cpumask_copy(&p->cpus_mask, cpumask_of(target_cpu));
+ 	p->cpus_ptr = &p->cpus_mask;

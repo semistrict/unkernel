@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 //! kwemu: the guest CPU emulator as a freestanding library implementing
 //! include/kw_emu.h. No allocator and no global mutable state: everything
-//! lives in the caller's `struct kw_cpu` (KW_CPU_SIZE bytes) and
+//! lives in the caller's `struct kw_cpu` (KW_CPU_SIZE bytes or more) and
 //! `struct kw_regs`.
 //!
 //! MMU: walks Sv48-layout page tables straight out of linear memory
@@ -22,8 +22,10 @@ const std = @import("std");
 const core = @import("../cpu/core.zig");
 const c = @import("kw_h"); // include/kw_emu.h via translate-c
 
-pub const abi_version: u32 = 4;
+pub const abi_version: u32 = 9;
+/// The smallest size of `struct kw_cpu`, and the largest (`Layout`).
 pub const cpu_size: usize = 9 << 20;
+pub const cpu_size_max: usize = 24 << 20;
 
 pub const Event = extern struct {
     kind: u32 = 0,
@@ -35,13 +37,48 @@ pub const Event = extern struct {
 const page_shift = 12;
 const page_size: u64 = 1 << page_shift;
 const page_mask: u64 = page_size - 1;
-/// Exec TLB sets.
-const tlb_bits = 8;
+/// Exec TLB sets: two ways each, so 8 MiB of code. A program whose hot
+/// code is larger keeps refilling entries, and every refill makes the
+/// page's blocks stale (a64/performance.md, Exec TLB).
+const tlb_bits = 10;
 const tlb_n = 1 << tlb_bits;
+/// The exec-TLB sets filled since the last `flushAll` are logged (`XLog`),
+/// up to this many, as the data TLBs' fills are (`DLog`): `flushAll` then
+/// clears only those sets instead of all 2 * tlb_n entries.
+pub const xlog_len = 128;
+/// The fill log: set indexes, a set logged when its first way is filled;
+/// `n` counts those up to xlog_len + 1 (overflowed: the whole exec TLB
+/// must be cleared).
+const XLog = extern struct { n: u64, e: [xlog_len]u16 };
+/// `flushRange` clears the whole TLBs instead for more pages than this.
+const flush_range_max = 256;
 /// Data TLB entries (read and write each). The JIT derives its index mask
 /// from the array length.
-const dtlb_bits = 10;
-const dtlb_n = 1 << dtlb_bits;
+const dtlb_bits = 14;
+pub const dtlb_n = 1 << dtlb_bits;
+/// The data-TLB fills since the last `flushAll` are logged (`DLog`), up to
+/// this many. While the log has not overflowed, every valid data-TLB entry
+/// is one of the logged ones, so `flushAll` (every context switch) visits
+/// only those instead of 2 * dtlb_n entries.
+const dlog_len = 256;
+/// The fill log: entry = TLB index | 0x8000 for the write TLB; `n` counts
+/// fills up to dlog_len + 1 (overflowed: the whole TLBs must be cleared).
+const DLog = extern struct { n: u64, e: [dlog_len]u16 };
+/// A reverse map from host page to the valid write-TLB entries that map it,
+/// so that `markCode` (a page gets its first marked chunk: about 40K times
+/// per run of npm --version, most of them again after nursery resets) and
+/// `resetNursery` flag that page's entries without scanning the write TLB.
+/// Chains of write-TLB slots by host page: `head[b]` is 1 + the first slot
+/// of bucket b (b = host page number modulo dtlb_n), `next[i]` 1 + the slot
+/// after slot i in its chain; 0 ends a chain. Invariant: the chain of bucket
+/// b holds exactly the valid write-TLB entries whose host page is in b, each
+/// once (`translate` links a fill and unlinks the entry it replaces,
+/// `flushRange` unlinks, `flushAll` empties every chain). Zeroed memory is
+/// the empty map.
+const WRmap = extern struct { head: [dtlb_n]u16, next: [dtlb_n]u16 };
+/// Unit tests check the reverse map and the write-TLB invariant after every
+/// change of marks (`rmapCheck`).
+const rmap_check = @import("builtin").is_test;
 const invalid_tag = std.math.maxInt(u64);
 /// Write-TLB tag flag: the page holds decoded code, so stores must take the
 /// slow path (which invalidates the affected blocks). Never matches a vpn.
@@ -91,9 +128,12 @@ const ppn_mask: u64 = (1 << 44) - 1;
 // and write-TLB entries of such pages carry `code_flag` so stores take the
 // slow path. A store hitting a marked chunk retires the generations of
 // every exec mapping of that page and ends the current block right after
-// the store, so self-modifying code is seen at the next instruction.
+// the store, so self-modifying code is seen at the next instruction. A
+// page whose stores keep missing its marked chunks loses its marks once no
+// exec-TLB entry maps it (`staleMarks`): none of its blocks can then run
+// before it is revalidated, which marks it again.
 //
-// The op arena (`nops`): blocks are decoded into the nursery; when it is
+// The op arena (`Layout.nops`): blocks are decoded into the nursery; when it is
 // full only the nursery is discarded (`resetNursery`): the blocks stay in
 // the table with their compile countdown and are decoded again on their
 // next use. A block's ops are copied to the tenured ring when it is
@@ -102,11 +142,11 @@ const ppn_mask: u64 = (1 << 44) - 1;
 // replacement keeps the way with more countdown progress (jitcore.zig,
 // `victim`).
 
-/// Block table: 2-way set associative (a pair of hot blocks whose pcs
-/// collide must not evict each other forever).
-const nsets = 16384;
-const nblocks = 2 * nsets;
-/// Op arena (16 bytes per op, 7 MiB). With 128K ops, node's startup
+/// Block table: 4-way set associative (same 32768-block budget as 16384 x 2,
+/// cutting 3-way conflict thrashing that drops region members).
+pub const block_ways = 4;
+const nsets_default: u32 = 8192;
+/// Op arena (16 bytes per op, 6.31 MiB). With 128K ops, node's startup
 /// filled it every ~2M instructions (about 270 resets per `npx --version`,
 /// each freeing every compiled block); 384K ops cut npx by ~7%.
 /// Two parts: the nursery [0, Priv.nursery), where blocks are decoded, and
@@ -114,8 +154,33 @@ const nblocks = 2 * nsets;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops = 448 * 1024;
-/// The tenured ring's size in ops (the nursery has the rest, 320K): it holds
+const nops_default = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops;
+/// Ops given up for the exec TLB beyond 256 sets and its fill log (48.3
+/// KiB: 3K ops), so that KW_CPU_SIZE stays. The nursery shrinks by as much.
+const xtlb_extra_ops = (2 * (tlb_n - 256) * @sizeOf(XTlb) + @sizeOf(XLog) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
+/// Ops given up for region members as 32-bit block indexes instead of 16-bit
+/// ones (jitcore.zig `PoolEntry.members`), so `KW_CPU_SIZE` stays unchanged.
+const members_extra_ops = if (jc.enabled) jc.npool_default * jc.max_members * 2 / @sizeOf(Slot) else 0;
+/// Ops given up for the JIT transfer cache (`jc.xfer_n` 16-byte entries + log + page filter)
+/// so `KW_CPU_SIZE` stays unchanged.
+const xfer_extra_ops = if (jc.enabled) jc.xfer_n + 64 else 0;
+/// Ops given up for the JIT's FP levels (`jc.fp_cap`), so `KW_CPU_SIZE` stays
+/// unchanged.
+const fp_extra_ops = if (jc.enabled) (8 * jc.fp_caps + 16 + 15) / 16 else 0;
+/// Ops given up for the JIT's page-window bookkeeping (`jc.iv_trips`), so
+/// `KW_CPU_SIZE` stays unchanged.
+const iv_extra_ops = if (jc.enabled) (8 * jc.iv_trips_n + 32 + 15) / 16 else 0;
+/// Ops given up for what both keep per pool entry (jitcore.zig `PoolEntry`:
+/// 12 bytes, 16 with the padding), so `KW_CPU_SIZE` stays unchanged.
+const pool_extra_ops = if (jc.enabled) 16 * jc.npool_default / @sizeOf(Slot) else 0;
+/// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
+/// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
+/// KW_CPU_SIZE stays. The nursery shrinks by as much.
+const dtlb_extra_ops = blk: {
+    const extra: usize = 2 * (dtlb_n - 1024) * @sizeOf(Tlb) + @sizeOf(DLog) + @sizeOf(WRmap);
+    break :blk (extra + 16 * 1024 - 1) / (16 * 1024) * 1024;
+};
+/// The tenured ring's size in ops (the nursery has the rest, 276K): it holds
 /// the compiled set of one run of a Bun-based program, and a smaller
 /// nursery made npm slower (a64/performance.md, Tenured ring).
 pub const ten_default = 128 * 1024;
@@ -163,7 +228,19 @@ pub const Block = extern struct {
     jx: jc.BlockState = .{},
 };
 
+/// A page's code mark: `key` is the host page | 1, with the count of stores
+/// that missed its marked chunks in `miss_bits` (`codeStore`); `mask` has a
+/// bit per 64-byte chunk that holds decoded code (0: the way is free).
 const Mark = extern struct { key: u64, mask: u64 };
+/// After this many stores into a page that hit none of its marked chunks,
+/// `codeStore` checks whether any block of the page can still run
+/// (`staleMarks`).
+pub const mark_misses = 255;
+const miss_one: u64 = 1 << 4;
+const miss_bits: u64 = mark_misses * miss_one;
+comptime {
+    std.debug.assert(miss_bits & 1 == 0 and miss_bits >> page_shift == 0);
+}
 
 pub const stats_on = @import("kwemu_options").stats;
 
@@ -275,7 +352,20 @@ pub const Gx = struct {
     pub const cross16 = 14;
     pub const cd_hist = 15;
     pub const cd_n = 20;
-    pub const end = cd_hist + cd_n;
+    /// Pages whose stores missed their marked chunks `mark_misses` times
+    /// (`staleMarks`): checked, and of those, marks dropped.
+    pub const miss_checks = cd_hist + cd_n;
+    pub const mark_drops = miss_checks + 1;
+    /// While the caches can grow (`Grow`): blocks the tenured ring dropped,
+    /// blocks copied to it that it had dropped before, and the most of
+    /// those in one window; switches to the larger layout (`grow`), and
+    /// `icount` at the last one.
+    pub const ring_drops = mark_drops + 1;
+    pub const ring_regens = ring_drops + 1;
+    pub const window_regens_max = ring_regens + 1;
+    pub const grows = window_regens_max + 1;
+    pub const grow_icount = grows + 1;
+    pub const end = grow_icount + 1;
 };
 
 pub inline fn gx(cpu: *Cpu, i: usize, n: u64) void {
@@ -303,16 +393,23 @@ const Priv = extern struct {
     stats: Stats,
     tlb_r: [dtlb_n]Tlb,
     tlb_w: [dtlb_n]Tlb,
+    dlog: DLog,
+    wrmap: WRmap,
+    xlog: XLog,
     tlb_x: [2 * tlb_n]XTlb,
     marks: [nmarks]Mark,
-    blocks: [nblocks]Block,
-    /// Per set: the way the next new block replaces.
-    victim: [nsets]u8,
-    ops: [nops]Slot,
+    /// Where the arrays after `Cpu` lie and how long they are.
+    lay: Layout,
+    grow: Grow,
+    /// The bytes of a compiled load that crossed a page end (`jitLoadSplit`).
+    split: [jc.split_max / 8]u64,
     /// JIT tier bookkeeping (-Dkwemu-jit); empty otherwise.
     jit: jc.State,
     /// A64 (src/a64): exclusive-monitor extras, enabled features.
     a64: a64_state.Priv,
+    /// The JIT's emission state while it emits a module (-Dkwemu-jit; empty
+    /// otherwise): off the kernel stack.
+    emit: jc.EmitArea,
 };
 
 inline fn hostLoad(comptime T: type, addr: u64) T {
@@ -327,13 +424,93 @@ inline fn chunkMask(off: u64, len: u64) u64 {
     const top: u64 = if (hi == 63) std.math.maxInt(u64) else (@as(u64, 2) << hi) - 1;
     return top & ~((@as(u64, 1) << lo) - 1);
 }
-/// Index of way 0 of pc's set (way 1 follows it). Uses pc bits 1..28
-/// (pc >> 16 instead of pc >> 15 left bit 15 out, so in every 64 KiB of
-/// code each pc shared its set with pc ^ 0x8000, and a third hot block in
-/// such a set made the three evict each other until the op arena reset).
-pub inline fn blockSet(pc: u64) usize {
-    return @intCast((((pc >> 1) ^ (pc >> 15)) & (nsets - 1)) * 2);
-}
+/// Low bits of pc discarded by `blockSet` (2: AArch64 instructions are 4-byte
+/// aligned, so shifting by 1 left set bit 0 zero inside every 32 KiB window).
+pub const block_pc_shift: u6 = 2;
+/// What `blockSet` shifts pc's high part by: the low part's width in the
+/// default block table. The larger table uses the same shift, so that it is
+/// a constant.
+pub const block_pc_hi_shift: u6 = block_pc_shift + @ctz(@as(u64, nsets_default));
+
+/// The arrays whose length follows the size `kw_cpu_init` was given. They lie
+/// after `Cpu` in this order: the block table (4 ways per set), the JIT's
+/// pool entries, per block-table set the way the next new block replaces,
+/// and the op arena. Offsets are bytes from the cpu.
+pub const Layout = extern struct {
+    /// Block-table sets - 1.
+    set_mask: u32,
+    nblocks: u32,
+    /// JIT pool entries (jitcore.zig `PoolEntry`).
+    npool: u32,
+    /// Op slots: the nursery and the tenured ring (`ring`, a power of two).
+    nops: u32,
+    ring: u32,
+    pool: u32,
+    victim: u32,
+    ops: u32,
+
+    pub const blocks: usize = @sizeOf(Cpu);
+
+    /// The tenured ring is the largest power of two of ops within a third
+    /// of the size, and the JIT's pool grows with it (128 ops per entry).
+    /// The block table doubles once, at 16 MiB. What is left goes to the
+    /// nursery. The exec TLB keeps its size (.agents/a64/performance.md,
+    /// Exec TLB).
+    pub fn of(size: usize) Layout {
+        const log2 = std.math.log2_int;
+        const ring_shift: u5 = @intCast(log2(usize, size / 3) - log2(usize, cpu_size / 3));
+        const table_shift: u5 = @intCast(@min(1, log2(usize, size / 4) - log2(usize, cpu_size / 4)));
+        var l = grown(ring_shift, table_shift);
+        // The default size keeps the op arena it always had.
+        l.nops = @intCast(nops_default + (size - cpu_size - (l.ops - grown(0, 0).ops)) / @sizeOf(Slot));
+        return l;
+    }
+
+    fn grown(ring_shift: u5, table_shift: u5) Layout {
+        const nsets: u32 = nsets_default << table_shift;
+        const npool: u32 = if (jc.enabled) jc.npool_default << ring_shift else 0;
+        const pool: u32 = @intCast(blocks + block_ways * nsets * @sizeOf(Block));
+        const victim: u32 = pool + npool * @sizeOf(jc.PoolEntry);
+        return .{
+            .set_mask = nsets - 1,
+            .nblocks = block_ways * nsets,
+            .npool = npool,
+            .nops = 0,
+            .ring = @as(u32, ten_default) << ring_shift,
+            .pool = pool,
+            .victim = victim,
+            .ops = std.mem.alignForward(u32, victim + nsets, @alignOf(Slot)),
+        };
+    }
+};
+
+/// Growing the caches at run time. The kernel reserves `max` bytes and the
+/// caches start with the layout of `cpu_size` (`Cpu.cache_size`). A
+/// program whose hot code the tenured ring cannot hold keeps compiling
+/// blocks the ring has just dropped; one whose code fits drops another
+/// program's leftovers and never asks for them again. So the ring counts,
+/// per `window` blocks it drops, how many blocks arrive that it dropped
+/// before (it remembers a dropped block in `Cpu.dropped`), and at
+/// `regens_to_grow` or more of them the CPU switches to the layout of `max`
+/// (`Cpu.grow`), once and for good (.agents/a64/performance.md, Cache size,
+/// has the ratios measured).
+pub const Grow = extern struct {
+    /// kw_cpu_init's `size`.
+    max: u64,
+    /// In the current window: blocks dropped, and dropped blocks that came back.
+    drops: u32,
+    regens: u32,
+    /// A window reached `regens_to_grow`: `grow` at the next compile.
+    due: u32,
+    _: u32 = 0,
+
+    pub const window = 256;
+    pub const regens_to_grow = window / 4;
+    /// Entries of `Cpu.dropped`: a block comes back a few thousand drops
+    /// after its own on a compile, and an entry lasts until another dropped
+    /// block takes it.
+    pub const dropped_n = 16 * 1024;
+};
 
 pub const Cpu = extern struct {
     phys_base: u64,
@@ -346,20 +523,78 @@ pub const Cpu = extern struct {
     /// `flush_all` instead of waiting for this one's flush.
     jit_busy: u32,
     flush_all: u32,
+    /// The size whose layout the caches have: `cpu_size` while they can
+    /// grow, then kw_cpu_init's `size`.
+    cache_size: u64,
+    /// Set by the caller while the bytes past `cache_size` are lent out
+    /// (kw_emu.h, "Lending the reserve"): `cache_ask` instead of `grow`.
+    cache_hold: u32,
+    cache_ask: u32,
     priv: Priv,
+
+    // ---- the arrays after the struct (`Layout`) -------------------------------
+
+    inline fn after(self: *const Cpu, comptime T: type, off: usize) [*]T {
+        return @ptrFromInt(@intFromPtr(self) + off);
+    }
+
+    pub inline fn blocks(self: *const Cpu) []Block {
+        return self.after(Block, Layout.blocks)[0..self.priv.lay.nblocks];
+    }
+
+    /// Index of way 0 of pc's set (`block_ways` consecutive ways). Uses pc
+    /// bits 2..27 cleanly across the sets of the default table.
+    pub inline fn blockSet(self: *const Cpu, pc: u64) usize {
+        return @intCast((((pc >> block_pc_shift) ^ (pc >> block_pc_hi_shift)) & self.priv.lay.set_mask) * block_ways);
+    }
 
     // ---- TLB ------------------------------------------------------------------
 
     pub fn flushAll(self: *Cpu) void {
-        // Volatile stores: keep LLVM from turning this into a memset call.
-        inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
-            const p: [*]volatile Tlb = tlb;
-            for (0..dtlb_n) |i| p[i].tag = invalid_tag;
+        const d = &self.priv.dlog;
+        if (d.n <= dlog_len) {
+            // Every valid data-TLB entry was logged at its fill, so clearing
+            // the logged ones clears them all, and emptying the reverse-map
+            // bucket of each logged write entry that is still valid empties
+            // every chain.
+            for (d.e[0..@intCast(d.n)]) |x| {
+                const i: usize = x & 0x7fff;
+                if (x >> 15 != 0) {
+                    self.rmapEmpty(i);
+                    self.priv.tlb_w[i].tag = invalid_tag;
+                } else self.priv.tlb_r[i].tag = invalid_tag;
+            }
+        } else {
+            // Volatile stores: keep LLVM from turning this into a memset call.
+            inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
+                const p: [*]volatile Tlb = tlb;
+                for (0..dtlb_n) |i| p[i].tag = invalid_tag;
+            }
+            const h: [*]volatile u16 = &self.priv.wrmap.head;
+            for (0..dtlb_n) |i| h[i] = 0;
         }
-        const x: [*]volatile XTlb = &self.priv.tlb_x;
-        for (0..2 * tlb_n) |i| {
-            x[i].tag = invalid_tag;
-            x[i].gen = 0;
+        d.n = 0;
+        // Only `translate` fills an exec-TLB entry, and it logs the set.
+        const xl = &self.priv.xlog;
+        if (xl.n <= xlog_len) {
+            for (xl.e[0..@intCast(xl.n)]) |set| {
+                for (self.priv.tlb_x[2 * @as(usize, set) ..][0..2]) |*x| {
+                    x.tag = invalid_tag;
+                    x.gen = 0;
+                }
+            }
+        } else {
+            const x: [*]volatile XTlb = &self.priv.tlb_x;
+            for (0..2 * tlb_n) |i| {
+                x[i].tag = invalid_tag;
+                x[i].gen = 0;
+            }
+        }
+        xl.n = 0;
+        if (jc.enabled) jc.clearXfer(self);
+        if (rmap_check) {
+            self.rmapCheck();
+            for (&self.priv.tlb_x) |*x| if (x.tag != invalid_tag or x.gen != 0) @panic("flushAll: an exec-TLB entry outside the logged sets");
         }
     }
 
@@ -367,21 +602,29 @@ pub const Cpu = extern struct {
         if (end <= start) return;
         const first = start >> page_shift;
         const last = (end - 1) >> page_shift;
-        if (last - first >= tlb_n) return self.flushAll();
+        if (last - first >= flush_range_max) return self.flushAll();
         var vpn = first;
+        var xhit = false;
         while (true) : (vpn += 1) {
             const i: usize = @intCast(vpn & (tlb_n - 1));
             const d: usize = @intCast(vpn & (dtlb_n - 1));
             if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
-            if (self.priv.tlb_w[d].tag & ~code_flag == vpn) self.priv.tlb_w[d].tag = invalid_tag;
+            if (self.priv.tlb_w[d].tag & ~code_flag == vpn) {
+                self.rmapUnlink(d);
+                self.priv.tlb_w[d].tag = invalid_tag;
+            }
             for (self.priv.tlb_x[2 * i ..][0..2]) |*x| {
                 if (x.tag == vpn) {
                     x.tag = invalid_tag;
                     x.gen = 0;
+                    xhit = true;
                 }
             }
+            if (jc.enabled and !xhit and jc.xferHasPage(self, vpn)) xhit = true;
             if (vpn == last) break;
         }
+        if (xhit and jc.enabled) jc.clearXfer(self);
+        if (rmap_check) self.rmapCheck();
     }
 
     /// Retire every exec-TLB generation: each block is revalidated (same
@@ -393,6 +636,7 @@ pub const Cpu = extern struct {
         for (&self.priv.tlb_x) |*e| {
             if (e.gen != 0) e.gen = self.newGen();
         }
+        if (jc.enabled) jc.clearXfer(self);
     }
 
     /// A64 IC IVAU (by VA, to the point of unification; the I-cache is PIPT
@@ -406,16 +650,22 @@ pub const Cpu = extern struct {
     pub fn icInvalidate(self: *Cpu, va: u64) void {
         gx(self, Gx.ic_inval, 1);
         const vpn = va >> page_shift;
+        var xhit = false;
         for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
-            if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
+            if (e.tag == vpn and e.gen != 0) {
+                e.gen = self.newGen();
+                xhit = true;
+            }
         }
         if (self.hostPageOf(va)) |page| {
             if (self.isMarked(page)) {
+                xhit = true;
                 for (&self.priv.tlb_x) |*e| {
                     if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
                 }
             }
         }
+        if (xhit and jc.enabled) jc.clearXfer(self);
         self.priv.smc = 1;
     }
 
@@ -512,15 +762,41 @@ pub const Cpu = extern struct {
         const i: usize = @intCast(vpn & (tlb_n - 1));
         const add = host -% (vpn << page_shift);
         switch (access) {
-            .read => self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = vpn, .add = add },
-            .write => self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add },
+            .read => {
+                const d: u16 = @intCast(vpn & (dtlb_n - 1));
+                self.priv.tlb_r[d] = .{ .tag = vpn, .add = add };
+                self.logFill(d);
+            },
+            .write => {
+                const d: u16 = @intCast(vpn & (dtlb_n - 1));
+                if (self.priv.tlb_w[d].tag != invalid_tag) self.rmapUnlink(d);
+                self.priv.tlb_w[d] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add };
+                self.rmapLink(d, host);
+                if (rmap_check) self.rmapCheck();
+                self.logFill(d | 0x8000);
+            },
             .exec => {
                 const x = self.priv.tlb_x[2 * i ..][0..2];
-                if (x[0].tag != invalid_tag) x[1] = x[0];
+                if (x[0].tag != invalid_tag) {
+                    x[1] = x[0];
+                } else if (x[1].tag == invalid_tag) {
+                    // The set's first fill since `flushAll` (or since
+                    // `flushRange` emptied it: then it is logged twice).
+                    const xl = &self.priv.xlog;
+                    if (xl.n < xlog_len) xl.e[@intCast(xl.n)] = @intCast(i);
+                    if (xl.n <= xlog_len) xl.n += 1;
+                }
                 x[0] = .{ .tag = vpn, .add = add, .gen = self.newGen() };
             },
         }
         return host;
+    }
+
+    /// Note a data-TLB fill (`DLog`).
+    inline fn logFill(self: *Cpu, x: u16) void {
+        const d = &self.priv.dlog;
+        if (d.n < dlog_len) d.e[@intCast(d.n)] = x;
+        if (d.n <= dlog_len) d.n += 1;
     }
 
     /// Host address of `va` for a read (no straddle handling).
@@ -565,6 +841,80 @@ pub const Cpu = extern struct {
         return host;
     }
 
+    // ---- write-TLB reverse map (`WRmap`) --------------------------------------
+
+    inline fn rmapBucket(host_page: u64) usize {
+        return @intCast((host_page >> page_shift) & (dtlb_n - 1));
+    }
+
+    /// Host page of write-TLB entry `e` (valid; the shift drops code_flag).
+    inline fn wHostPage(e: Tlb) u64 {
+        return (e.tag << page_shift) +% e.add;
+    }
+
+    /// Slot `i` was just filled with a mapping of host `page`'s page.
+    inline fn rmapLink(self: *Cpu, i: usize, page: u64) void {
+        const r = &self.priv.wrmap;
+        const b = rmapBucket(page);
+        r.next[i] = r.head[b];
+        r.head[b] = @intCast(i + 1);
+    }
+
+    /// Take valid slot `i` out of its chain (before it is replaced or
+    /// invalidated). Chains average under one entry per bucket.
+    fn rmapUnlink(self: *Cpu, i: usize) void {
+        const r = &self.priv.wrmap;
+        var p: *u16 = &r.head[rmapBucket(wHostPage(self.priv.tlb_w[i]))];
+        while (p.* != 0) : (p = &r.next[p.* - 1]) {
+            if (p.* - 1 == i) {
+                p.* = r.next[i];
+                return;
+            }
+        }
+        unreachable; // a valid entry is in the chain of its bucket
+    }
+
+    /// flushAll with the fill log: empty the chain that holds slot `i` if it
+    /// is valid.
+    inline fn rmapEmpty(self: *Cpu, i: usize) void {
+        const e = self.priv.tlb_w[i];
+        if (e.tag != invalid_tag) self.priv.wrmap.head[rmapBucket(wHostPage(e))] = 0;
+    }
+
+    /// Set code_flag on every write-TLB entry that maps host `page`.
+    inline fn rmapFlag(self: *Cpu, page: u64) void {
+        const r = &self.priv.wrmap;
+        var p = r.head[rmapBucket(page)];
+        while (p != 0) : (p = r.next[p - 1]) {
+            const e = &self.priv.tlb_w[p - 1];
+            if (e.tag & code_flag == 0 and wHostPage(e.*) == page) e.tag |= code_flag;
+        }
+    }
+
+    /// Tests: the reverse map holds exactly the valid write entries, each in
+    /// the chain of its bucket once, and no valid entry of a marked page
+    /// lacks code_flag (the invariant of `markCode`).
+    pub fn rmapCheck(self: *Cpu) void {
+        const r = &self.priv.wrmap;
+        var seen = [_]bool{false} ** dtlb_n;
+        for (0..dtlb_n) |b| {
+            var p = r.head[b];
+            while (p != 0) : (p = r.next[p - 1]) {
+                const i = p - 1;
+                if (seen[i]) @panic("rmap: slot in two chains or a cycle");
+                seen[i] = true;
+                const e = self.priv.tlb_w[i];
+                if (e.tag == invalid_tag) @panic("rmap: invalid entry in a chain");
+                if (rmapBucket(wHostPage(e)) != b) @panic("rmap: entry in the wrong chain");
+            }
+        }
+        for (self.priv.tlb_w, 0..) |e, i| {
+            if (e.tag == invalid_tag) continue;
+            if (!seen[i]) @panic("rmap: valid entry in no chain");
+            if (e.tag & code_flag == 0 and self.isMarked(wHostPage(e))) @panic("rmap: marked page with an unflagged write entry");
+        }
+    }
+
     // ---- decoded-code tracking ------------------------------------------------
 
     /// The ways of the mark set of `host_page`.
@@ -573,25 +923,26 @@ pub const Cpu = extern struct {
         return self.priv.marks[i * mark_ways ..][0..mark_ways];
     }
 
-    /// The mark of `page` (its key: `page | 1`), or null.
+    /// The mark of `page` (its key: `page | 1`, miss count aside), or null.
     inline fn markOf(self: *Cpu, page: u64) ?*Mark {
-        for (self.markSet(page)) |*m| if (m.key == page | 1) return m;
+        for (self.markSet(page)) |*m| if (m.key & ~miss_bits == page | 1) return m;
         return null;
     }
 
-    fn isMarked(self: *Cpu, host: u64) bool {
+    /// Whether the page holding host address `host` has a marked chunk
+    /// (pub for the tests).
+    pub fn isMarked(self: *Cpu, host: u64) bool {
         const m = self.markOf(host & ~page_mask) orelse return false;
         return m.mask != 0;
     }
 
     /// Record that `mask` chunks of `page` hold decoded code; stores to a
-    /// page that gets its first marked chunk take the slow path from now on.
+    /// page that gets its first marked chunk take the slow path from now on
+    /// (its write-TLB entries are found through the reverse map, `WRmap`).
     fn markCode(self: *Cpu, page: u64, mask: u64) void {
         if (!self.markChunks(page, mask)) return;
-        for (&self.priv.tlb_w) |*e| {
-            if (e.tag != invalid_tag and e.tag & code_flag == 0 and (e.tag << page_shift) +% e.add == page)
-                e.tag |= code_flag;
-        }
+        self.rmapFlag(page);
+        if (rmap_check) self.rmapCheck();
     }
 
     /// The mark part of `markCode`; true if `page` had no marked chunk
@@ -610,7 +961,7 @@ pub const Cpu = extern struct {
         const key = page | 1;
         var free: ?*Mark = null;
         for (set) |*m| {
-            if (m.key == key) {
+            if (m.key & ~miss_bits == key) {
                 const was = m.mask;
                 m.mask |= mask;
                 return was == 0;
@@ -621,7 +972,7 @@ pub const Cpu = extern struct {
             // Full: a way picked by the low bits of the generation counter.
             const v = &set[@intCast(self.priv.gen & (mark_ways - 1))];
             gx(self, Gx.mark_evictions, 1);
-            self.unmarkPage(v.key & ~@as(u64, 1));
+            self.unmarkPage(v.key & ~page_mask);
             break :blk v;
         };
         m.key = key;
@@ -638,6 +989,9 @@ pub const Cpu = extern struct {
                 e.gen = self.newGen();
             }
         }
+        // Unconditional: the transfer cache may name blocks of this page
+        // whose exec-TLB entry was already evicted.
+        if (jc.enabled) jc.clearXfer(self);
     }
 
     /// A store of `len` bytes at host address `host` (in a code-flagged
@@ -653,19 +1007,152 @@ pub const Cpu = extern struct {
             m.mask &= ~bits;
             self.unmarkPage(page);
             self.priv.smc = 1;
+        } else if (m.mask != 0) {
+            if (m.key & miss_bits != miss_bits) m.key += miss_one else self.staleMarks(m, page);
         }
         return m.mask != 0;
+    }
+
+    /// `page` missed its marked chunks `mark_misses` times since it was last
+    /// checked. If no exec-TLB entry maps it, drop its marks: a frame that
+    /// held code of an unmapped mapping or of a process that is gone (the
+    /// kernel hands it out again as data, or as a stack) would otherwise
+    /// send every store into it down the slow path, and from compiled code
+    /// back to `run`, until a nursery reset or a store into a marked chunk.
+    ///
+    /// Safe without retiring a generation or ending the running block: a
+    /// block is trusted (`lookupIn`, the JIT's checked entries and chained
+    /// lookups) only while its tgen is the generation of a live exec-TLB
+    /// entry of its pc's page; a generation is unique to one fill (or one
+    /// retire, which keeps the entry's tag and add), and flushes zero it with
+    /// the tag. So that entry maps the block's host page, and a page that no
+    /// entry maps holds no trusted block, nor one running now (blocks in
+    /// flight, a compiled function's checked members included, were trusted
+    /// when they started, and nothing in a block or in compiled code changes
+    /// the exec TLB). Each of the page's blocks is revalidated by
+    /// `lookupSlow` before it runs again, which marks it again. Marks are
+    /// per kw_cpu, and another CPU's stores never consult them (the code
+    /// epoch covers those: a64/tier.md, Coherence).
+    noinline fn staleMarks(self: *Cpu, m: *Mark, page: u64) void {
+        gx(self, Gx.miss_checks, 1);
+        for (&self.priv.tlb_x) |*e| {
+            if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
+                m.key &= ~miss_bits;
+                return;
+            }
+        }
+        gx(self, Gx.mark_drops, 1);
+        m.* = .{ .key = 0, .mask = 0 };
+        if (jc.enabled) jc.clearXfer(self);
     }
 
     /// Drop every decoded block and all compiled code (kw_cpu_init,
     /// kw_set_isa, kw_host_reset, tests).
     pub fn resetCache(self: *Cpu) void {
-        count(self, "resets", 1);
-        if (stats_on) for (&self.priv.blocks) |*b| a64_tier.axLost(self, b, true);
-        if (jc.enabled) jc.releaseAll(self);
+        self.clearDropped();
+        self.dropCache();
+    }
+
+    /// The blocks the tenured ring dropped, by `droppedAt`, while the caches
+    /// can still grow: in the last bytes of the reserved size, which the
+    /// layout in use does not reach.
+    fn dropped(self: *Cpu) *[Grow.dropped_n]u32 {
+        std.debug.assert(self.cache_size + @sizeOf([Grow.dropped_n]u32) <= self.priv.grow.max);
+        return @ptrFromInt(@intFromPtr(self) + self.priv.grow.max - @sizeOf([Grow.dropped_n]u32));
+    }
+
+    /// Where `dropped` keeps b, and what it keeps of it (never 0: an empty
+    /// entry). A block is its pc and its host address: another program's
+    /// code at the same pc is not the block that was dropped, the same
+    /// binary's in another process is.
+    inline fn droppedAt(b: *const Block) struct { usize, u32 } {
+        const key = (b.pc >> block_pc_shift) *% 0x9e37_79b9_7f4a_7c15 ^ (b.host >> block_pc_shift) *% 0xc2b2_ae3d_27d4_eb4f;
+        return .{ @intCast(key >> (64 - @ctz(@as(usize, Grow.dropped_n)))), @as(u32, @truncate(key)) | 1 };
+    }
+
+    /// (`due` stays: a host reset between the request for the reserve and
+    /// the growth must not leave the reserve taken and unused.)
+    fn clearDropped(self: *Cpu) void {
+        self.priv.grow.drops = 0;
+        self.priv.grow.regens = 0;
+        if (self.cache_size == self.priv.grow.max) return;
         // Volatile stores: no memset import in the wasm object.
-        const bs: [*]volatile Block = &self.priv.blocks;
-        for (0..nblocks) |i| {
+        const tags: [*]volatile u32 = self.dropped();
+        for (0..Grow.dropped_n) |i| tags[i] = 0;
+    }
+
+    /// The tenured ring drops b's ops.
+    fn noteDropped(self: *Cpu, b: *const Block) void {
+        const g = &self.priv.grow;
+        if (self.cache_size == g.max) return;
+        gx(self, Gx.ring_drops, 1);
+        const at, const tag = droppedAt(b);
+        self.dropped()[at] = tag;
+        g.drops += 1;
+        if (g.drops < Grow.window) return;
+        if (stats_on) {
+            const most = &self.priv.stats.jit.hb[Gx.base + Gx.window_regens_max];
+            most.* = @max(most.*, g.regens);
+        }
+        if (g.regens >= Grow.regens_to_grow) g.due = 1;
+        g.drops = 0;
+        g.regens = 0;
+    }
+
+    /// b's ops are copied to the tenured ring.
+    fn noteTenured(self: *Cpu, b: *const Block) void {
+        const g = &self.priv.grow;
+        if (self.cache_size == g.max) return;
+        const at, const tag = droppedAt(b);
+        if (self.dropped()[at] != tag) return;
+        self.dropped()[at] = 0;
+        gx(self, Gx.ring_regens, 1);
+        g.regens += 1;
+    }
+
+    /// Whether the caches should switch to the larger layout now (jitcore.zig `compile`).
+    pub inline fn growDue(self: *const Cpu) bool {
+        return self.priv.grow.due != 0;
+    }
+
+    /// Switch to the layout of the reserved size. Every array after `Cpu`
+    /// moves or changes its length (the block table's sets split, compiled
+    /// code names pool entries and blocks by their offsets), so every
+    /// decoded block and all compiled code go, as in `resetCache`: `run`
+    /// calls this between blocks and looks its block up again. It touches
+    /// only struct kw_cpu (jitcore.zig, the compile window).
+    pub fn grow(self: *Cpu) void {
+        std.debug.assert(self.cache_size < self.priv.grow.max);
+        gx(self, Gx.grows, 1);
+        // (`run` adds a slice's instructions when it returns: as of its start.)
+        if (stats_on) self.priv.stats.jit.hb[Gx.base + Gx.grow_icount] = self.icount;
+        self.dropCache();
+        self.setLayout(@intCast(self.priv.grow.max));
+        // The block table and the pool entries now lie where ops did.
+        const words: [*]volatile u64 = @ptrFromInt(@intFromPtr(self) + Layout.blocks);
+        for (0..(self.priv.lay.ops - Layout.blocks) / 8) |i| words[i] = 0;
+        self.dropCache();
+        if (jc.enabled) jc.poolResized(self);
+    }
+
+    fn setLayout(self: *Cpu, size: usize) void {
+        self.cache_size = size;
+        self.priv.lay = .of(size);
+        self.priv.nursery = self.priv.lay.nops - self.priv.lay.ring;
+        self.priv.ten_mask = self.priv.lay.ring - 1;
+        self.priv.grow.due = 0;
+    }
+
+    fn dropCache(self: *Cpu) void {
+        count(self, "resets", 1);
+        if (stats_on) for (self.blocks()) |*b| a64_tier.axLost(self, b, true);
+        if (jc.enabled) {
+            jc.releaseAll(self);
+            jc.clearXfer(self);
+        }
+        // Volatile stores: no memset import in the wasm object.
+        const bs: [*]volatile Block = self.blocks().ptr;
+        for (0..self.priv.lay.nblocks) |i| {
             bs[i].pc = std.math.maxInt(u64);
             bs[i].tgen = no_tgen;
         }
@@ -687,8 +1174,8 @@ pub const Cpu = extern struct {
     /// Compiled blocks keep running (their ops are in the tenured part); the
     /// other blocks stay in the table with their pc, host and compile
     /// countdown (`op_gone`), so a block that is decoded again goes on
-    /// counting where it was instead of starting over.
-    noinline fn resetNursery(self: *Cpu) void {
+    /// counting where it was instead of starting over. (pub for the tests)
+    pub noinline fn resetNursery(self: *Cpu) void {
         count(self, "resets", 1);
         if (stats_on) a64_tier.axReset(self);
         if (stats_on) for (0..nmarks / mark_ways) |i| {
@@ -697,24 +1184,31 @@ pub const Cpu = extern struct {
             gx(self, Gx.marked_at_reset, n);
             if (n == mark_ways) gx(self, Gx.full_at_reset, 1);
         };
-        // Code marks are rebuilt from the blocks whose ops stay: only
-        // tenured blocks can still be valid.
+        // Code marks are rebuilt from the blocks whose ops stay (tenured
+        // blocks) and that are valid under the current exec-TLB fill of
+        // their page: any other block is revalidated, and so marked again,
+        // before it runs (`staleMarks` says why). Marking every tenured
+        // block would bring back the marks of code that is gone (another
+        // process's, an unmapped JIT page's) at every reset.
         self.clearMarks();
-        const bs: [*]volatile Block = &self.priv.blocks;
-        for (0..nblocks) |i| {
+        const bs: [*]volatile Block = self.blocks().ptr;
+        for (0..self.priv.lay.nblocks) |i| {
             if (bs[i].pc == std.math.maxInt(u64) or bs[i].op == op_gone) continue;
             if (bs[i].op < self.priv.nursery) {
                 if (jc.enabled) std.debug.assert(bs[i].jx.st < jc.compiled);
                 bs[i].op = op_gone;
                 bs[i].tgen = no_tgen;
-            } else _ = self.markChunks(bs[i].host & ~page_mask, bs[i].mask);
+            } else if (bs[i].tgen != 0 and bs[i].tgen == self.execGen(bs[i].pc)) {
+                _ = self.markChunks(bs[i].host & ~page_mask, bs[i].mask);
+            }
         }
         // Stores into the marked pages take the slow path (markCode does
         // this per page).
-        for (&self.priv.tlb_w) |*e| {
-            if (e.tag != invalid_tag and e.tag & code_flag == 0 and self.isMarked((e.tag << page_shift) +% e.add))
-                e.tag |= code_flag;
+        for (&self.priv.marks) |*m| {
+            if (m.mask != 0) self.rmapFlag(m.key & ~page_mask);
         }
+        if (rmap_check) self.rmapCheck();
+        if (jc.enabled) jc.clearXfer(self);
         self.priv.ops_used = 0;
     }
 
@@ -724,9 +1218,12 @@ pub const Cpu = extern struct {
     /// until the next nursery reset (marks may cover more than decoded code).
     pub fn resetTenured(self: *Cpu) void {
         if (stats_on) a64_tier.axTenReset(self);
-        if (jc.enabled) jc.releaseAll(self);
-        const bs: [*]volatile Block = &self.priv.blocks;
-        for (0..nblocks) |i| {
+        if (jc.enabled) {
+            jc.releaseAll(self);
+            jc.clearXfer(self);
+        }
+        const bs: [*]volatile Block = self.blocks().ptr;
+        for (0..self.priv.lay.nblocks) |i| {
             if (bs[i].pc == std.math.maxInt(u64) or bs[i].op == op_gone) continue;
             if (bs[i].op >= self.priv.nursery) {
                 bs[i].op = op_gone;
@@ -759,7 +1256,7 @@ pub const Cpu = extern struct {
     const no_block = std.math.maxInt(u32);
 
     fn tenRecord(self: *Cpu, at: u64) *volatile TenRecord {
-        return @ptrCast(&self.priv.ops[self.opIndex(at)]);
+        return @ptrCast(&self.opArena(Slot)[self.opIndex(at)]);
     }
 
     /// Make room for `n` slots at the ring's head: the oldest records go.
@@ -770,8 +1267,9 @@ pub const Cpu = extern struct {
         while (self.priv.ten_head + n - self.priv.ten_tail > self.priv.ten_mask + 1) {
             const r = self.tenRecord(self.priv.ten_tail);
             if (r.block != no_block) {
-                const b = &self.priv.blocks[r.block];
+                const b = &self.blocks()[r.block];
                 if (b.op == self.priv.ten_tail + 1) {
+                    self.noteDropped(b);
                     if (stats_on) a64_tier.axTenEvict(self, b);
                     if (jc.enabled) jc.evict(self, b);
                     b.op = op_gone;
@@ -802,14 +1300,15 @@ pub const Cpu = extern struct {
         self.tenMakeRoom(need);
         const head = self.priv.ten_head;
         self.tenRecord(head).* = .{
-            .block = @intCast((@intFromPtr(b) - @intFromPtr(&self.priv.blocks)) / @sizeOf(Block)),
+            .block = @intCast((@intFromPtr(b) - @intFromPtr(self.blocks().ptr)) / @sizeOf(Block)),
             .size = @intCast(need),
         };
-        const src: [*]const volatile Slot = @ptrCast(&self.priv.ops[b.op]);
-        const dst: [*]volatile Slot = @ptrCast(&self.priv.ops[self.opIndex(head + 1)]);
+        const src: [*]const volatile Slot = @ptrCast(&self.opArena(Slot)[b.op]);
+        const dst: [*]volatile Slot = @ptrCast(&self.opArena(Slot)[self.opIndex(head + 1)]);
         for (0..slots) |i| dst[i] = src[i];
         self.priv.ten_head = head + need;
         b.op = @intCast(head + 1);
+        self.noteTenured(b);
     }
 
     // ---- memory interface used by the ISA's instructions ----------------------
@@ -829,6 +1328,71 @@ pub const Cpu = extern struct {
         var buf: [@sizeOf(T)]u8 = undefined;
         for (0..@sizeOf(T)) |k| buf[k] = if (k < n0) hostLoad(u8, b0 + k) else hostLoad(u8, b1 + (k - n0));
         return std.mem.readInt(T, &buf, .little);
+    }
+
+    /// A load in compiled code missed the data TLB (jitcore `tlbCheckSplit`).
+    /// Within one page: fill the read TLB as the interpreter's load would and
+    /// return the host address of va. If its `size` bytes at va cross a page
+    /// end and both pages are readable: copy them to priv.split and return
+    /// its address. Compiled code loads from there and runs on. A fault
+    /// returns 0: compiled code hands the op back, and the interpreter raises
+    /// it. Called through env.table (type 0); `x` is unused.
+    pub fn jitLoadSplit(x: u64, cpu: u64, va: u64, size: u64) callconv(.c) u64 {
+        _ = x;
+        const self: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
+        const second = (va | page_mask) +% 1;
+        const n0 = second -% va; // wraps for an access that crosses 2^64
+        if (n0 >= size) {
+            const host = self.readHost(va) catch return 0;
+            if (stats_on and jc.enabled) self.priv.stats.jit.hb[jc.Cx.base + jc.Cx.fill] += 1;
+            return host;
+        }
+        const b0 = self.readHost(va) catch return 0;
+        const b1 = self.readHost(second) catch return 0;
+        const buf: [*]u8 = @ptrCast(&self.priv.split);
+        for (0..@intCast(size)) |k| buf[k] = if (k < n0) hostLoad(u8, b0 + k) else hostLoad(u8, b1 + (k - n0));
+        if (stats_on and jc.enabled) self.priv.stats.jit.hb[jc.Cx.base + jc.Cx.split] += 1;
+        return @intFromPtr(buf);
+    }
+
+    /// A64 page windows (mem.zig `fillExit`): fill the data-TLB entry of an
+    /// access of `req & 0xff` bytes at va (a store if `req & 0x100`) as the
+    /// interpreter's load or store would; nonzero if it did. 0 for a fault,
+    /// a store to a page that holds decoded code (its stores stay the
+    /// interpreter's, which tracks them) or an access that crosses a page
+    /// end; such a straddle of readable pages counts against the windows
+    /// when a vector load is among the accesses (`req & 0x200`), whose own
+    /// check would run on through `jitLoadSplit` (`jc.ivHandBack`). Called
+    /// through env.table (type 0); `x` is unused.
+    pub fn jitWindowFill(x: u64, cpu: u64, va: u64, req: u64) callconv(.c) u64 {
+        _ = x;
+        const self: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
+        if (self.windowFill(va, req)) {
+            if (stats_on and jc.enabled) self.priv.stats.jit.hb[jc.Cx.base + jc.Cx.iv_fill] += 1;
+            return 1;
+        }
+        if (stats_on and jc.enabled) self.priv.stats.jit.hb[jc.Cx.base + jc.Cx.iv_fill_fail] += 1;
+        return 0;
+    }
+
+    fn windowFill(self: *Cpu, va: u64, req: u64) bool {
+        if ((va & page_mask) + (req & 0xff) > page_size) {
+            if (jc.enabled and req & 0x200 != 0) {
+                _ = self.readHost(va) catch return false;
+                _ = self.readHost((va | page_mask) +% 1) catch return false;
+                self.priv.jit.iv_flag = 1;
+            }
+            return false;
+        }
+        if (req & 0x100 != 0) {
+            const vpn = va >> page_shift;
+            const e = &self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))];
+            if (e.tag != vpn) {
+                if (e.tag != vpn | code_flag) _ = self.translate(va, .write) catch return false;
+                if (e.tag != vpn) return false;
+            }
+        } else _ = self.readHost(va) catch return false;
+        return true;
     }
 
     /// Returns true if the store hit decoded code (the block must end).
@@ -909,17 +1473,19 @@ pub const Cpu = extern struct {
 
     /// The block at `pc`, decoded by `D` if no trusted copy is cached.
     pub inline fn lookupIn(self: *Cpu, comptime D: type, pc: u64) D.LookupError!*Block {
-        const set = blockSet(pc);
+        const set = self.blockSet(pc);
         // A generation is unique to one fill, so a block whose tgen equals
         // either entry of pc's exec-TLB set was validated under that live
-        // fill of its own page.
-        const x = self.priv.tlb_x[2 * @as(usize, @intCast((pc >> page_shift) & (tlb_n - 1))) ..][0..2];
-        const g0 = x[0].gen;
-        const g1 = x[1].gen;
-        const b0 = &self.priv.blocks[set];
-        if (b0.pc == pc and (b0.tgen == g0 or b0.tgen == g1)) return b0;
-        const b1 = &self.priv.blocks[set + 1];
-        if (b1.pc == pc and (b1.tgen == g0 or b1.tgen == g1)) return b1;
+        // fill of its own page. `lookupSlow` reuses an existing pc way, so pc
+        // appears at most once in a set.
+        inline for (0..block_ways) |way| {
+            const b = &self.blocks().ptr[set + way];
+            if (b.pc == pc) {
+                const x = self.priv.tlb_x[2 * @as(usize, @intCast((pc >> page_shift) & (tlb_n - 1))) ..][0..2];
+                if (b.tgen == x[0].gen or b.tgen == x[1].gen) return b;
+                return self.lookupSlow(D, set, pc);
+            }
+        }
         return self.lookupSlow(D, set, pc);
     }
 
@@ -928,7 +1494,8 @@ pub const Cpu = extern struct {
         try D.check(pc);
         const host = try self.execHost(pc);
         const gen = self.execGen(pc);
-        for (self.priv.blocks[set..][0..2]) |*b| {
+        const ways = self.blocks().ptr[set..][0..block_ways];
+        for (ways) |*b| {
             if (b.pc == pc and b.host == host and b.op != op_gone and D.validate(self, b)) {
                 b.tgen = gen;
                 self.markCode(host & ~page_mask, b.mask);
@@ -937,14 +1504,16 @@ pub const Cpu = extern struct {
             }
         }
         count(self, "decoded", 1);
-        const v = &self.priv.victim[set / 2];
+        const v = &self.after(u8, self.priv.lay.victim)[set / block_ways];
         // Reuse a way that already holds this pc (stale copy), else the victim.
-        const way: usize = if (self.priv.blocks[set].pc == pc) 0 else if (self.priv.blocks[set + 1].pc == pc) 1 else blk: {
-            const w = if (jc.enabled) jc.victim(self, self.priv.blocks[set..][0..2], v.*) else v.*;
-            v.* ^= 1;
+        const way: usize = for (ways, 0..) |*b, i| {
+            if (b.pc == pc) break i;
+        } else blk: {
+            const w = if (jc.enabled) jc.victim(self, ways, v.*) else v.*;
+            v.* = (v.* + 1) & (block_ways - 1);
             break :blk w;
         };
-        const b = &self.priv.blocks[set + way];
+        const b = &self.blocks().ptr[set + way];
         if (self.priv.ops_used + D.max_slots > self.priv.nursery) self.resetNursery();
         // The same pc and host decoded again (after a reset discarded its
         // ops, or with new contents): it goes on counting towards the
@@ -962,25 +1531,40 @@ pub const Cpu = extern struct {
     }
 
     /// The op arena as `T` (a 16-byte op type of some ISA).
-    pub inline fn opArena(self: *Cpu, comptime T: type) [*]T {
+    pub inline fn opArena(self: *const Cpu, comptime T: type) [*]T {
         comptime std.debug.assert(@sizeOf(T) == @sizeOf(Slot) and @alignOf(T) <= @alignOf(Slot));
-        return @ptrCast(&self.priv.ops);
+        return self.after(T, self.priv.lay.ops);
     }
-
 };
 
 comptime {
     // Layout must match include/kw_emu.h exactly.
     std.debug.assert(@sizeOf(usize) == 8); // pointer field in kw_cpu
-    std.debug.assert(@sizeOf(Cpu) <= cpu_size);
+    // The default size holds what it always did, and every size the nursery
+    // of the default at least.
+    const default = Layout.of(cpu_size);
+    std.debug.assert(default.ops + nops_default * @sizeOf(Slot) <= cpu_size);
+    std.debug.assert(default.nops == nops_default and default.ring == ten_default);
+    for (cpu_size >> 20..(cpu_size_max >> 20) + 1) |mib| {
+        const l = Layout.of(mib << 20);
+        std.debug.assert(l.ops + @as(usize, l.nops) * @sizeOf(Slot) <= mib << 20);
+        std.debug.assert(l.nops - l.ring >= nops_default - ten_default);
+        std.debug.assert(l.npool <= jc.npool_max);
+    }
+    // Compiled code names a block by its offset from the cpu in 24 bits (jitcore.zig `enter`).
+    std.debug.assert(Layout.of(cpu_size_max).pool <= 1 << 24);
+    // DLog: 15-bit indices; WRmap: 1 + slot in a u16.
+    std.debug.assert(dtlb_bits >= 10 and dtlb_bits <= 14);
+    std.debug.assert(dlog_len < 1 << 16);
+    std.debug.assert(tlb_bits <= 16); // XLog: set indexes in a u16
     // harness.zig reads this layout
     std.debug.assert(@sizeOf(Stats) == (11 + 192 + (if (stats_on) 2 + 192 + 40 + 64 + 3 * gen_words_n else 0)) * 8);
     if (stats_on) std.debug.assert(jc.Jx.end <= 64);
-    std.debug.assert(cpu_size == c.KW_CPU_SIZE);
+    std.debug.assert(cpu_size == c.KW_CPU_SIZE and cpu_size_max == c.KW_CPU_SIZE_MAX);
     std.debug.assert(abi_version == c.KW_ABI_VERSION);
     std.debug.assert(@alignOf(Cpu) == 8);
     std.debug.assert(@sizeOf(Slot) == 16);
-    for (.{ "phys_base", "pgd", "irq_pending", "budget", "icount", "ev", "jit_busy", "flush_all" }) |f|
+    for (.{ "phys_base", "pgd", "irq_pending", "budget", "icount", "ev", "jit_busy", "flush_all", "cache_size", "cache_hold", "cache_ask" }) |f|
         std.debug.assert(@offsetOf(Cpu, f) == @offsetOf(c.struct_kw_cpu, f));
     std.debug.assert(@offsetOf(Cpu, "priv") >= @sizeOf(c.struct_kw_cpu));
     std.debug.assert(@sizeOf(Event) == @sizeOf(c.struct_kw_event));
@@ -997,13 +1581,22 @@ comptime {
 
 // ---- C ABI -----------------------------------------------------------------------
 
-pub fn cpuInit(cpu: *Cpu) void {
+/// kw_cpu_init: `size` is whole MiB from `cpu_size` to `cpu_size_max`. The
+/// caches start with the layout of `cpu_size`, and only its bytes and
+/// `dropped` are written before they grow, so a host commits no memory for
+/// the rest until then. A `size` whose ring is no larger than `cpu_size`'s
+/// is used in full at once: what `Grow` measures is what the ring cannot hold.
+pub fn cpuInit(cpu: *Cpu, size: usize) void {
+    std.debug.assert(size >= cpu_size and size <= cpu_size_max and size % (1 << 20) == 0);
+    const first = if (Layout.of(size).ring > Layout.of(cpu_size).ring) cpu_size else size;
     const words: [*]volatile u64 = @ptrCast(cpu);
-    for (0..cpu_size / 8) |i| words[i] = 0;
+    for (0..first / 8) |i| words[i] = 0;
     cpu.priv.hart = .{}; // no exclusive monitor open
     cpu.priv.gen = 1;
-    cpu.priv.nursery = nops - ten_default;
-    cpu.priv.ten_mask = ten_default - 1;
+    cpu.priv.grow.max = size;
+    cpu.setLayout(first);
+    cpu.priv.dlog.n = dlog_len + 1; // every entry may hold anything
+    cpu.priv.xlog.n = xlog_len + 1;
     cpu.flushAll();
     cpu.resetCache();
     if (jc.enabled) jc.init(cpu);
@@ -1033,6 +1626,18 @@ pub fn hostReset(cpu: *Cpu) void {
 /// src/a64/run.zig.
 pub fn kw_debug_cpu_of_jit_buf(buf: usize) callconv(.c) usize {
     return buf - (@offsetOf(Cpu, "priv") + @offsetOf(Priv, "jit") + @offsetOf(jc.State, "buf"));
+}
+
+// Named for the filter of the wasm64+jit unit tests (build.zig), where the pool has entries.
+test "a64 jit: Layout.of scales the caches with struct kw_cpu's size" {
+    const t = std.testing;
+    // MiB, ring ops, block-table sets.
+    for ([_][3]u32{ .{ 9, 128, 8192 }, .{ 11, 128, 8192 }, .{ 12, 256, 8192 }, .{ 16, 256, 16384 }, .{ 23, 256, 16384 }, .{ 24, 512, 16384 } }) |row| {
+        const l = Layout.of(@as(usize, row[0]) << 20);
+        try t.expectEqual(row[1] * 1024, l.ring);
+        try t.expectEqual(row[2], l.set_mask + 1);
+        if (jc.enabled) try t.expectEqual(l.ring / 128, l.npool);
+    }
 }
 
 // Named for the filter of the wasm64+jit unit tests (build.zig), which import it.

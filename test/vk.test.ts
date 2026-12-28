@@ -13,9 +13,27 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { readTexture, type Conn } from "../js/core/vk-host.ts";
-import { loadVkShader } from "../js/core/vk-shader.ts";
-import { prepareVk, startVk, VK_PORT, type VkGpuDevice, type VkModules } from "../js/core/vk.ts";
+import {
+	Conn,
+	frame,
+	pipelineVariant,
+	readTexture,
+	specValues,
+	VK_MAX_BGL_CACHE,
+	VK_MAX_FB_ATTACHMENTS,
+	VK_MAX_HELPERS,
+	VK_MAX_LAYOUT_BINDINGS,
+	VK_MAX_LAYOUT_DESCRIPTORS,
+	VK_MAX_PIPELINE_VARIANTS,
+	VK_MAX_RP_ATTACHMENTS,
+	VK_MAX_RP_DEPENDENCIES,
+	VK_MAX_RP_SUBPASSES,
+	VK_MAX_SHADER_BYTES,
+	VkRenderer,
+} from "../js/core/vk-host.ts";
+import { VK_MAX_INDIRECT_DRAWS, VK_MAX_UPDATE_BUFFER } from "../js/core/vk-exec.ts";
+import { loadVkShader, validateVkShaderInput, VK_MAX_ENTRY_POINT_LENGTH } from "../js/core/vk-shader.ts";
+import { prepareVk, startVk, VK_MAX_QUEUED_MESSAGES, VK_PORT, type VkGpuDevice, type VkModules } from "../js/core/vk.ts";
 import type { Vsock, VsockConnection } from "../js/core/vsock.ts";
 import { P9_PORT } from "../js/core/9p.ts";
 import { CMD_PORT } from "../js/core/commands.ts";
@@ -259,4 +277,335 @@ test("readTexture: the staging buffer is destroyed when mapAsync fails, and rows
 	fail = false;
 	assert.deepEqual(await readTexture(c, img, 0, 0, 1, 2), Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8));
 	assert.deepEqual(events, ["submit", "map", "unmap", "destroy"]);
+});
+
+/** Minimal mock GPUDevice for exercising VkRenderer / vk-host.ts / vk-exec.ts security bounds. */
+function fakeGpuDevice() {
+	const counters = { renderPipelines: 0, computePipelines: 0, shaders: 0, bgls: 0, draws: 0, indirectDraws: 0, renderPasses: 0, copies: 0 };
+	const makePass = () => ({
+		setPipeline() {},
+		setBindGroup() {},
+		setVertexBuffer() {},
+		setIndexBuffer() {},
+		setViewport() {},
+		setScissorRect() {},
+		setBlendConstant() {},
+		setStencilReference() {},
+		draw: () => void counters.draws++,
+		drawIndexed: () => void counters.draws++,
+		drawIndirect: () => void counters.indirectDraws++,
+		drawIndexedIndirect: () => void counters.indirectDraws++,
+		dispatchWorkgroups() {},
+		dispatchWorkgroupsIndirect() {},
+		end() {},
+	});
+	const dev = {
+		features: new Set<string>(),
+		limits: {
+			maxBufferSize: 256 << 20,
+			maxTextureDimension1D: 8192,
+			maxTextureDimension2D: 8192,
+			maxTextureDimension3D: 2048,
+			maxTextureArrayLayers: 2048,
+			minUniformBufferOffsetAlignment: 256,
+			minStorageBufferOffsetAlignment: 256,
+			maxStorageBufferBindingSize: 128 << 20,
+			maxStorageBuffersPerShaderStage: 8,
+			maxUniformBuffersPerShaderStage: 12,
+			maxComputeWorkgroupSizeX: 256,
+			maxComputeWorkgroupSizeY: 256,
+			maxComputeWorkgroupSizeZ: 64,
+			maxComputeInvocationsPerWorkgroup: 256,
+		},
+		lost: new Promise(() => {}),
+		pushErrorScope() {},
+		popErrorScope: async () => null,
+		createBindGroupLayout: () => (counters.bgls++, {}),
+		createBindGroup: () => ({}),
+		createPipelineLayout: () => ({}),
+		createSampler: () => ({}),
+		createShaderModule: () => (counters.shaders++, { getCompilationInfo: async () => ({ messages: [] }) }),
+		createRenderPipeline: () => (counters.renderPipelines++, {}),
+		createComputePipeline: () => (counters.computePipelines++, {}),
+		createBuffer: ({ size }: { size: number }) => {
+			const buf = new ArrayBuffer(Math.min(size, 4 << 20));
+			return { size, getMappedRange: () => buf, unmap() {}, destroy() {}, mapAsync: async () => {} };
+		},
+		createTexture: () => ({ createView: () => ({}), destroy() {} }),
+		createCommandEncoder: () => ({
+			beginRenderPass: () => (counters.renderPasses++, makePass()),
+			beginComputePass: () => makePass(),
+			copyBufferToBuffer: () => void counters.copies++,
+			copyBufferToTexture: () => void counters.copies++,
+			copyTextureToBuffer: () => void counters.copies++,
+			copyTextureToTexture: () => void counters.copies++,
+			clearBuffer() {},
+			finish: () => ({}),
+		}),
+		queue: {
+			writeBuffer() {},
+			submit() {},
+			onSubmittedWorkDone: async () => {},
+		},
+	};
+	const shaders = {
+		translate: (_spv: Uint8Array, opts: { entryPoint: string }) => ({
+			wgsl: "@vertex fn main() -> @builtin(position) vec4f { return vec4f(0.0); }",
+			entryPoint: opts.entryPoint,
+			bindings: [],
+		}),
+	};
+	return { dev, shaders, counters };
+}
+
+/** Drive a VkRenderer connection with framed JSON requests and collect replies. */
+function makeVkClient() {
+	const { dev, shaders, counters } = fakeGpuDevice();
+	const renderer = new VkRenderer({ device: dev, shaders, external: false, log() {} });
+	const replies: any[] = [];
+	let closed = false;
+	const conn = renderer.connect(
+		(bytes) => {
+			const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+			const jlen = dv.getUint32(4, true);
+			replies.push(JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + jlen))));
+		},
+		() => void (closed = true),
+	) as Conn;
+	let nextR = 1;
+	const req = async (msg: Record<string, unknown>, bin?: Uint8Array) => {
+		const r = nextR++;
+		conn.feed(frame({ ...msg, r }, bin));
+		await conn.chain;
+		await new Promise((res) => setTimeout(res, 0));
+		return replies.find((x) => x.r === r) ?? replies.find((x) => x.lost);
+	};
+	return { renderer, conn, req, replies, counters, isClosed: () => closed };
+}
+
+test("security #20373: descriptor binding validation rejects non-integers/duplicates and never hangs settle", async () => {
+	const { req } = makeVkClient();
+	// Mixing string/float binding keys with count 0 previously caused an infinite loop in settle()
+	const badStr = await req({ op: "vkCreateDescriptorSetLayout", id: 1, bindings: [{ binding: "9", descriptorType: 6, descriptorCount: 0 }] });
+	assert.match(badStr.err, /binding/);
+	const badFloat = await req({ op: "vkCreateDescriptorSetLayout", id: 2, bindings: [{ binding: 9.5, descriptorType: 6, descriptorCount: 1 }] });
+	assert.match(badFloat.err, /binding/);
+	const badDup = await req({
+		op: "vkCreateDescriptorSetLayout",
+		id: 3,
+		bindings: [
+			{ binding: 0, descriptorType: 6, descriptorCount: 1 },
+			{ binding: 0, descriptorType: 6, descriptorCount: 1 },
+		],
+	});
+	assert.match(badDup.err, /duplicate/);
+	const badNonArr = await req({ op: "vkCreateDescriptorSetLayout", id: 4, bindings: { length: 100 } });
+	assert.match(badNonArr.err, /must be an array/);
+
+	// Valid layout with count-0 binding followed by count-1 binding settles cleanly
+	assert.equal((await req({
+		op: "vkCreateDescriptorSetLayout",
+		id: 10,
+		bindings: [
+			{ binding: 0, descriptorType: 6, descriptorCount: 0 },
+			{ binding: 1, descriptorType: 6, descriptorCount: 1 },
+		],
+	})).err, undefined);
+	assert.equal((await req({ op: "vkAllocateDescriptorSets", sets: [{ id: 11, layout: 10 }] })).err, undefined);
+	// Array-like descriptorWrites or imageInfo rejected
+	const badWrite = await req({
+		op: "vkUpdateDescriptorSets",
+		descriptorWrites: [{ dstSet: 11, dstBinding: 0, descriptorType: 6, descriptorCount: 5, bufferInfo: { length: 1e9 } }],
+	});
+	assert.match(badWrite.err, /must be an array/);
+	// Overflow past last binding errors cleanly without hanging
+	const pastEnd = await req({
+		op: "vkUpdateDescriptorSets",
+		descriptorWrites: [{ dstSet: 11, dstBinding: 0, descriptorType: 6, descriptorCount: 2, bufferInfo: [{ buffer: 1 }, { buffer: 1 }] }],
+	});
+	assert.match(pastEnd.err, /past the last binding/);
+});
+
+test("security #20408: array-like {length: 4e9} rejected in specValues and vkCmdUpdateBuffer (and 64 KiB cap enforced)", async () => {
+	// Direct specValues check
+	assert.throws(() => specValues({ mapEntries: [{ constantID: 0, offset: 0, size: 4 }], data: { length: 4_000_000_000 } }, new Map()), /must be an array/);
+	assert.throws(() => specValues({ mapEntries: { length: 100 }, data: [0, 0, 0, 0] }, new Map()), /must be an array/);
+	// Valid specValues works
+	assert.deepEqual(specValues({ mapEntries: [{ constantID: 1, offset: 0, size: 4 }], data: [42, 0, 0, 0] }, new Map([[1, "u"]])), { 1: 42 });
+
+	// vkCmdUpdateBuffer with array-like {length: 4e9}
+	const c1 = makeVkClient();
+	assert.equal((await c1.req({ op: "vkCreateBuffer", id: 1, size: 128, usage: 0x20 })).err, undefined);
+	const r1 = await c1.req({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdUpdateBuffer", dstBuffer: 1, dstOffset: 0, data: { length: 4_000_000_000 } }] });
+	assert.match(r1.err || r1.lost, /must be an array/);
+
+	// vkCmdUpdateBuffer > 65536 bytes
+	const c2 = makeVkClient();
+	assert.equal((await c2.req({ op: "vkCreateBuffer", id: 1, size: 131072, usage: 0x20 })).err, undefined);
+	const r2 = await c2.req({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdUpdateBuffer", dstBuffer: 1, dstOffset: 0, data: new Array(VK_MAX_UPDATE_BUFFER + 4).fill(0) }] });
+	assert.match(r2.err || r2.lost, /exceeds 65536/);
+});
+
+test("security #20407: vkCreateImage validates extent/mipLevels/arrayLayers and clearImage caps passes", async () => {
+	const { req } = makeVkClient();
+	assert.match((await req({ op: "vkCreateImage", id: 1, format: 37, extent: { width: 4, height: 4, depth: 1 }, mipLevels: 1e9 })).err, /mipLevels/);
+	assert.match((await req({ op: "vkCreateImage", id: 2, format: 37, extent: { width: 4, height: 4, depth: 1 }, arrayLayers: 1e9 })).err, /arrayLayers/);
+	assert.match((await req({ op: "vkCreateImage", id: 3, format: 37, extent: { width: 4, height: 4, depth: 1 }, mipLevels: 5 })).err, /exceeds max/);
+	assert.match((await req({ op: "vkCreateImage", id: 4, format: 37, extent: { width: 99999, height: 4, depth: 1 } })).err, /extent\.width/);
+
+	// Valid layered image (512 layers), clearing all layers exceeds per-command clearImage cap (256)
+	assert.equal((await req({ op: "vkCreateImage", id: 5, format: 37, extent: { width: 4, height: 4, depth: 1 }, mipLevels: 1, arrayLayers: 512 })).err, undefined);
+	const clr = await req({ op: "vkQueueSubmit", cmds: [{ c: "vkCmdClearColorImage", image: 5, ranges: [{ baseMipLevel: 0, levelCount: 1, baseArrayLayer: 0, layerCount: 512 }] }] });
+	assert.match(clr.err || clr.lost, /clearImage pass count/);
+});
+
+test("security #20376 & #20411: indirect draw, clearAttachments budgets, and clearPipeline aspectMask/cache cap", async () => {
+	// Helper to set up a render pass + framebuffer + pipeline
+	const setupPass = async () => {
+		const cl = makeVkClient();
+		assert.equal((await cl.req({ op: "vkCreateImage", id: 1, format: 37, extent: { width: 16, height: 16, depth: 1 } })).err, undefined);
+		assert.equal((await cl.req({ op: "vkCreateImageView", id: 2, image: 1, format: 37 })).err, undefined);
+		assert.equal((await cl.req({ op: "vkCreateRenderPass", id: 3, attachments: [{ format: 37, loadOp: 0, storeOp: 0 }], subpasses: [{ colorAttachments: [{ attachment: 0 }] }] })).err, undefined);
+		assert.equal((await cl.req({ op: "vkCreateFramebuffer", id: 4, renderPass: 3, attachments: [2], width: 16, height: 16, layers: 1 })).err, undefined);
+		assert.equal((await cl.req({ op: "vkCreateBuffer", id: 5, size: 1 << 20, usage: 0x100 })).err, undefined);
+		assert.equal((await cl.req({ op: "vkCreateShaderModule", id: 6 }, new Uint8Array(20))).err, undefined);
+		assert.equal((await cl.req({ op: "vkCreatePipelineLayout", id: 7, setLayouts: [] })).err, undefined);
+		assert.equal((await cl.req({ op: "vkCreateGraphicsPipelines", id: 8, layout: 7, renderPass: 3, subpass: 0, stages: [{ stage: 1, module: 6, name: "main" }] })).err, undefined);
+		return cl;
+	};
+
+	// Uncapped vkCmdDrawIndirect rejected
+	const c1 = await setupPass();
+	const r1 = await c1.req({
+		op: "vkQueueSubmit",
+		cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 3, framebuffer: 4 },
+			{ c: "vkCmdBindPipeline", pipeline: 8 },
+			{ c: "vkCmdDrawIndirect", buffer: 5, offset: 0, drawCount: VK_MAX_INDIRECT_DRAWS + 1, stride: 16 },
+			{ c: "vkCmdEndRenderPass" },
+		],
+	});
+	assert.match(r1.err || r1.lost, /drawCount/);
+
+	// clearAttachments attachments * rects cap
+	const c2 = await setupPass();
+	const rects = Array.from({ length: 500 }, () => ({ rect: { offset: { x: 0, y: 0 }, extent: { width: 4, height: 4 } } }));
+	const atts = Array.from({ length: 10 }, () => ({ aspectMask: 1, colorAttachment: 0, clearValue: [0, 0, 0, 1] }));
+	const r2 = await c2.req({
+		op: "vkQueueSubmit",
+		cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 3, framebuffer: 4 },
+			{ c: "vkCmdClearAttachments", attachments: atts, rects },
+			{ c: "vkCmdEndRenderPass" },
+		],
+	});
+	assert.match(r2.err || r2.lost, /quads/);
+
+	// #20411: varying high garbage bits in aspectMask reuse a single cached clear pipeline
+	const c3 = await setupPass();
+	const before = c3.counters.renderPipelines;
+	const cmds: any[] = [{ c: "vkCmdBeginRenderPass", renderPass: 3, framebuffer: 4 }];
+	for (let i = 1; i <= 50; i++) {
+		cmds.push({
+			c: "vkCmdClearAttachments",
+			attachments: [{ aspectMask: (i << 8) | 1, colorAttachment: 0, clearValue: [0, 0, 0, 1] }],
+			rects: [{ rect: { offset: { x: 0, y: 0 }, extent: { width: 4, height: 4 } } }],
+		});
+	}
+	cmds.push({ c: "vkCmdEndRenderPass" });
+	assert.equal((await c3.req({ op: "vkQueueSubmit", cmds })).err, undefined);
+	assert.equal(c3.counters.renderPipelines - before, 1, "high aspectMask bits must not multiply clearPipeline entries");
+	// Invalid colorAttachment rejected
+	const rBadAtt = await c3.req({
+		op: "vkQueueSubmit",
+		cmds: [
+			{ c: "vkCmdBeginRenderPass", renderPass: 3, framebuffer: 4 },
+			{ c: "vkCmdClearAttachments", attachments: [{ aspectMask: 1, colorAttachment: 99, clearValue: [0, 0, 0, 1] }], rects: [{ rect: { offset: { x: 0, y: 0 }, extent: { width: 4, height: 4 } } }] },
+			{ c: "vkCmdEndRenderPass" },
+		],
+	});
+	assert.match(rBadAtt.err || rBadAtt.lost, /colorAttachment/);
+	// Helper cache bounded via setHelper
+	for (let i = 0; i < VK_MAX_HELPERS + 50; i++) c3.renderer.setHelper(`k:${i}`, {});
+	assert.ok(c3.renderer.helpers.size <= VK_MAX_HELPERS);
+});
+
+test("security #20430 & #20431: descriptor layout, framebuffer, and renderPass limits enforced", async () => {
+	const { req } = makeVkClient();
+	// > VK_MAX_LAYOUT_BINDINGS
+	const manyBindings = Array.from({ length: VK_MAX_LAYOUT_BINDINGS + 1 }, (_, i) => ({ binding: i, descriptorType: 6, descriptorCount: 1 }));
+	assert.match((await req({ op: "vkCreateDescriptorSetLayout", id: 1, bindings: manyBindings })).err, /exceeds limit/);
+	// > VK_MAX_LAYOUT_DESCRIPTORS total
+	const manyDescs = [
+		{ binding: 0, descriptorType: 6, descriptorCount: VK_MAX_LAYOUT_DESCRIPTORS },
+		{ binding: 1, descriptorType: 6, descriptorCount: 1 },
+	];
+	assert.match((await req({ op: "vkCreateDescriptorSetLayout", id: 2, bindings: manyDescs })).err, /total descriptors/);
+	// > VK_MAX_FB_ATTACHMENTS
+	assert.match((await req({ op: "vkCreateFramebuffer", id: 3, attachments: new Array(VK_MAX_FB_ATTACHMENTS + 1).fill(1), width: 16, height: 16 })).err, /exceeds limit/);
+	// RenderPass caps (#20431)
+	assert.match((await req({ op: "vkCreateRenderPass", id: 4, attachments: new Array(VK_MAX_RP_ATTACHMENTS + 1).fill({ format: 37 }) })).err, /exceeds limit/);
+	assert.match((await req({ op: "vkCreateRenderPass", id: 5, attachments: [{ format: 37 }], subpasses: new Array(VK_MAX_RP_SUBPASSES + 1).fill({}) })).err, /exceeds limit/);
+	assert.match((await req({ op: "vkCreateRenderPass", id: 6, attachments: [{ format: 37 }], dependencies: new Array(VK_MAX_RP_DEPENDENCIES + 1).fill({}) })).err, /exceeds limit/);
+	assert.match((await req({ op: "vkCreateRenderPass", id: 7, attachments: { length: 100 } })).err, /must be an array/);
+});
+
+test("security #20436: pipeline variants cache and bglCache are bounded", async () => {
+	const { renderer, conn, req } = makeVkClient();
+	// bglCache cap
+	for (let i = 0; i < VK_MAX_BGL_CACHE + 50; i++) {
+		conn.bgl([{ binding: i, visibility: 4, buffer: { type: "storage" } }]);
+	}
+	assert.equal(renderer.bglCache.size, VK_MAX_BGL_CACHE);
+
+	// pipeline variants cap
+	assert.equal((await req({ op: "vkCreateShaderModule", id: 1 }, new Uint8Array(20))).err, undefined);
+	assert.equal((await req({ op: "vkCreatePipelineLayout", id: 2, setLayouts: [] })).err, undefined);
+	assert.equal((await req({ op: "vkCreateGraphicsPipelines", id: 3, layout: 2, stages: [{ stage: 1, module: 1, name: "main" }], dynamicState: { dynamicStates: [6] } })).err, undefined);
+	const pipe = conn.get(3, "pipeline");
+	const sp = { colorFormats: ["rgba8unorm"], depthFormat: "depth24plus-stencil8", samples: 1, key: "rgba8unorm|depth24plus-stencil8|1" };
+	for (let i = 0; i < VK_MAX_PIPELINE_VARIANTS + 40; i++) {
+		pipelineVariant(conn, pipe, sp, { readMask: i }, undefined);
+	}
+	assert.equal(pipe.variants.size, VK_MAX_PIPELINE_VARIANTS);
+});
+
+test("security #20543: vk-shader entry point control-char injection and oversized shader rejected", async () => {
+	const spv = new Uint8Array(20);
+	assert.throws(() => validateVkShaderInput(spv, { stage: "compute", entryPoint: "main\nflipY=1" }), /control characters/);
+	assert.throws(() => validateVkShaderInput(spv, { stage: "compute", entryPoint: "main\r\nfeatures=shader-f16" }), /control characters/);
+	assert.throws(() => validateVkShaderInput(spv, { stage: "compute", entryPoint: "a".repeat(VK_MAX_ENTRY_POINT_LENGTH + 1) }), /invalid shader entry point/);
+	assert.throws(() => validateVkShaderInput(new Uint8Array(VK_MAX_SHADER_BYTES + 4), { stage: "compute", entryPoint: "main" }), /too large/);
+	// Valid input passes
+	validateVkShaderInput(spv, { stage: "compute", entryPoint: "main" });
+
+	// vkCreateShaderModule rejects > VK_MAX_SHADER_BYTES
+	const { req } = makeVkClient();
+	const big = await req({ op: "vkCreateShaderModule", id: 1 }, new Uint8Array(VK_MAX_SHADER_BYTES + 4));
+	assert.match(big.err, /too large/);
+});
+
+test("security #20154/#20176: VkHost caps queued outbound replies when guest stops reading", async () => {
+	let onConn: ((c: VsockConnection) => void) | undefined;
+	const vsock = { listen: (_p: number, h: (c: VsockConnection) => void) => ((onConn = h), { close() {} }) } as unknown as Vsock;
+	let sendFn!: (b: Uint8Array) => void;
+	class FakeRenderer {
+		connect(send: (b: Uint8Array) => void) {
+			sendFn = send;
+			return { feed() {}, close() {} };
+		}
+	}
+	const modules: VkModules = { VkRenderer: FakeRenderer, loadVkShader: async () => ({ translate() {} }) };
+	const device = { lost: new Promise(() => {}), features: [] } as unknown as VkGpuDevice;
+	const prep = prepareVk({ device }, true, { shaderWasm: new URL("file:///none.wasm"), load: async () => modules }, () => {});
+	const host = startVk(prep, vsock, () => {})!;
+	const a = fakeConn();
+	// Writable stream that never resolves writes (stalled guest)
+	(a.conn as unknown as { writable: WritableStream }).writable = new WritableStream({ write: () => new Promise(() => {}) });
+	onConn!(a.conn);
+	await host.loaded;
+	for (let i = 0; i < 50 && !sendFn; i++) await new Promise((r) => setTimeout(r, 5));
+	for (let i = 0; i <= VK_MAX_QUEUED_MESSAGES; i++) sendFn(new Uint8Array(16));
+	assert.ok(a.wasReset(), "stalled outbound reply queue must reset the connection");
+	host.shutdown();
 });

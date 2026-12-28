@@ -12,15 +12,21 @@
 // CPU shares, console-ring.ts), panic text (posted to CPU 0's host), and
 // kwemu's JIT tier: this CPU's kwemu compiles what it
 // finds hot into this instance's own function table (jit.ts), whose
-// counters it mirrors for CPU 0's stats(). Its idle blocks the thread in
+// counters it mirrors for CPU 0's stats(). The one device call it serves is
+// kwblk's submit, for reads of disks that its platform can read on this
+// thread (block.ts, F_ANY_CPU; CpuHooks); it hands the rest back to the
+// kernel, which sends them to CPU 0. Its idle blocks the thread in
 // the kernel itself (memory.atomic.wait32 on its word of pending
 // interrupts), so nothing here waits. Any other import is a kernel bug on
 // this CPU: it ends the session.
 // Universal: no node: imports, no DOM.
 
+import { DirectBlocks, type DirectDisk, type DirectReader, type DirectReadSpec } from "./block.ts";
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
-import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
+import { NATIVE_ONLY } from "./native-only.ts";
+import { ProgramHost, type ProgPeer, type SharedProgMsg } from "./programs.ts";
+import { ERRNO, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
 /**
@@ -59,8 +65,15 @@ export interface CpuBlocker {
 export interface CpuInit {
 	/** The CPU number (1..). */
 	cpu: number;
-	/** The idle task (kw_secondary_entry's argument). */
+	/** The idle task (kw_secondary_entry's argument), unless `go` brings it. */
 	idle: bigint;
+	/**
+	 * A thread started before the kernel asks for it (Kernel.startCpu()):
+	 * it instantiates the module, then waits until [0] is 1 (wasm_cpu_start)
+	 * and takes the idle task from the BigInt64 at [1] (bytes 8..15). One
+	 * that fails before then sets [0] to 2 (compareExchange, as the host).
+	 */
+	go?: Int32Array;
 	/**
 	 * The kernel is a restored snapshot: enter kw_secondary_resume, which
 	 * runs the CPU's saved idle task on, instead of kw_secondary_entry
@@ -103,6 +116,16 @@ export interface CpuInit {
 	console: SharedArrayBuffer;
 	/** What a full ring makes this CPU do: wait for the reader, or post the records to CPU 0's host. */
 	consoleFull: ConsoleFull;
+	/** Disks whose reads this CPU's host may serve itself (BlockHost.directDisks; block.ts, F_ANY_CPU). */
+	blocks?: DirectDisk[];
+	/** Where this CPU counts those reads (DIRECT_COUNTER_WORDS on a SharedArrayBuffer), for CPU 0's stats. */
+	blockCounters?: Float64Array;
+}
+
+/** What the platform's CPU entry adds (Node: cpu-entry.ts). */
+export interface CpuHooks {
+	/** Open a disk of CpuInit.blocks for synchronous reads on this thread, or undefined if this platform cannot. */
+	openDirectRead?(spec: DirectReadSpec): DirectReader | undefined;
 }
 
 /** Messages from a CPU to CPU 0's host. */
@@ -115,17 +138,20 @@ export type CpuMessage =
 	| { t: "log"; msg: string }
 	| { t: "exit"; code: number }
 	| { t: "fatal"; msg: string }
-	| { t: "trap"; error: string };
+	| { t: "trap"; error: string }
+	| { t: "prog"; msg: SharedProgMsg };
 
 /** CPU 0's handle on a started CPU (Platform.spawnCpu). */
 export interface CpuEndpoint {
 	listen(h: { message: (msg: CpuMessage) => void; error: (e: unknown) => void }): void;
+	post(msg: SharedProgMsg): void;
 	terminate(): void;
 }
 
 /** This CPU's way to CPU 0's host. */
 export interface CpuPort {
 	post(msg: CpuMessage, transfer?: ArrayBuffer[]): void;
+	onProg?(handler: (msg: SharedProgMsg) => void): void;
 }
 
 /**
@@ -192,7 +218,7 @@ const CLOCK_THREAD_CPUTIME = 3;
 const IPI_STOP = 1 << 26;
 
 /** Run CPU `init.cpu` on this thread until the session ends (the owner terminates the thread). */
-export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
+export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {}): Promise<void> {
 	const { cpu, memory, module, clock } = init;
 	const i32 = new Int32Array(memory.buffer);
 	// The session ends here: stop CPU 0 (the stop IPI, which the kernel
@@ -203,9 +229,12 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 		Atomics.or(i32, init.irqWord0 >> 2, IPI_STOP);
 		Atomics.notify(i32, init.irqWord0 >> 2);
 	};
+	// A thread still waiting for its turn (CpuInit.go) that fails claims
+	// its go word (2) instead: the host drops it and starts its CPU afresh,
+	// and the session, CPU 0 included, runs on.
 	const fatal = (msg: string) => {
 		port.post({ t: "fatal", msg: `CPU ${cpu}: ${msg}` });
-		stopCpu0();
+		if (!init.go || Atomics.compareExchange(init.go, 0, 0, 2) !== 0) stopCpu0();
 	};
 	// JSPI is per thread in principle (a browser's worker may lack what its page has).
 	if (typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function") {
@@ -229,10 +258,12 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 	// "post": a batch out of the full ring, for CPU 0's host (transferred).
 	const postBatch = (b: ConsoleBatch) => port.post({ t: "out", seq: b.seq, bytes: b.bytes }, [b.bytes.buffer as ArrayBuffer]);
 	let exited = false;
+	let programs: ProgramHost | undefined;
 	let retFromFork!: (prev: bigint, next: bigint) => Promise<unknown>;
 	const trap = (e: unknown) => {
-		if (exited || e === STACK_DROPPED) return;
+		if (exited) return;
 		exited = true;
+		programs?.close();
 		port.post({ t: "trap", error: `CPU ${cpu}: ${errorText(e)}` });
 		stopCpu0();
 	};
@@ -289,12 +320,14 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 		proc_exit: new WebAssembly.Suspending((code: number) => {
 			if (!exited) {
 				exited = true;
+				programs?.close();
 				port.post({ t: "exit", code });
 				stopCpu0();
 			}
 			return never();
 		}),
 	};
+	const blocks = new DirectBlocks(init.blocks, hooks.openDirectRead, init.blockCounters);
 	// This instance's own table (attached below, before the kernel runs
 	// here) and its own modules: kwemu's state for this CPU is used only
 	// by this instance.
@@ -302,11 +335,24 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 		enabled: init.jit, memory: () => memory, memory64: () => init.memory64, mirror: init.jitMirror,
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
 	});
+	programs = new ProgramHost({
+		memory: () => memory,
+		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
+	});
+	const progPeer: ProgPeer = { post: (msg) => port.post({ t: "prog", msg }) };
+	programs.addPeer(progPeer);
+	port.onProg?.((msg) => programs!.onPeerMessage(msg, progPeer));
+	const stackEnded = (e: unknown) => programs!.stackEnded(e, trap);
 	const unkernel: Record<string, unknown> = {
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		wasm_cpu_count: (): number => init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs
+		...NATIVE_ONLY,
 		...jit.imports(),
+		...programs.imports(),
+		// kwblk on this CPU: reads of F_ANY_CPU disks, served here; anything
+		// else goes back to the kernel, which hands it to CPU 0.
+		wasm_driver_block_submit: (req: bigint): number => blocks.submit(dv(), u8(), req, (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` })),
 		// A task started on a fresh stack on another CPU: its old one here never runs again.
 		wasm_stack_drop(task: bigint): void {
 			dropStack(resumers, task);
@@ -324,7 +370,7 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 			if (isNew) {
 				dropStack(resumers, next);
 				queueMicrotask(() => {
-					retFromFork(prev, next).then(() => trap(new Error("task returned from ret_from_fork")), trap);
+					retFromFork(prev, next).then(() => trap(new Error("task returned from ret_from_fork")), stackEnded);
 				});
 			} else {
 				const resume = resumers.get(next);
@@ -363,8 +409,21 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 		return;
 	}
 	jit.attach(ex);
+	programs.attach(ex);
 	retFromFork = WebAssembly.promising(ex.ret_from_fork as (...args: unknown[]) => unknown) as typeof retFromFork;
 	const entry = WebAssembly.promising(ex[entryName] as (idle: bigint) => unknown);
+	let idle = init.idle;
+	if (init.go) {
+		const go = init.go;
+		// A pending Atomics.waitAsync does not keep Node's worker alive: a timer does, meanwhile.
+		const alive = setInterval(() => {}, 1 << 30);
+		while (Atomics.load(go, 0) === 0) {
+			const w = Atomics.waitAsync(go, 0, 0);
+			if (w.async) await w.value;
+		}
+		clearInterval(alive);
+		idle = new BigInt64Array(go.buffer)[1]!;
+	}
 	port.post({ t: "running" });
-	entry(init.idle).then(() => trap(new Error(`${entryName} returned`)), trap);
+	entry(idle).then(() => trap(new Error(`${entryName} returned`)), stackEnded);
 }

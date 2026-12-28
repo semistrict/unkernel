@@ -46,7 +46,7 @@
 //   (tap = left click); the chip at the top right switches, and is kept in
 //   localStorage. With only the relative mouse open it is always a
 //   trackpad.
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { Component, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
 	DISPLAY_WIN, displayHost, displayOpts, evdev, isRotated, localPos, pointerLocked, unturn, useFullscreen, type DisplayUiOptions,
@@ -86,6 +86,27 @@ const TRACK_GAIN = 1.5;
 const PAD_IN_WINDOW = { "--pl": "12px", "--pr": "12px", "--pt": "8px", "--pb": "12px" };
 const PAD_COVER = { "--pl": "max(12px, var(--sl))", "--pr": "max(12px, var(--sr))", "--pt": "max(8px, var(--st))", "--pb": "max(12px, var(--sb))" };
 const PAD_TURNED = { "--pl": "max(12px, var(--st))", "--pr": "max(12px, var(--sb))", "--pt": "max(8px, var(--sr))", "--pb": "max(12px, var(--sl))" };
+
+/** Maximum valid framebuffer side accepted by the canvas renderer. */
+const MAX_DISPLAY_DIM = 4096;
+const validDims = (w: number, h: number) => Number.isInteger(w) && Number.isInteger(h) && w >= 1 && w <= MAX_DISPLAY_DIM && h >= 1 && h <= MAX_DISPLAY_DIM;
+
+class DisplayErrorBoundary extends Component<{ children: ReactNode }, { error: string | null }> {
+	override state: { error: string | null } = { error: null };
+	static getDerivedStateFromError(e: unknown) {
+		return { error: (e as Error)?.message ?? String(e) };
+	}
+	override render() {
+		if (this.state.error) {
+			return (
+				<div className="absolute inset-0 flex items-center justify-center bg-black p-4 font-mono text-xs text-muted">
+					Display error: {this.state.error}
+				</div>
+			);
+		}
+		return this.props.children;
+	}
+}
 
 /**
  * Rendered once in the page (App.tsx): the page-covering layer (#fb-cover,
@@ -128,7 +149,9 @@ export function Display() {
 			{/* Over the whole page, the Dock included, while it holds the content. */}
 			<div id="fb-cover" ref={setCover} className={covering ? "absolute inset-0 z-(--z-cover) overflow-hidden bg-black" : "hidden"} />
 			{live && opts && createPortal(
-				<Content opts={opts} host={host} d={d} shown={shown} turned={turned} covering={covering} portrait={ap.h > ap.w} pads={pads} />,
+				<DisplayErrorBoundary>
+					<Content opts={opts} host={host} d={d} shown={shown} turned={turned} covering={covering} portrait={ap.h > ap.w} pads={pads} />
+				</DisplayErrorBoundary>,
 				host,
 			)}
 		</>
@@ -192,10 +215,12 @@ function Picture({ opts, aw, ah, rot, live, width, height, mouse, tablet, touchM
 
 	// Repaint once per animation frame while the guest has the display open and the window is shown.
 	useEffect(() => {
-		if (!live) return;
-		const c = ref.current!;
+		if (!live || !validDims(width, height)) return;
+		const c = ref.current;
+		if (!c) return;
+		const ctx = c.getContext("2d");
+		if (!ctx) return;
 		const image = new ImageData(width, height);
-		const ctx = c.getContext("2d")!;
 		let raf = 0, shown = -1, glForce = true;
 		const paint = () => {
 			raf = 0;
@@ -321,6 +346,7 @@ function Picture({ opts, aw, ah, rot, live, width, height, mouse, tablet, touchM
 	};
 
 	// Fit into the content box: centred, aspect kept, an integer scale if that keeps >= 90% of the size.
+	if (!validDims(width, height)) return null;
 	let s = Math.min(aw / width, ah / height);
 	const whole = Math.floor(s);
 	const sharp = whole >= 1 && whole / s >= 0.9;

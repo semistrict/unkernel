@@ -41,6 +41,8 @@ export interface PeerEntry {
 	node: TailNode;
 	key: Uint8Array;
 	disco: Uint8Array | null;
+	/** Shared-in jailed peer (tailcfg.Node.IsJailed): replies to our outbound flows only. */
+	jailed: boolean;
 	/** The prefixes WireGuard has for it (its share of the assignment). */
 	allowed: string[];
 	/** Disco pongs sent in the current one-second window, and when it began. */
@@ -135,7 +137,7 @@ export class PeerTable {
 			const id = hex(key);
 			if (next.has(id)) continue;
 			const old = this.peers.get(id);
-			next.set(id, { node, key, disco, allowed: old?.allowed ?? [], pongs: old?.pongs ?? 0, pongWindow: old?.pongWindow ?? 0 });
+			next.set(id, { node, key, disco, jailed: !!node.IsJailed, allowed: old?.allowed ?? [], pongs: old?.pongs ?? 0, pongWindow: old?.pongWindow ?? 0 });
 			const own = new Set(node.Addresses);
 			const list: string[] = [];
 			for (const p of this.#acceptRoutes ? [...node.Addresses, ...node.AllowedIPs] : node.Addresses) {

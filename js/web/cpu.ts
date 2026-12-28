@@ -75,6 +75,7 @@ export function spawnWebCpu(init: CpuInit): CpuEndpoint {
 				h.error(new Error(e.message || `CPU ${init.cpu}'s worker failed to start (its script did not load, or threw before it ran)`));
 			});
 		},
+		post: (msg) => w.postMessage(msg),
 		terminate: () => w.terminate(),
 	};
 }

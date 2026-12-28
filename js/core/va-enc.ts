@@ -38,6 +38,8 @@ const BITRATE_MODE: Record<RcMode, string> = { cbr: "constant", vbr: "variable",
 const CHUNK_MAX = 63 << 20;
 /** Bytes of input pixels the host keeps per stream for surfaces that may be encoded again unchanged. */
 const KEPT_MAX = 256 << 20;
+/** Maximum video frame dimension accepted for encoding and blank input allocation. */
+const MAX_ENC_DIM = 4096;
 /** Stall timer: no output for this long (8 encode latencies, 100 ms to 2 s; 1 s before the first) with frames in the encoder: flushed. */
 const STALL = [100, 2000, 1000] as const;
 /** Encoders made again in a row without an output, after which the pictures owed fail (each new picture still tries once). */
@@ -136,7 +138,7 @@ export function vp9Encoder(): EncoderAdapter {
 			const srcWidth = u32(pic, 0), srcHeight = u32(pic, 4);
 			let width = u32(pic, 8), height = u32(pic, 12);
 			if (!width || !height) (width = srcWidth), (height = srcHeight);
-			for (const v of [srcWidth, srcHeight, width, height]) if (!(v >= 1 && v <= 16384)) throw new Error(`a frame of ${srcWidth}x${srcHeight} encoded as ${width}x${height}`);
+			for (const v of [srcWidth, srcHeight, width, height]) if (!(v >= 1 && v <= MAX_ENC_DIM)) throw new Error(`a frame of ${srcWidth}x${srcHeight} encoded as ${width}x${height}`);
 			const refFlags = u32(pic, 56), picFlags = u32(pic, 60);
 			return {
 				width, height, srcWidth, srcHeight,
@@ -425,7 +427,8 @@ export class VaEncoders {
 	#kept = new Map<number, { gen: number; data: Uint8Array; pitch: number; width: number; height: number }>();
 	#keptBytes = 0;
 	#warned = new Set<string>();
-	#black = new Map<string, Uint8Array>();
+	/** At most one cached blank NV12 frame (replaced when dimensions change). */
+	#black: { key: string; data: Uint8Array } | null = null;
 	#closed = false;
 	#injections: { what: "reclaim" | "error" | "flush"; every: number; left: number; n: number }[] = [];
 
@@ -449,7 +452,7 @@ export class VaEncoders {
 		const sup = await this.#h.support();
 		if (!kind || !sup.profiles.includes(kind.profile)) return { err: `profile ${m.profile} has no encoder here` };
 		const w = Number(m.width), h = Number(m.height);
-		if (!(Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 && w <= 16384 && h <= 16384)) return { err: `a bad size ${m.width}x${m.height}` };
+		if (!(Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 && w <= MAX_ENC_DIM && h <= MAX_ENC_DIM)) return { err: `a bad size ${m.width}x${m.height}` };
 		const modes = sup.modes[kind.profile] ?? [];
 		const mode: RcMode = modes.includes(m.rc) ? m.rc : modes[0]!;
 		const base = this.#h.hardwareAcceleration;
@@ -507,6 +510,7 @@ export class VaEncoders {
 		this.#ctxs.clear();
 		this.#kept.clear();
 		this.#keptBytes = 0;
+		this.#black = null;
 		this.#h.stats.keptBytes = 0;
 	}
 
@@ -607,6 +611,9 @@ export class VaEncoders {
 				// resolved when the decoded picture is done (synchronously then: its frame is open only during the call)
 				this.#h.source(id, surface, (s) => this.#resolved(c, job, s));
 			} else {
+				if (params.srcWidth > c.width || params.srcHeight > c.height || params.srcWidth > MAX_ENC_DIM || params.srcHeight > MAX_ENC_DIM) {
+					throw new Error(`blank input ${params.srcWidth}x${params.srcHeight} exceeds context ${c.width}x${c.height}`);
+				}
 				st.black++;
 				job.input = this.#blackInput(params.srcWidth, params.srcHeight);
 				job.ready = true;
@@ -670,13 +677,17 @@ export class VaEncoders {
 	}
 
 	#blackInput(w: number, h: number): Input {
+		if (!(Number.isInteger(w) && Number.isInteger(h) && w >= 1 && h >= 1 && w <= MAX_ENC_DIM && h <= MAX_ENC_DIM)) {
+			throw new Error(`invalid blank input size ${w}x${h}`);
+		}
 		const pitch = (w + 63) & ~63, key = `${w}x${h}`;
-		let data = this.#black.get(key);
+		let data = this.#black?.key === key ? this.#black.data : undefined;
 		if (!data) {
 			data = new Uint8Array(pitch * h + pitch * ((h + 1) >> 1));
 			data.fill(16, 0, pitch * h);
 			data.fill(128, pitch * h);
-			this.#black.set(key, data);
+			// Keep at most one cached blank frame, replacing any previous dimensions.
+			this.#black = { key, data };
 		}
 		return { kind: "nv12", data, pitch, uv: pitch * h, width: w, height: h };
 	}

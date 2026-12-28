@@ -8,7 +8,7 @@ decoder), `opexec.zig` (semantics, `runOps`), `tier.zig` (block hooks,
 `run`, coherence), `tier_tests.zig`.
 
 The block cache is ISA-neutral (`src/emu/kwemu.zig`, kwemu.md,
-Interpreter): `Cpu.lookupIn(D, pc)` with the 2-way block table, exec-TLB
+Interpreter): `Cpu.lookupIn(D, pc)` with the 4-way block table, exec-TLB
 generations, revalidation, the code-page filter and the op arena. `D` is
 the tier's hook type (`tier.Blocks`: `decode`, `validate`, `check` (pc
 alignment), `max_slots`). Everything that reads a block's ops goes
@@ -78,7 +78,7 @@ table.
 - **`generic`** runs `decode.exec` (the reference) on the raw word with pc
   set. It is what has no op: system instructions (MRS/MSR other than
   TPIDR_EL0, DMB/DSB on SMP (on one CPU they are `nop`), CLREX, DC, IC,
-  ISB), exclusives, LDAR/STLR, LSE, all FP and AdvSIMD data processing,
+  ISB), exclusives, LDAR/STLR, LDAPUR/STLUR, LSE, all FP and AdvSIMD data processing,
   structure loads and stores, LDP of S/D, crypto, CRC32, and every
   reserved or unallocated encoding (the reference raises ILLEGAL). In
   qemu traces of ash, sort, gzip and apk, 0.6% of executed instructions
@@ -157,7 +157,7 @@ there. The epoch exists only in atomics builds and the unit tests (two
 plain load per block end (not an atomic one: JavaScriptCore runs a wasm
 atomic load as a read-modify-write, and every CPU polling the one word
 that way ran user code on 4 CPUs at 0.35x of one, iPhone 15 Pro,
-2026-11-23; the word has 128 bytes to itself), and a full retire (512 exec-TLB entries, then
+2026-11-23; the word has 128 bytes to itself), and a full retire (2048 exec-TLB entries, then
 one compare of raw words per block used again) per observed bump.
 
 Alternatives not taken: checking the epoch only at ISB and kw_run entry
@@ -184,8 +184,9 @@ countdowns and compiled code across resets:
   ops `op_gone`), and a re-decode of the same pc and host goes on
   counting. Compiled blocks' ops are in the tenured ring, so their code
   survives.
-- The block table replaces the way with less countdown progress
-  (`jitcore.victim`); the survivor loses half its progress. Without this
+- The block table replaces an empty way, else the way with least
+  countdown progress (`jitcore.victim`; ties rotate); one surviving
+  counting way loses half its progress. Without this
   conflict evictions lost 420M instructions of progress per npm command,
   and evicted region members failed their checked entry 1.16M times.
 - The tenured part is a ring: a plain area that freed every module when
@@ -196,13 +197,18 @@ countdowns and compiled code across resets:
   ring).
 
 **Marking decoded code.** Every decode marks its 64-byte chunks in the
-page's mark (`markCode`; kwemu.md, Coherence). The write TLB (1024
-entries) is scanned only when a page gets its first marked chunk (or gets
-bits again after stores cleared them all); later fills look the page up.
-Scanning on every mark was 12% of npm's busy host time. Marks are exact
+page's mark (`markCode`; kwemu.md, Coherence). The page's write-TLB
+entries are flagged only when it gets its first marked chunk (or gets
+bits again after stores cleared them all), found through a reverse map
+from host page to write-TLB entries; later fills look the page up.
+Scanning the write TLB on every mark was 12% of npm's busy host time,
+and a scan per first chunk grew with the TLB (16384 entries: npm 18%
+slower, 2026-12-04). Marks are exact
 per page, 4096 in sets of 8 ways; a page that finds its set full evicts
 another page's mark and retires that page's generations (its blocks
-revalidate and mark again before they run). The filter it replaced
+revalidate and mark again before they run). Every 255 stores that miss
+a page's marked chunks check whether an exec-TLB entry still maps the
+page; if none does, its marks go (kwemu.md, Coherence). The filter it replaced
 (2026-12-01) had 4096 direct-mapped slots, and a slot two pages shared
 was wild: it flagged the stores of every page hashing to it, and a store
 into one of its chunks retired every exec-TLB generation. In a stats
@@ -227,7 +233,12 @@ mark 0-11 times per command.
 
 - `tier_tests.zig`: stores into the running block and into a cached block,
   through a writable alias of an exec-only mapping, and into more code
-  pages than a mark set has ways; a kernel rewrite with and without a flush; a COW
+  pages than a mark set has ways; stale marks (a frame whose code is gone,
+  stored into as data: the marks go after the bound, compiled stores stop
+  handing back; a page with valid code keeps them, also under a self-loop
+  that stores into its own page and then rewrites itself; a nursery reset
+  marks only valid tenured blocks; one CPU dropping its marks while
+  another keeps them); a kernel rewrite with and without a flush; a COW
   copy; set_pgd; IC IVAU on this CPU, on another `kw_cpu` (fails without
   the epoch) and from another thread while the first CPU spins in kw_run;
   faults in a block and in the second half of a store pair; every budget

@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 00:01:38 +0000
+Subject: [PATCH] wasm: kw_irq_pending() without SMP
+
+The program linked into the kernel asks what is pending before it polls or
+sleeps, and a kernel for one CPU did not compile for want of it.
+---
+ arch/wasm/include/asm/irqflags.h | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/wasm/include/asm/irqflags.h b/arch/wasm/include/asm/irqflags.h
+--- a/arch/wasm/include/asm/irqflags.h
++++ b/arch/wasm/include/asm/irqflags.h
+@@ -26,6 +26,14 @@ static inline void arch_local_irq_restore(unsigned long flags)
+ {
+ 	*(volatile unsigned long *)&wasm_irq_flags = flags;
+ }
++
++/* What the host has set (asm/irq.h). */
++extern unsigned int wasm_host_irqs;
++
++static __always_inline unsigned int kw_irq_pending(void)
++{
++	return *(volatile unsigned int *)&wasm_host_irqs;
++}
+ #else
+ #include <asm/asm.h>
+ 

@@ -151,8 +151,17 @@ function swapLockOf(root: string): SwapLock {
 /** Every directory on the way from `root` to `rp` is one (lstat), not a symlink that the host would follow. */
 async function realParents(root: string, rp: string, p: string): Promise<void> {
 	for (let at = rp.lastIndexOf("/"); at > root.length; at = rp.lastIndexOf("/", at - 1)) {
-		if (!(await lstat(rp.slice(0, at))).isDirectory()) throw new FsError("ESTALE", `${p}: a directory on its path is no longer one`);
+		const st = await lstat(rp.slice(0, at));
+		if (!st.isDirectory()) {
+			throw new FsError(st.isSymbolicLink() ? "ESTALE" : "ENOTDIR", `${p}: a directory on its path is no longer one`);
+		}
 	}
+}
+
+function isWithinRoot(targetReal: string, rootReal: string): boolean {
+	if (targetReal === rootReal) return true;
+	const prefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+	return targetReal.startsWith(prefix);
 }
 
 /** An open host file for the guest: positional reads and writes on one FileHandle (it survives renames and unlink). */
@@ -210,6 +219,10 @@ async function openRegular(p: string, flags: number, mode?: number): Promise<FsF
 /** A host directory as an Fs (see the top of this file). Mount it with { readOnly: true } to refuse changes. */
 export function nodeFs(dir: string): Fs {
 	const root = path.resolve(dir);
+	let rootReal = root;
+	try {
+		rootReal = realpathSync(root);
+	} catch {}
 	const lock = swapLockOf(root);
 	const real = (p: string): string => {
 		if (!p.startsWith("/") || p.includes("\0") || p.split("/").some((c) => c === ".." || c === ".")) throw new FsError("EINVAL", `bad path ${JSON.stringify(p)}`);
@@ -217,13 +230,54 @@ export function nodeFs(dir: string): Fs {
 		if (WINDOWS && /[\\:]/.test(p)) throw new FsError("EINVAL", `bad path ${JSON.stringify(p)}`);
 		return p === "/" ? root : root + p;
 	};
+	/**
+	 * Verify on every operation that `p` and every intermediate component stay within `rootReal`
+	 * without traversing symlinks (defends against concurrent swaps via a second/nested mount or host).
+	 */
+	const confine = async (p: string, checkSelfDir = false): Promise<string> => {
+		const rp = real(p);
+		await realParents(root, rp, p);
+		const parentPath = p === "/" ? root : path.dirname(rp);
+		let parentReal: string;
+		try {
+			parentReal = await fsp.realpath(parentPath);
+		} catch (e) {
+			throw e;
+		}
+		if (!isWithinRoot(parentReal, rootReal)) {
+			throw new FsError("ESTALE", `${p}: parent resolves outside mount root`);
+		}
+		if (checkSelfDir) {
+			const st = await lstat(rp);
+			if (!st.isDirectory()) {
+				throw new FsError(st.isSymbolicLink() ? "ESTALE" : "ENOTDIR", `${p}: not a directory`);
+			}
+			const selfReal = await fsp.realpath(rp);
+			if (!isWithinRoot(selfReal, rootReal)) {
+				throw new FsError("ESTALE", `${p}: directory resolves outside mount root`);
+			}
+		}
+		return rp;
+	};
+	const openConfined = async (p: string, flags: number, mode?: number): Promise<FsFile> => {
+		const rp = await confine(p);
+		const file = await openRegular(rp, flags, mode);
+		try {
+			await confine(p);
+		} catch (e) {
+			await Promise.resolve(file.close?.()).catch(() => {});
+			throw e;
+		}
+		return file;
+	};
 	return {
 		async getattr(p) {
-			return attrOf(await lstat(real(p)));
+			const rp = await confine(p);
+			return attrOf(await lstat(rp));
 		},
 		async readdir(p) {
-			const dir = real(p);
-			const list = await fsp.readdir(dir, { encoding: "buffer" });
+			const dirPath = await confine(p, true);
+			const list = await fsp.readdir(dirPath, { encoding: "buffer" });
 			const out: Array<FsDirEntry | undefined> = [];
 			// lstat each entry, so that the guest's d_ino (ls -i) is the inode number stat shows.
 			for (let i = 0; i < list.length; i += 64) {
@@ -234,15 +288,16 @@ export function nodeFs(dir: string): Fs {
 					} catch {
 						return undefined; // not UTF-8: the guest could not name it
 					}
-					const a = await lstat(`${dir}/${name}`).then(attrOf, () => undefined);
+					const a = await lstat(`${dirPath}/${name}`).then(attrOf, () => undefined);
 					return a && { name, type: a.type, ino: a.ino, dev: a.dev };
 				})));
 			}
 			return out.filter((e) => e !== undefined);
 		},
 		async readlink(p) {
+			const rp = await confine(p);
 			try {
-				return utf8.decode(await fsp.readlink(real(p), { encoding: "buffer" }));
+				return utf8.decode(await fsp.readlink(rp, { encoding: "buffer" }));
 			} catch (e) {
 				if (e instanceof TypeError) throw new FsError("EILSEQ", "a link target that is not UTF-8");
 				throw e;
@@ -250,22 +305,33 @@ export function nodeFs(dir: string): Fs {
 		},
 		open(p, flags) {
 			const acc = flags.write ? (flags.read ? O_RDWR : O_WRONLY) : O_RDONLY;
-			return openRegular(real(p), acc | (flags.truncate ? O_TRUNC : 0));
+			return openConfined(p, acc | (flags.truncate ? O_TRUNC : 0));
 		},
 		create(p, mode) {
-			return openRegular(real(p), O_RDWR | O_CREAT | O_EXCL, mode);
+			return openConfined(p, O_RDWR | O_CREAT | O_EXCL, mode);
 		},
 		async mkdir(p, mode) {
-			await fsp.mkdir(real(p), { mode });
+			const rp = await confine(p);
+			await fsp.mkdir(rp, { mode });
 		},
 		async symlink(p, target) {
-			await lock.swap(() => fsp.symlink(target, real(p)));
+			await lock.swap(async () => {
+				const rp = await confine(p);
+				await fsp.symlink(target, rp);
+			});
 		},
 		async remove(p, isDir) {
-			await lock.swap(() => (isDir ? fsp.rmdir(real(p)) : fsp.unlink(real(p))));
+			await lock.swap(async () => {
+				const rp = await confine(p);
+				await (isDir ? fsp.rmdir(rp) : fsp.unlink(rp));
+			});
 		},
 		async rename(from, to) {
-			await lock.swap(() => fsp.rename(real(from), real(to)));
+			await lock.swap(async () => {
+				const src = await confine(from);
+				const dst = await confine(to);
+				await fsp.rename(src, dst);
+			});
 		},
 		async link(target, p) {
 			// A hard link names a file for good, so neither path may lead outside this directory: every
@@ -274,9 +340,7 @@ export function nodeFs(dir: string): Fs {
 			// (SwapLock: no rename, remove or symlink runs), and a swap by the host between the calls is
 			// undone: the new name must be the file that was checked.
 			await lock.alone(async () => {
-				const from = real(target), to = real(p);
-				await realParents(root, from, target);
-				await realParents(root, to, p);
+				const from = await confine(target), to = await confine(p);
 				const want = await lstat(from);
 				if (!want.isFile()) throw new FsError("EPERM", `a hard link to something that is not a regular file: ${target}`);
 				await fsp.link(from, to);
@@ -288,7 +352,7 @@ export function nodeFs(dir: string): Fs {
 			});
 		},
 		async setattr(p, attr) {
-			const rp = real(p);
+			const rp = await confine(p);
 			const st = await fsp.lstat(rp);
 			if (st.isSymbolicLink()) {
 				// Only times can change on a link itself (Linux has no lchmod); never touch its target.
@@ -298,16 +362,23 @@ export function nodeFs(dir: string): Fs {
 				return;
 			}
 			if (attr.size !== undefined) {
-				const f = await openRegular(rp, O_WRONLY);
+				const f = await openConfined(p, O_WRONLY);
 				try {
 					await f.setattr!({ size: attr.size });
 				} finally {
 					await f.close!();
 				}
 			}
-			if (attr.mode !== undefined) await fsp.chmod(rp, attr.mode);
-			if (attr.atimeMs !== undefined || attr.mtimeMs !== undefined)
+			if (attr.mode !== undefined) {
+				await confine(p);
+				if ((await fsp.lstat(rp)).isSymbolicLink()) throw new FsError("ESTALE", `${p}: swapped for a symlink`);
+				await fsp.chmod(rp, attr.mode);
+			}
+			if (attr.atimeMs !== undefined || attr.mtimeMs !== undefined) {
+				await confine(p);
+				if ((await fsp.lstat(rp)).isSymbolicLink()) throw new FsError("ESTALE", `${p}: swapped for a symlink`);
 				await fsp.utimes(rp, (attr.atimeMs ?? st.atimeMs) / 1000, (attr.mtimeMs ?? st.mtimeMs) / 1000);
+			}
 		},
 		async statfs(): Promise<FsStatFs> {
 			const s = await fsp.statfs(root);

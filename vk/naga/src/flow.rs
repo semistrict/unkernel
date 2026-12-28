@@ -33,71 +33,106 @@
 // unchanged module when the result does not validate (an expression the
 // continuing block uses moved into a branch).
 
-use naga::{Block, Function, Handle, Module, Statement};
-
-// Functions that may execute a control barrier (a handful at most).
-type Set = Vec<Handle<Function>>;
+use naga::{Block, Module, Statement};
 
 pub fn uniform_loop_continues(module: &mut Module) -> bool {
-	// Functions that may execute a control barrier, transitively.
-	let mut bar: Set = Vec::new();
-	loop {
-		let add: Vec<Handle<Function>> = module.functions.iter().filter(|(h, f)| !bar.contains(h) && has_barrier(&f.body, &bar)).map(|(h, _)| h).collect();
-		if add.is_empty() {
-			break;
+	// Functions that may execute a control barrier, transitively: linear
+	// reverse-call-graph propagation from direct barrier sites.
+	let n = module.functions.len();
+	let mut bar = vec![false; n];
+	let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+	let mut worklist: Vec<usize> = Vec::new();
+	for (h, f) in module.functions.iter() {
+		let idx = h.index();
+		let mut direct = false;
+		scan_block(&f.body, idx, &mut direct, &mut callers);
+		if direct {
+			bar[idx] = true;
+			worklist.push(idx);
 		}
-		bar.extend(add);
+	}
+	while let Some(callee) = worklist.pop() {
+		for &caller in &callers[callee] {
+			if !bar[caller] {
+				bar[caller] = true;
+				worklist.push(caller);
+			}
+		}
 	}
 	let mut changed = false;
 	for (_, f) in module.functions.iter_mut() {
-		changed |= walk(&mut f.body, &bar);
+		changed |= walk(&mut f.body, &bar).0;
 	}
 	for ep in module.entry_points.iter_mut() {
-		changed |= walk(&mut ep.function.body, &bar);
+		changed |= walk(&mut ep.function.body, &bar).0;
 	}
 	changed
 }
 
-// Whether the block may execute a control barrier (or a
-// workgroupUniformLoad, which WGSL also wants in uniform control flow).
-fn has_barrier(b: &Block, bar: &Set) -> bool {
-	b.iter().any(|s| match s {
-		Statement::ControlBarrier(_) | Statement::WorkGroupUniformLoad { .. } => true,
-		Statement::Call { function, .. } => bar.contains(function),
-		Statement::Block(x) => has_barrier(x, bar),
-		Statement::If { accept, reject, .. } => has_barrier(accept, bar) || has_barrier(reject, bar),
-		Statement::Switch { cases, .. } => cases.iter().any(|c| has_barrier(&c.body, bar)),
-		Statement::Loop { body, continuing, .. } => has_barrier(body, bar) || has_barrier(continuing, bar),
-		_ => false,
-	})
+// Collect direct barrier sites and reverse call edges in a single pass.
+fn scan_block(b: &Block, caller: usize, direct: &mut bool, callers: &mut [Vec<usize>]) {
+	for s in b.iter() {
+		match s {
+			Statement::ControlBarrier(_) | Statement::WorkGroupUniformLoad { .. } => *direct = true,
+			Statement::Call { function, .. } => callers[function.index()].push(caller),
+			Statement::Block(x) => scan_block(x, caller, direct, callers),
+			Statement::If { accept, reject, .. } => {
+				scan_block(accept, caller, direct, callers);
+				scan_block(reject, caller, direct, callers);
+			}
+			Statement::Switch { cases, .. } => {
+				for c in cases {
+					scan_block(&c.body, caller, direct, callers);
+				}
+			}
+			Statement::Loop { body, continuing, .. } => {
+				scan_block(body, caller, direct, callers);
+				scan_block(continuing, caller, direct, callers);
+			}
+			_ => {}
+		}
+	}
 }
 
-// Every loop in the block, nested ones included.
-fn walk(b: &mut Block, bar: &Set) -> bool {
+// Every loop in the block, nested ones included. Returns (changed, has_barrier).
+fn walk(b: &mut Block, bar: &[bool]) -> (bool, bool) {
 	let mut changed = false;
+	let mut any_bar = false;
 	for s in b.iter_mut() {
 		match s {
+			Statement::ControlBarrier(_) | Statement::WorkGroupUniformLoad { .. } => any_bar = true,
+			Statement::Call { function, .. } => any_bar |= bar[function.index()],
 			Statement::Loop { body, continuing, .. } => {
-				if has_barrier(body, bar) || has_barrier(continuing, bar) {
+				let (cb, bb) = walk(body, bar);
+				let (cc, bc) = walk(continuing, bar);
+				changed |= cb | cc;
+				if bb || bc {
 					changed |= restructure(body, true);
+					any_bar = true;
 				}
-				changed |= walk(body, bar);
-				changed |= walk(continuing, bar);
 			}
-			Statement::Block(x) => changed |= walk(x, bar),
+			Statement::Block(x) => {
+				let (c, bx) = walk(x, bar);
+				changed |= c;
+				any_bar |= bx;
+			}
 			Statement::If { accept, reject, .. } => {
-				changed |= walk(accept, bar);
-				changed |= walk(reject, bar);
+				let (ca, ba) = walk(accept, bar);
+				let (cr, br) = walk(reject, bar);
+				changed |= ca | cr;
+				any_bar |= ba | br;
 			}
 			Statement::Switch { cases, .. } => {
 				for c in cases.iter_mut() {
-					changed |= walk(&mut c.body, bar);
+					let (cc, bc) = walk(&mut c.body, bar);
+					changed |= cc;
+					any_bar |= bc;
 				}
 			}
 			_ => {}
 		}
 	}
-	changed
+	(changed, any_bar)
 }
 
 fn ends_in_continue(b: &Block) -> bool {
@@ -161,4 +196,41 @@ fn restructure(b: &mut Block, tail: bool) -> bool {
 		changed = true;
 	}
 	changed
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	// #20494: long call chain (4,000 functions) completes in linear time.
+	#[test]
+	fn long_call_chain_linear() {
+		use naga::{Barrier, Expression, Function, Literal, Span};
+		let mut m = Module::default();
+		let n = 4000usize;
+		// Leaf function executes a control barrier.
+		let mut leaf = Function::default();
+		leaf.body.push(Statement::ControlBarrier(Barrier::WORK_GROUP), Span::UNDEFINED);
+		let mut prev = m.functions.append(leaf, Span::UNDEFINED);
+		// Build a 4,000-deep call chain in reverse so each function calls the next.
+		for _ in 1..n {
+			let mut f = Function::default();
+			f.body.push(Statement::Call { function: prev, arguments: vec![], result: None }, Span::UNDEFINED);
+			prev = m.functions.append(f, Span::UNDEFINED);
+		}
+		// Put a loop with a continue after a call to the head of the chain.
+		let mut caller = Function::default();
+		let cond = caller.expressions.append(Expression::Literal(Literal::Bool(true)), Span::UNDEFINED);
+		let mut lp = Block::new();
+		lp.push(Statement::Call { function: prev, arguments: vec![], result: None }, Span::UNDEFINED);
+		lp.push(
+			Statement::If { condition: cond, accept: Block::from_vec(vec![Statement::Continue]), reject: Block::new() },
+			Span::UNDEFINED,
+		);
+		lp.push(Statement::Break, Span::UNDEFINED);
+		caller.body.push(Statement::Loop { body: lp, continuing: Block::new(), break_if: None }, Span::UNDEFINED);
+		m.functions.append(caller, Span::UNDEFINED);
+
+		assert!(uniform_loop_continues(&mut m));
+	}
 }

@@ -12,7 +12,13 @@
 /** The link's message types (gl/bridge/mux.js has the same for the WebSocket link). */
 export const MUX = { OPEN: 1, DATA: 2, CLOSE: 3, READY: 4, LOG: 5 } as const;
 
-const MAX = 512 << 20;
+export const GL_MAX_FRAME_BYTES = 128 << 20;
+export const GL_MAX_CLIENTS = 64;
+export const GL_MAX_STREAMS = 16;
+export const GL_MAX_QUEUED_MESSAGES = 1024;
+export const GL_MAX_QUEUED_BYTES = 64 << 20;
+
+const MAX = GL_MAX_FRAME_BYTES;
 
 /**
  * A vtest renderer as gl/bridge/README.md describes it: the wasm module's
@@ -93,12 +99,15 @@ export class Deframer {
 	#w = 0;
 
 	push(chunk: Uint8Array): void {
+		const queued = this.#w - this.#r;
+		if (queued + chunk.length > MAX + 4) throw new Error(`stream buffer exceeded ${MAX} bytes`);
 		if (this.#w + chunk.length > this.#b.length) {
 			this.#b.copyWithin(0, this.#r, this.#w);
 			this.#w -= this.#r;
 			this.#r = 0;
 			if (this.#w + chunk.length > this.#b.length) {
-				const b = new Uint8Array(Math.max(this.#b.length * 2, this.#w + chunk.length));
+				const next = Math.min(MAX + 4, Math.max(this.#b.length * 2, this.#w + chunk.length));
+				const b = new Uint8Array(next);
 				b.set(this.#b.subarray(0, this.#w));
 				this.#b = b;
 			}
@@ -115,7 +124,10 @@ export class Deframer {
 		if (this.#w - this.#r - 4 < n) return null;
 		const m = this.#b.slice(this.#r + 4, this.#r + 4 + n);
 		this.#r += 4 + n;
-		if (this.#r === this.#w) this.#r = this.#w = 0;
+		if (this.#r === this.#w) {
+			this.#r = this.#w = 0;
+			if (this.#b.length > (1 << 20)) this.#b = new Uint8Array(1 << 16);
+		}
 		return m;
 	}
 }
@@ -169,10 +181,39 @@ export class StreamHost {
 	 * stream. `log` gets the bridge's LOG messages.
 	 */
 	async serve(readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>, { log = (_: string) => {} } = {}): Promise<void> {
+		if (this.#streams >= GL_MAX_STREAMS) {
+			const err = new Error(`too many GL streams (max ${GL_MAX_STREAMS})`);
+			readable.cancel(err).catch(() => {});
+			writable.abort(err).catch(() => {});
+			throw err;
+		}
 		const writer = writable.getWriter();
 		const reader = readable.getReader();
-		// The reply direction is never held up (gl/bridge/README.md, back pressure).
-		const send: Send = (type, id, payload) => void writer.write(frame(type, id, payload)).catch(() => {});
+		let inflight = 0;
+		let queuedBytes = 0;
+		let overflowed = false;
+		// The reply direction is never held up (gl/bridge/README.md, back pressure),
+		// but is bounded so an unread guest stream cannot OOM the host.
+		const send: Send = (type, id, payload) => {
+			if (overflowed) return;
+			const bytes = frame(type, id, payload);
+			if (inflight + 1 > GL_MAX_QUEUED_MESSAGES || queuedBytes + bytes.length > GL_MAX_QUEUED_BYTES) {
+				overflowed = true;
+				const err = new Error(`GL reply queue limit exceeded (${inflight + 1} messages / ${queuedBytes + bytes.length} bytes)`);
+				reader.cancel(err).catch(() => {});
+				writer.abort(err).catch(() => {});
+				return;
+			}
+			inflight++;
+			queuedBytes += bytes.length;
+			void writer
+				.write(bytes)
+				.catch(() => {})
+				.finally(() => {
+					inflight--;
+					queuedBytes -= bytes.length;
+				});
+		};
 		const mine = new Map<number, number>(); // the stream's client id -> the renderer's
 		const deframer = new Deframer();
 		const text = new TextDecoder();
@@ -180,12 +221,17 @@ export class StreamHost {
 		send(MUX.READY, 0);
 		try {
 			for (;;) {
+				if (overflowed) throw new Error("GL reply queue limit exceeded");
 				let m: Uint8Array | null;
 				while ((m = deframer.next())) {
 					const v = new DataView(m.buffer, m.byteOffset, m.byteLength);
 					const id = v.getUint32(0, true), type = m[4]!, payload = m.subarray(5);
 					const rid = mine.get(id);
 					if (type === MUX.OPEN && rid === undefined) {
+						if (this.#routes.size >= GL_MAX_CLIENTS) {
+							send(MUX.CLOSE, id);
+							continue;
+						}
 						const r = this.#nextId++;
 						mine.set(id, r);
 						this.#routes.set(r, { id, send, mine });
@@ -207,6 +253,7 @@ export class StreamHost {
 				if (done) break;
 				deframer.push(value);
 			}
+			if (overflowed) throw new Error("GL reply queue limit exceeded");
 			writer.close().catch(() => {});
 		} catch (e) {
 			reader.cancel(e).catch(() => {});

@@ -17,7 +17,8 @@
 // Needs JSPI (WebAssembly.Suspending/promising); checkSupport() tells.
 // `gl: true` gives the guest GL through WebGL2 (virgl.mjs, loaded only then).
 
-import { createKernelOn, type CreateKernelOptions, type KernelHandle, type KernelInstance, type WorkerOption } from "./core/instance.ts";
+import { createKernelOn } from "./core/create-kernel.ts";
+import type { CreateKernelOptions, KernelHandle, KernelInstance, WorkerOption } from "./core/instance.ts";
 import type { WorkerKernel } from "./core/worker-host.ts";
 import { webPlatform } from "./web/platform.ts";
 
@@ -25,6 +26,8 @@ export * from "./core/index.ts";
 export { DATA_DISK_FENCE, DATA_DISK_NAME, DATA_DISK_VERSION, DataDiskSpaceError, IdbStore, clearMovedDataDisk, dataDiskInfo, dataDiskStore, fenceDataDisk, importDataDisk, migrateDataDisk, openDataDisk, openDistroDisk, openHttpDisk, resetDataDisk, resetHttpDisk } from "./web/disk.ts";
 export type { ClearMovedDataDiskOptions, DataDiskBackend, DataDiskInfo, DataDiskNameOptions, HttpDiskOptions, IdbStoreOptions, MigrateDataDiskOptions, OpenDataDiskOptions } from "./web/disk.ts";
 export { OpfsUnavailableError, opfsAvailable, opfsBlocker, opfsDiskBlocker } from "./web/opfs.ts";
+export { browserDirFs, hostDirectoryPickerAvailable, pickHostDirectory } from "./web/browserfs.ts";
+export type { BrowserDirFsOptions } from "./web/browserfs.ts";
 export { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB, isMobile } from "./web/memory.ts";
 export { createAudioOut } from "./web/audio.ts";
 export type { AudioOut, AudioOutOptions, AudioOutState, AudioOutStats } from "./web/audio.ts";
@@ -37,6 +40,7 @@ export { requestUserMedia, stopUserMedia } from "./web/user-media.ts";
 export type { UserMediaResult } from "./web/user-media.ts";
 export { webCpuBlocker } from "./web/cpu.ts";
 export { serveWasiPrograms } from "./web/wasi.ts";
+export { serveJsPrograms } from "./web/js.ts";
 export { WebSerialBackend, serialPortLabel, webSerial, webSerialBackend, webSerialBlocker } from "./web/serial.ts";
 export type { WebSerial, WebSerialBackendOptions, WebSerialPort } from "./web/serial.ts";
 export { WEB_BLUETOOTH_BLOCKLIST, WEB_BLUETOOTH_SERVICES, WebBluetoothCentral, gattErrorFromDom, webBluetooth, webBluetoothAvailable, webBluetoothBlocker } from "./web/bluetooth.ts";

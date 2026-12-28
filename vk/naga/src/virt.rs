@@ -423,7 +423,7 @@ pub fn virtualize(module: &mut Module, info: &naga::valid::ModuleInfo, l: &Limit
 		body.cull(body.len() - 1..);
 	}
 	let uargs: Vec<u32> = (0..f.arguments.len() as u32).filter(|i| !perv.iter().any(|p| p.0 == *i)).collect();
-	let uni = Uniformity::new(module, f, &body, &uargs);
+	let mut uni = Uniformity::new(module, f, &body, &uargs);
 	let mut an = Analysis { def: HashMap::default(), regions: Vec::new(), spill: Vec::new(), level_uses: Vec::new(), nu: uni.nu.clone(), nu_jump_bad: false };
 	if an.block(&ctx, &body, Tgt::default()).is_none() {
 		return Err("an operation this pass does not handle".into());
@@ -629,80 +629,190 @@ struct Uniformity<'a> {
 	f: &'a Function,
 	args: &'a [u32],
 	local: Vec<bool>,
+	// Memoized uniformity per expression handle (0 = unvisited, 1 = visiting, 2 = false, 3 = true).
+	val_cache: Vec<u8>,
+	read_cache: Vec<u8>,
 	// break and continue statements (by address) some invocations may take and others not
 	nu: HashSet<usize>,
 }
 
 impl<'a> Uniformity<'a> {
 	fn new(m: &'a Module, f: &'a Function, body: &Block, args: &'a [u32]) -> Self {
-		let mut u = Uniformity { m, f, args, local: vec![true; f.local_variables.len()], nu: HashSet::default() };
+		let n = f.expressions.len();
+		let mut u = Uniformity {
+			m,
+			f,
+			args,
+			local: vec![true; f.local_variables.len()],
+			val_cache: vec![0; n],
+			read_cache: vec![0; n],
+			nu: HashSet::default(),
+		};
 		loop {
+			u.val_cache.fill(0);
+			u.read_cache.fill(0);
 			let mut bad = Vec::new();
-			let _ = u.stores(body, true, &mut bad, &mut Vec::new());
-			let before = u.local.clone();
+			let mut false_done = HashMap::default();
+			let _ = u.stores(body, true, &mut bad, &mut Vec::new(), &mut false_done);
+			let mut changed = false;
 			for l in bad {
-				u.local[l] = false;
+				if u.local[l] {
+					u.local[l] = false;
+					changed = true;
+				}
 			}
-			if u.local == before {
+			if !changed {
 				break;
 			}
 		}
 		let mut nu = Vec::new();
-		let _ = u.stores(body, true, &mut Vec::new(), &mut nu);
+		let mut false_done = HashMap::default();
+		let _ = u.stores(body, true, &mut Vec::new(), &mut nu, &mut false_done);
 		u.nu = nu.into_iter().collect();
 		u
 	}
 
-	fn value(&self, h: H) -> bool {
-		self.value_d(h, 0)
+	fn eval(&mut self, root_is_read: bool, root: H) -> bool {
+		let cur = if root_is_read { self.read_cache[root.index()] } else { self.val_cache[root.index()] };
+		if cur >= 2 {
+			return cur == 3;
+		}
+		let mut stack: Vec<(bool, H, bool)> = vec![(root_is_read, root, false)];
+		while let Some((is_read, h, expanded)) = stack.pop() {
+			let idx = h.index();
+			if !expanded {
+				let state = if is_read { self.read_cache[idx] } else { self.val_cache[idx] };
+				if state >= 2 {
+					continue;
+				}
+				if state == 1 {
+					if is_read {
+						self.read_cache[idx] = 2;
+					} else {
+						self.val_cache[idx] = 2;
+					}
+					continue;
+				}
+				if is_read {
+					self.read_cache[idx] = 1;
+					match &self.f.expressions[h] {
+						Expression::Access { base, index } => {
+							stack.push((true, h, true));
+							if self.read_cache[base.index()] < 2 {
+								stack.push((true, *base, false));
+							}
+							if self.val_cache[index.index()] < 2 {
+								stack.push((false, *index, false));
+							}
+						}
+						Expression::AccessIndex { base, .. } => {
+							stack.push((true, h, true));
+							if self.read_cache[base.index()] < 2 {
+								stack.push((true, *base, false));
+							}
+						}
+						Expression::GlobalVariable(g) => {
+							let ok = match self.m.global_variables[*g].space {
+								AddressSpace::Uniform | AddressSpace::Immediate => true,
+								AddressSpace::Storage { access } => !access.contains(naga::StorageAccess::STORE),
+								_ => false,
+							};
+							self.read_cache[idx] = if ok { 3 } else { 2 };
+						}
+						Expression::LocalVariable(l) => {
+							self.read_cache[idx] = if self.local[l.index()] { 3 } else { 2 };
+						}
+						_ => {
+							self.read_cache[idx] = 2;
+						}
+					}
+				} else {
+					self.val_cache[idx] = 1;
+					match &self.f.expressions[h] {
+						Expression::Literal(_) | Expression::Constant(_) | Expression::ZeroValue(_) | Expression::Override(_) => {
+							self.val_cache[idx] = 3;
+						}
+						Expression::FunctionArgument(i) => {
+							self.val_cache[idx] = if self.args.contains(i) { 3 } else { 2 };
+						}
+						Expression::Load { pointer } => {
+							stack.push((false, h, true));
+							if self.read_cache[pointer.index()] < 2 {
+								stack.push((true, *pointer, false));
+							}
+						}
+						Expression::Compose { .. }
+						| Expression::Access { .. }
+						| Expression::AccessIndex { .. }
+						| Expression::Splat { .. }
+						| Expression::Swizzle { .. }
+						| Expression::Unary { .. }
+						| Expression::Binary { .. }
+						| Expression::Select { .. }
+						| Expression::Relational { .. }
+						| Expression::Math { .. }
+						| Expression::As { .. } => {
+							if let Some(ops) = expr_operands(&self.f.expressions[h]) {
+								stack.push((false, h, true));
+								for o in ops {
+									if self.val_cache[o.index()] < 2 {
+										stack.push((false, o, false));
+									}
+								}
+							} else {
+								self.val_cache[idx] = 2;
+							}
+						}
+						_ => {
+							self.val_cache[idx] = 2;
+						}
+					}
+				}
+			} else if is_read {
+				let ok = match &self.f.expressions[h] {
+					Expression::Access { base, index } => self.val_cache[index.index()] == 3 && self.read_cache[base.index()] == 3,
+					Expression::AccessIndex { base, .. } => self.read_cache[base.index()] == 3,
+					_ => false,
+				};
+				self.read_cache[idx] = if ok { 3 } else { 2 };
+			} else {
+				let ok = match &self.f.expressions[h] {
+					Expression::Load { pointer } => self.read_cache[pointer.index()] == 3,
+					_ => expr_operands(&self.f.expressions[h]).is_some_and(|ops| ops.iter().all(|&o| self.val_cache[o.index()] == 3)),
+				};
+				self.val_cache[idx] = if ok { 3 } else { 2 };
+			}
+		}
+		if root_is_read { self.read_cache[root.index()] == 3 } else { self.val_cache[root.index()] == 3 }
 	}
 
-	fn value_d(&self, h: H, d: u32) -> bool {
-		if d > 64 {
-			return false;
-		}
-		match &self.f.expressions[h] {
-			Expression::Literal(_) | Expression::Constant(_) | Expression::ZeroValue(_) | Expression::Override(_) => true,
-			Expression::FunctionArgument(i) => self.args.contains(i),
-			Expression::Load { pointer } => self.read(*pointer, d + 1),
-			Expression::Compose { .. }
-			| Expression::Access { .. }
-			| Expression::AccessIndex { .. }
-			| Expression::Splat { .. }
-			| Expression::Swizzle { .. }
-			| Expression::Unary { .. }
-			| Expression::Binary { .. }
-			| Expression::Select { .. }
-			| Expression::Relational { .. }
-			| Expression::Math { .. }
-			| Expression::As { .. } => expr_operands(&self.f.expressions[h]).is_some_and(|ops| ops.iter().all(|&o| self.value_d(o, d + 1))),
-			_ => false,
-		}
-	}
-
-	// a load through this pointer
-	fn read(&self, p: H, d: u32) -> bool {
-		match &self.f.expressions[p] {
-			Expression::Access { base, index } => self.value_d(*index, d + 1) && self.read(*base, d + 1),
-			Expression::AccessIndex { base, .. } => self.read(*base, d + 1),
-			Expression::GlobalVariable(g) => match self.m.global_variables[*g].space {
-				AddressSpace::Uniform | AddressSpace::Immediate => true,
-				AddressSpace::Storage { access } => !access.contains(naga::StorageAccess::STORE),
-				_ => false,
-			},
-			Expression::LocalVariable(l) => self.local[l.index()],
-			_ => false,
-		}
+	fn value(&mut self, h: H) -> bool {
+		self.eval(false, h)
 	}
 
 	// the function variable a pointer is into, and whether its indices are uniform
-	fn root(&self, p: H) -> Option<(usize, bool)> {
-		match &self.f.expressions[p] {
-			Expression::Access { base, index } => self.root(*base).map(|(l, u)| (l, u && self.value(*index))),
-			Expression::AccessIndex { base, .. } => self.root(*base),
-			Expression::LocalVariable(l) => Some((l.index(), true)),
-			_ => None,
+	fn root(&mut self, mut p: H) -> Option<(usize, bool)> {
+		let mut uniform = true;
+		let mut steps = 0;
+		let max_steps = self.f.expressions.len();
+		while steps <= max_steps {
+			steps += 1;
+			match &self.f.expressions[p] {
+				Expression::Access { base, index } => {
+					let (b, idx) = (*base, *index);
+					if uniform && !self.value(idx) {
+						uniform = false;
+					}
+					p = b;
+				}
+				Expression::AccessIndex { base, .. } => {
+					p = *base;
+				}
+				Expression::LocalVariable(l) => return Some((l.index(), uniform)),
+				_ => return None,
+			}
 		}
+		None
 	}
 
 	// Variables some store makes non-uniform. `cf`: control so far uniform.
@@ -711,7 +821,7 @@ impl<'a> Uniformity<'a> {
 	// of the block is not uniform; one out of a loop's iteration makes the
 	// whole loop not uniform (its later iterations differ); a break ends at
 	// its switch or loop, a continue at its loop.
-	fn stores(&self, b: &Block, cf: bool, bad: &mut Vec<usize>, nu: &mut Vec<usize>) -> Jumps {
+	fn stores(&mut self, b: &Block, cf: bool, bad: &mut Vec<usize>, nu: &mut Vec<usize>, false_done: &mut HashMap<usize, Jumps>) -> Jumps {
 		let mut cf = cf;
 		let mut out = Jumps::default();
 		for s in b.iter() {
@@ -725,11 +835,17 @@ impl<'a> Uniformity<'a> {
 					Jumps::default()
 				}
 				Statement::Call { arguments, .. } => {
-					bad.extend(arguments.iter().filter_map(|&a| self.root(a)).map(|r| r.0));
+					for &a in arguments {
+						if let Some((l, _)) = self.root(a) {
+							bad.push(l);
+						}
+					}
 					Jumps::default()
 				}
 				Statement::Atomic { pointer, .. } => {
-					bad.extend(self.root(*pointer).map(|r| r.0));
+					if let Some((l, _)) = self.root(*pointer) {
+						bad.push(l);
+					}
 					Jumps::default()
 				}
 				Statement::Break | Statement::Continue if !cf => {
@@ -737,25 +853,44 @@ impl<'a> Uniformity<'a> {
 					Jumps { brk: matches!(s, Statement::Break), cnt: matches!(s, Statement::Continue), ..Default::default() }
 				}
 				Statement::Return { .. } => Jumps { ret: !cf, ..Default::default() },
-				Statement::Block(x) => self.stores(x, cf, bad, nu),
+				Statement::Block(x) => self.stores(x, cf, bad, nu, false_done),
 				Statement::If { condition, accept, reject } => {
 					let c = cf && self.value(*condition);
-					self.stores(accept, c, bad, nu).or(self.stores(reject, c, bad, nu))
+					self.stores(accept, c, bad, nu, false_done).or(self.stores(reject, c, bad, nu, false_done))
 				}
 				Statement::Switch { selector, cases } => {
 					let c = cf && self.value(*selector);
 					let mut j = Jumps::default();
 					for k in cases {
-						j = j.or(self.stores(&k.body, c, bad, nu));
+						j = j.or(self.stores(&k.body, c, bad, nu, false_done));
 					}
 					Jumps { brk: false, ..j }
 				}
 				Statement::Loop { body, continuing, break_if } => {
-					let mut scratch = Vec::new();
-					let j = self.stores(body, cf, &mut scratch, &mut Vec::new()).or(self.stores(continuing, cf, &mut scratch, &mut Vec::new()));
-					let c = cf && !j.brk && !j.cnt && !j.ret && break_if.is_none_or(|h| self.value(h));
-					let j = self.stores(body, c, bad, nu).or(self.stores(continuing, c, bad, nu));
-					Jumps { brk: false, cnt: false, ret: j.ret }
+					let loop_id = s as *const Statement as usize;
+					if !cf {
+						if let Some(&j) = false_done.get(&loop_id) {
+							j
+						} else {
+							let j = self.stores(body, false, bad, nu, false_done).or(self.stores(continuing, false, bad, nu, false_done));
+							let res = Jumps { brk: false, cnt: false, ret: j.ret };
+							false_done.insert(loop_id, res);
+							res
+						}
+					} else {
+						let j1 = self.stores(body, true, bad, nu, false_done).or(self.stores(continuing, true, bad, nu, false_done));
+						let c = !j1.brk && !j1.cnt && !j1.ret && break_if.is_none_or(|h| self.value(h));
+						if c {
+							Jumps { brk: false, cnt: false, ret: j1.ret }
+						} else if let Some(&j) = false_done.get(&loop_id) {
+							j
+						} else {
+							let j2 = self.stores(body, false, bad, nu, false_done).or(self.stores(continuing, false, bad, nu, false_done));
+							let res = Jumps { brk: false, cnt: false, ret: j2.ret };
+							false_done.insert(loop_id, res);
+							res
+						}
+					}
 				}
 				_ => Jumps::default(),
 			};
@@ -1307,5 +1442,63 @@ impl Rebuild<'_, '_> {
 		let p = self.add(Expression::Access { base: self.lv[&l], index: rc.vv });
 		self.emit_from(out, st);
 		out.push(Statement::Store { pointer: p, value: rc.map[&h] }, Span::UNDEFINED);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	// #20494: Uniformity::value memoizes DAG expressions (x = x + x chains)
+	// and Uniformity::stores walks nested loops linearly.
+	#[test]
+	fn uniformity_dag_and_nested_loops_linear() {
+		let mut m = Module::default();
+		let u32_ty = m.types.insert(Type { name: None, inner: TypeInner::Scalar(Scalar::U32) }, Span::UNDEFINED);
+		let bool_ty = m.types.insert(Type { name: None, inner: TypeInner::Scalar(Scalar::BOOL) }, Span::UNDEFINED);
+		let mut f = Function::default();
+		// arg 0 is uniform, arg 1 is non-uniform.
+		let u_arg = f.expressions.append(Expression::FunctionArgument(0), Span::UNDEFINED);
+		let nu_arg = f.expressions.append(Expression::FunctionArgument(1), Span::UNDEFINED);
+		let mut u_cur = u_arg;
+		let mut nu_cur = nu_arg;
+		// 40-deep x = x + x DAGs (2^40 paths each without memoization).
+		for _ in 0..40 {
+			u_cur = f.expressions.append(Expression::Binary { op: naga::BinaryOperator::Add, left: u_cur, right: u_cur }, Span::UNDEFINED);
+			nu_cur = f.expressions.append(Expression::Binary { op: naga::BinaryOperator::Add, left: nu_cur, right: nu_cur }, Span::UNDEFINED);
+		}
+		let lv_u = f.local_variables.append(LocalVariable { name: Some("u".into()), ty: u32_ty, init: None }, Span::UNDEFINED);
+		let lv_nu = f.local_variables.append(LocalVariable { name: Some("nu".into()), ty: u32_ty, init: None }, Span::UNDEFINED);
+		let p_u = f.expressions.append(Expression::LocalVariable(lv_u), Span::UNDEFINED);
+		let p_nu = f.expressions.append(Expression::LocalVariable(lv_nu), Span::UNDEFINED);
+		let zero = f.expressions.append(Expression::Literal(Literal::U32(0)), Span::UNDEFINED);
+		let nu_cond = f.expressions.append(Expression::Binary { op: naga::BinaryOperator::Equal, left: nu_cur, right: zero }, Span::UNDEFINED);
+		let _ = bool_ty;
+
+		// 30 nested loops (2^30 walks without single-pass/memoized loop analysis):
+		// outer uniform nest storing lv_u, plus a second 30-deep nest with a non-uniform break storing lv_nu.
+		let mut uniform_nest = Block::from_vec(vec![Statement::Store { pointer: p_u, value: u_cur }]);
+		for _ in 0..30 {
+			uniform_nest = Block::from_vec(vec![Statement::Loop { body: uniform_nest, continuing: Block::new(), break_if: None }]);
+		}
+		let mut nu_nest = Block::from_vec(vec![
+			Statement::If { condition: nu_cond, accept: Block::from_vec(vec![Statement::Break]), reject: Block::new() },
+			Statement::Store { pointer: p_nu, value: u_cur },
+		]);
+		for _ in 0..30 {
+			nu_nest = Block::from_vec(vec![
+				Statement::If { condition: nu_cond, accept: Block::from_vec(vec![Statement::Break]), reject: Block::new() },
+				Statement::Loop { body: nu_nest, continuing: Block::new(), break_if: None },
+			]);
+		}
+		let mut body = Block::new();
+		body.extend_block(uniform_nest);
+		body.extend_block(nu_nest);
+
+		let mut uni = Uniformity::new(&m, &f, &body, &[0]);
+		assert!(uni.value(u_cur));
+		assert!(!uni.value(nu_cur));
+		assert!(uni.local[lv_u.index()]);
+		assert!(!uni.local[lv_nu.index()]);
 	}
 }

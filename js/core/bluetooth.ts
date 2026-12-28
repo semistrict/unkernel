@@ -64,6 +64,10 @@ export const H4_ISO = 5;
 export const BT_TX_WINDOW = 64;
 /** Packets from the controller waiting for the kernel's read at most, before the host holds them. */
 export const BT_RX_WINDOW = 256;
+/** Hard queue caps on buffered H4 packets and framing buffer size. */
+const BT_MAX_RX_QUEUE = 1024;
+const BT_MAX_HELD = 1024;
+const BT_MAX_PACKET = 65536;
 
 const ENODEV = 19;
 const EAGAIN = 11;
@@ -217,6 +221,7 @@ export class BluetoothDevice {
 			break;
 		case "rx":
 			if (m.gen !== this.#gen || !this.#id || m.data.length < 2) break;
+			if (this.#rx.length >= BT_MAX_RX_QUEUE) break;
 			this.#rx.push(m.data);
 			this.#events |= BT_EV_RX;
 			this.#raise();
@@ -262,15 +267,18 @@ export class BluetoothDevice {
 				if (!current(id)) return -ENODEV;
 				const n = len >>> 0;
 				if (n < 2) return 0;
+				if (n > BT_MAX_PACKET) return -22; // -EINVAL
+				const mem = u8();
+				const at = Number(buf);
+				if (!Number.isSafeInteger(at) || at < 0 || at + n > mem.byteLength) return -22;
 				if (this.#txOut >= BT_TX_WINDOW) {
 					this.#txShort = true;
 					this.stats.refused++;
 					return -EAGAIN;
 				}
-				const at = Number(buf);
 				this.#txOut++;
 				this.stats.txPackets++;
-				this.send({ op: "send", gen: this.#gen, data: u8().slice(at, at + n) });
+				this.send({ op: "send", gen: this.#gen, data: mem.slice(at, at + n) });
 				return 0;
 			},
 			wasm_driver_bt_rx_len: (id: number): number => (current(id) && this.#rx.length ? this.#rx[0]!.length : 0),
@@ -483,7 +491,7 @@ export class BluetoothHost implements Bluetooth {
 		if (this.#inFlight < BT_RX_WINDOW && !this.#held.length) {
 			this.#inFlight++;
 			this.#up({ op: "rx", gen, data });
-		} else {
+		} else if (this.#held.length < BT_MAX_HELD) {
 			this.#held.push(data);
 		}
 	}
@@ -569,6 +577,10 @@ export class H4Framer {
 	#buf = new Uint8Array(0);
 	/** Feed bytes; returns the whole packets they complete. Throws on an unknown packet type (the stream is out of sync). */
 	push(bytes: Uint8Array): Uint8Array[] {
+		if (this.#buf.length + bytes.length > BT_MAX_PACKET * 4) {
+			this.#buf = new Uint8Array(0);
+			throw new Error("H4: buffer limit exceeded");
+		}
 		let b: Uint8Array;
 		if (this.#buf.length) {
 			b = new Uint8Array(this.#buf.length + bytes.length);

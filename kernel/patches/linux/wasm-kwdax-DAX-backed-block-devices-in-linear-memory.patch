@@ -1,35 +1,33 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Pooya Parsa <pooya@pi0.io>
-Date: Wed, 2 Dec 2026 01:29:40 +0000
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sat, 19 Dec 2026 12:21:59 +0200
 Subject: [PATCH] wasm: kwdax, DAX-backed block devices in linear memory
 
 Block devices backed directly by DAX windows in Wasm memory64 linear
 memory at >= 4 GiB, named kwdax0, kwdax1, ...
 
-Struct pages for each window are populated lazily one SPARSEMEM
-section (128 MiB) at a time on first dax_direct_access() via
-memremap_pages(MEMORY_DEVICE_FS_DAX), so filesystems such as XFS
-(-o dax=always) and user mmap() access the window directly without
-page-cache copies.
-
-Bio reads and writes copy directly to/from the window under a read
-lock while host COMMIT flushes take the write lock. Discards round
-inward to the host page size and invoke UNMAP. Async completions and
-online resizes are signalled through WASM_IRQ_DAX.
+Includes:
+- Lazy per-section memremap_pages() deferred until a caller requests a
+  PFN (pfn != NULL) and kvcalloc()/kvfree() for kd->parts so large DAX
+  windows mount inside default 256 MiB guest RAM.
+- Coalescing REQ_PREFLUSH | REQ_FUA writes into a single atomic commit
+  when the host advertises KWDAX_F_ATOMIC_COMMIT.
+- Flushing kwdax devices inside wasm_sync_work_fn() before
+  wasm_sync_end().
 ---
  arch/wasm/kernel/sync.c |   7 +
  drivers/block/Kconfig   |  10 +
  drivers/block/Makefile  |   1 +
- drivers/block/kwdax.c   | 641 ++++++++++++++++++++++++++++++++++++++++
- 4 files changed, 659 insertions(+)
+ drivers/block/kwdax.c   | 667 ++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 685 insertions(+)
  create mode 100644 drivers/block/kwdax.c
 
 diff --git a/arch/wasm/kernel/sync.c b/arch/wasm/kernel/sync.c
 --- a/arch/wasm/kernel/sync.c
 +++ b/arch/wasm/kernel/sync.c
-@@ -15,9 +15,16 @@
- #include <linux/workqueue.h>
+@@ -22,6 +22,12 @@
  #include <asm/irq.h>
+ #include <asm/wasm.h>
  
 +#ifdef CONFIG_BLK_DEV_KWDAX
 +void kwdax_sync_all(void);
@@ -37,13 +35,17 @@ diff --git a/arch/wasm/kernel/sync.c b/arch/wasm/kernel/sync.c
 +static inline void kwdax_sync_all(void) {}
 +#endif
 +
- static void wasm_sync_work_fn(struct work_struct *work)
- {
+ void wasm_sync_begin(void) __unkernel_import(wasm_sync_begin);
+ void wasm_sync_end(void) __unkernel_import(wasm_sync_end);
+ 
+@@ -57,6 +63,7 @@ static void wasm_sync_work_fn(struct work_struct *work)
+ 	wasm_sync_tell_host(wasm_sync_began);
  	ksys_sync();
+ 	iterate_supers(wasm_sync_flush_sb, NULL);
 +	kwdax_sync_all();
+ 	wasm_sync_tell_host(wasm_sync_ended);
  }
  
- static DECLARE_WORK(wasm_sync_work, wasm_sync_work_fn);
 diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
 --- a/drivers/block/Kconfig
 +++ b/drivers/block/Kconfig
@@ -79,7 +81,7 @@ diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/block/kwdax.c
-@@ -0,0 +1,641 @@
+@@ -0,0 +1,667 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwdax: DAX-backed block devices inside Wasm memory64 linear memory.
@@ -124,6 +126,7 @@ new file mode 100644
 +
 +/* Shared with the host (js/core/dax.ts); little-endian, packed. */
 +#define KWDAX_F_RO		(1U << 0)
++#define KWDAX_F_ATOMIC_COMMIT	(1U << 1)
 +
 +struct kwdax_info {
 +	u64 phys_base;		/*  0: linear (= physical = kernel virtual) base */
@@ -340,9 +343,15 @@ new file mode 100644
 +	might_sleep();
 +	if (pages <= 0)
 +		return pages;
-+	err = kwdax_make_parts(kd, offset, PFN_PHYS(pages));
-+	if (err)
-+		return err;
++	/*
++	 * Direct linear-memory kaddr accesses need no struct pages;
++	 * populate lazily only when a caller requests a PFN (e.g. mmap).
++	 */
++	if (pfn) {
++		err = kwdax_make_parts(kd, offset, PFN_PHYS(pages));
++		if (err)
++			return err;
++	}
 +	if (kaddr)
 +		*kaddr = kd->kaddr + offset;
 +	if (pfn)
@@ -467,6 +476,25 @@ new file mode 100644
 +	bool preflush = bio->bi_opf & REQ_PREFLUSH;
 +	bool fua = bio->bi_opf & REQ_FUA;
 +	int err = 0;
++
++	/*
++	 * When the host commits all dirty DAX pages atomically in a single
++	 * transaction (KWDAX_F_ATOMIC_COMMIT), coalesce REQ_PREFLUSH | REQ_FUA
++	 * writes (such as XFS's iclog commit bio on fsync) into one copy + one
++	 * atomic commit under the copying write lock instead of two commits.
++	 */
++	if ((kd->flags & KWDAX_F_ATOMIC_COMMIT) &&
++	    preflush && fua && bio_op(bio) == REQ_OP_WRITE) {
++		down_write(&kd->copying);
++		err = kwdax_rw_locked(kd, bio);
++		if (!err)
++			err = kwdax_commit_sync(kd);
++		up_write(&kd->copying);
++		if (err)
++			bio->bi_status = errno_to_blk_status(err);
++		bio_endio(bio);
++		return;
++	}
 +
 +	if (preflush || bio_op(bio) == REQ_OP_FLUSH)
 +		err = kwdax_flush(kd);
@@ -609,7 +637,7 @@ new file mode 100644
 +	INIT_WORK(&kd->resize_work, kwdax_resize_work);
 +
 +	kd->nr_parts = kwdax_part(kd, info->window_len - 1) + 1;
-+	kd->parts = kcalloc(kd->nr_parts, sizeof(*kd->parts), GFP_KERNEL);
++	kd->parts = kvcalloc(kd->nr_parts, sizeof(*kd->parts), GFP_KERNEL);
 +	kd->made_parts = bitmap_zalloc(kd->nr_parts, GFP_KERNEL);
 +	if (!kd->parts || !kd->made_parts) {
 +		err = -ENOMEM;
@@ -674,7 +702,7 @@ new file mode 100644
 +	put_dax(kd->dax);
 +out_free:
 +	bitmap_free(kd->made_parts);
-+	kfree(kd->parts);
++	kvfree(kd->parts);
 +	kfree(kd);
 +out_release:
 +	release_mem_region(info->phys_base, region_len);

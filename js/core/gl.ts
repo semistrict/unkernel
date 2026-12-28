@@ -45,7 +45,7 @@
 // (drawFrame()) and resources' textures.
 
 import { PtyError } from "./tty.ts";
-import { StreamHost, type StreamHostStats, type VirglTotals, type VtestRenderer } from "./gl-stream.ts";
+import { GL_MAX_CLIENTS, GL_MAX_STREAMS, StreamHost, type StreamHostStats, type VirglTotals, type VtestRenderer } from "./gl-stream.ts";
 import { GpuRenderer, type GpuRendererCore, type GpuRendererStats, type VirglGpuApi } from "./gl-gpu.ts";
 import { guestRun, KWBOX, noKwbox } from "./mounts.ts";
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
@@ -257,6 +257,11 @@ export class GlHost {
 	}
 
 	#serve(conn: VsockConnection): void {
+		if (this.#down || this.#conns.size >= GL_MAX_STREAMS) {
+			if (!this.#down) this.#log(`[host] gl: stream limit (${GL_MAX_STREAMS}) reached; resetting connection`);
+			conn.reset();
+			return;
+		}
 		this.#conns.add(conn);
 		const log = (s: string) => {
 			this.#log(`[gl] ${s}`);
@@ -630,6 +635,10 @@ class LazyVtestRenderer implements VtestRenderer {
 	}
 
 	open(id: number): void {
+		if (this.#ids.size + this.#opened.size >= GL_MAX_CLIENTS) {
+			this.onclose(id, `too many GL clients (max ${GL_MAX_CLIENTS})`);
+			return;
+		}
 		if (this.#real) {
 			this.#ids.add(id);
 			return this.#real.open(id);

@@ -1,0 +1,3383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 27 Dec 2026 14:39:22 +0200
+Subject: [PATCH] wasm: unikernel: no fork() by a process of the host, nor its
+ sockets
+
+A program that is linked into the kernel is one of a kind: it is the only
+one, its threads run on all CPUs, and it cannot fork(). What let it do so
+goes: a CPU slot for each process, whose host process was a copy of the
+other's, with the memory of programs private to it. So do CPU hotplug,
+which nothing else needs, and exec() of programs that are linked into the
+kernel.
+
+With it goes the other network stack, sockets of the host behind the file
+descriptors of eventfds, which was there because those processes had no
+network device in common. All sockets are the kernel's own now, and so
+read(), write(), close(), epoll and poll of such programs are its own code
+too.
+---
+ arch/wasm/Kconfig                            |    8 -
+ arch/wasm/configs/kw_unikernel_smp_defconfig |    1 -
+ arch/wasm/include/asm/processor.h            |    9 -
+ arch/wasm/include/asm/smp.h                  |    9 +-
+ arch/wasm/include/asm/uk_syscalls_tbl.h      |   48 +-
+ arch/wasm/include/asm/unikernel.h            |    4 -
+ arch/wasm/include/asm/wasm.h                 |   36 -
+ arch/wasm/kernel/entry.S                     |   26 -
+ arch/wasm/kernel/irq.c                       |   12 +-
+ arch/wasm/kernel/process.c                   |   40 +-
+ arch/wasm/kernel/setup.c                     |   24 +-
+ arch/wasm/kernel/smp.c                       |   90 +-
+ arch/wasm/kernel/uk_dyn_syscall.c            |   53 -
+ arch/wasm/kernel/uk_syscalls.S               |   14 +-
+ arch/wasm/kernel/unikernel.c                 | 1948 ++----------------
+ arch/wasm/kernel/vmlinux.lds.S               |   11 +-
+ drivers/net/kwnet.c                          |   26 +
+ fs/eventpoll.c                               |    6 -
+ fs/exec.c                                    |   43 -
+ kernel/cpu.c                                 |   15 -
+ kernel/fork.c                                |   69 +-
+ net/ipv4/kwtcp.c                             |   49 +-
+ 22 files changed, 266 insertions(+), 2275 deletions(-)
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -55,8 +55,6 @@ config WASM
+ 	select GENERIC_SMP_IDLE_THREAD if SMP
+ 	select ARCH_USE_QUEUED_RWLOCKS if SMP
+ 	select ARCH_TASKS_STAY_ON_CPU if SMP
+-	select HOTPLUG_CPU if SMP
+-	select HOTPLUG_CPU if SMP
+ 
+ # arm64 ELF userspace runs on the kwemu software CPU with real page tables
+ # (fork, mmap, copy-on-write). The original linux-wasm NOMMU mode (programs
+@@ -112,12 +110,6 @@ config NR_CPUS
+ 	range 2 64 if SMP
+ 	default 32 if SMP
+ 
+-config HOTPLUG_CPU
+-	bool "Support for hot-pluggable CPUs"
+-	depends on SMP
+-	default y
+-	default 1
+-
+ config GENERIC_CSUM
+ 	def_bool y
+ 
+diff --git a/arch/wasm/configs/kw_unikernel_smp_defconfig b/arch/wasm/configs/kw_unikernel_smp_defconfig
+--- a/arch/wasm/configs/kw_unikernel_smp_defconfig
++++ b/arch/wasm/configs/kw_unikernel_smp_defconfig
+@@ -3,7 +3,6 @@
+ CONFIG_DEFAULT_HOSTNAME="rekernel"
+ CONFIG_SMP=y
+ CONFIG_NR_CPUS=32
+-CONFIG_HOTPLUG_CPU=y
+ CONFIG_KW_UNIKERNEL=y
+ CONFIG_SYSVIPC=y
+ CONFIG_POSIX_MQUEUE=y
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -60,11 +60,6 @@ void kw_cond_resched_poll(void);
+ #define arch_cond_resched_poll kw_cond_resched_poll
+ /* Take what is due and let the host run, if it is time for that. */
+ void kw_poll_clock(void);
+-#ifdef CONFIG_SMP
+-/* How many hosts a CPU has had: each uk_sys_fork() onto it gives it a new one. */
+-extern unsigned int kw_cpu_gen[];
+-void kw_stack_host_replaced(unsigned int cpu);
+-#endif
+ 
+ #ifdef CONFIG_KW_UNIKERNEL
+ /* Entries side by side in a page table of @mm, from that of @addr on. */
+@@ -89,7 +84,6 @@ struct thread_struct {
+ 	unsigned long uk_in_user; /* runs its program's code, not the kernel's (uk_leave_kernel()) */
+ 	int uk_mmu_fork_cpu;	/* target CPU for uk_mmu_fork(), or -1 */
+ 	u8 uk_on_given_stack;	/* from clone(CLONE_VM), or forked by a task on one */
+-	u8 uk_shares_memory;	/* its process has the memory of the one that made it */
+ 	u8 uk_any_cpu;		/* its program is in a window (uk_may_move()) */
+ 	unsigned long uk_sp;	/* the program's stack at its last entry to the kernel */
+ 	struct uk_signal_frame *uk_frame; /* a handler to run on the way out of it */
+@@ -97,14 +91,11 @@ struct thread_struct {
+ 	void *uk_stack;
+ 	size_t uk_stack_size;
+ 	int __user *uk_clear_child_tid;
+-	int uk_fork_cpu;	/* the CPU slot it holds (kw_uk_cpu_hold()), or 0 */
+ 	struct uk_mmu_batch uk_batch; /* new entries that the host is yet to be told of */
+ #endif
+ #ifdef CONFIG_SMP
+ 	/* The CPU whose host thread holds the task's wasm stack (process.c). */
+ 	int stack_cpu;
+-	/* Which of that CPU's hosts, one after another: its kw_cpu_gen then. */
+-	unsigned int stack_gen;
+ 	/*
+ 	 * Switched in on another CPU than stack_cpu, the task starts there on
+ 	 * a fresh stack: a user task switched out at the reschedule on its way
+diff --git a/arch/wasm/include/asm/smp.h b/arch/wasm/include/asm/smp.h
+--- a/arch/wasm/include/asm/smp.h
++++ b/arch/wasm/include/asm/smp.h
+@@ -46,6 +46,7 @@ void __init kw_smp_init_cpus(void);
+ bool kw_smp_idle(long long timeout);
+ void kw_smp_tick(void);
+ void kw_smp_bringup_sync(void);
++void kw_smp_bringup_restored(void);
+ /* kw_secondary_entry (entry.S): a secondary CPU's idle task starts here. */
+ asmlinkage void __noreturn kw_secondary_start(void);
+ /* kw_secondary_resume (entry.S): the same CPU in a restored snapshot. */
+@@ -54,11 +55,6 @@ asmlinkage void __noreturn kw_secondary_restart(void);
+ void kw_stack_drops_reset(void);
+ /* ... and every other CPU's pending interrupts (irq.c). */
+ void kw_irq_words_reset(void);
+-extern unsigned int kw_cpu_gen[NR_CPUS];
+-#ifdef CONFIG_HOTPLUG_CPU
+-int __cpu_disable(void);
+-void __cpu_die(unsigned int cpu);
+-#endif
+ #else
+ static inline void kw_smp_init_cpus(void)
+ {
+@@ -73,6 +69,9 @@ static inline void kw_smp_tick(void)
+ static inline void kw_smp_bringup_sync(void)
+ {
+ }
++static inline void kw_smp_bringup_restored(void)
++{
++}
+ #endif
+ 
+ #endif /* _ASM_WASM_SMP_H */
+diff --git a/arch/wasm/include/asm/uk_syscalls_tbl.h b/arch/wasm/include/asm/uk_syscalls_tbl.h
+--- a/arch/wasm/include/asm/uk_syscalls_tbl.h
++++ b/arch/wasm/include/asm/uk_syscalls_tbl.h
+@@ -35,11 +35,11 @@ UK_SYS_DIRECT(16, fremovexattr, fremovexattr, 2)
+ UK_SYS_DIRECT(17, getcwd, getcwd, 2)
+ UK_SYS_DIRECT(19, eventfd2, eventfd2, 2)
+ UK_SYS_DIRECT(20, epoll_create1, epoll_create1, 1)
+-UK_SYS_CUSTOM(21, epoll_ctl, epoll_ctl, 4)
+-UK_SYS_HYBRID(22, epoll_pwait, epoll_pwait, 6)
++UK_SYS_DIRECT(21, epoll_ctl, epoll_ctl, 4)
++UK_SYS_DIRECT(22, epoll_pwait, epoll_pwait, 6)
+ UK_SYS_DIRECT(23, dup, dup, 1)
+ UK_SYS_DIRECT(24, dup3, dup3, 3)
+-UK_SYS_CUSTOM(25, fcntl, fcntl, 3)
++UK_SYS_DIRECT(25, fcntl, fcntl, 3)
+ UK_SYS_DIRECT(26, inotify_init1, inotify_init1, 1)
+ UK_SYS_DIRECT(27, inotify_add_watch, inotify_add_watch, 3)
+ UK_SYS_DIRECT(28, inotify_rm_watch, inotify_rm_watch, 2)
+@@ -70,23 +70,23 @@ UK_SYS_DIRECT(53, fchmodat, fchmodat, 3)
+ UK_SYS_DIRECT(54, fchownat, fchownat, 5)
+ UK_SYS_DIRECT(55, fchown, fchown, 3)
+ UK_SYS_DIRECT(56, openat, openat, 4)
+-UK_SYS_CUSTOM(57, close, close, 1)
++UK_SYS_DIRECT(57, close, close, 1)
+ UK_SYS_DIRECT(58, vhangup, vhangup, 0)
+ UK_SYS_DIRECT(59, pipe2, pipe2, 2)
+ UK_SYS_DIRECT(60, quotactl, quotactl, 4)
+ UK_SYS_DIRECT(61, getdents64, getdents64, 3)
+ UK_SYS_DIRECT(62, lseek, lseek, 3)
+-UK_SYS_HYBRID(63, read, read, 3)
+-UK_SYS_HYBRID(64, write, write, 3)
+-UK_SYS_CUSTOM(65, readv, readv, 3)
+-UK_SYS_CUSTOM(66, writev, writev, 3)
++UK_SYS_DIRECT(63, read, read, 3)
++UK_SYS_DIRECT(64, write, write, 3)
++UK_SYS_DIRECT(65, readv, readv, 3)
++UK_SYS_DIRECT(66, writev, writev, 3)
+ UK_SYS_DIRECT(67, pread64, pread64, 4)
+ UK_SYS_DIRECT(68, pwrite64, pwrite64, 4)
+ UK_SYS_DIRECT(69, preadv, preadv, 5)
+ UK_SYS_DIRECT(70, pwritev, pwritev, 5)
+ UK_SYS_DIRECT(71, sendfile, sendfile64, 4)
+ UK_SYS_DIRECT(72, pselect6, pselect6, 6)
+-UK_SYS_CUSTOM(73, ppoll, ppoll, 5)
++UK_SYS_DIRECT(73, ppoll, ppoll, 5)
+ UK_SYS_DIRECT(74, signalfd4, signalfd4, 4)
+ UK_SYS_DIRECT(75, vmsplice, vmsplice, 4)
+ UK_SYS_DIRECT(76, splice, splice, 6)
+@@ -211,21 +211,21 @@ UK_SYS_DIRECT(194, shmget, shmget, 3)
+ UK_SYS_DIRECT(195, shmctl, shmctl, 3)
+ UK_SYS_DIRECT(196, shmat, shmat, 3)
+ UK_SYS_DIRECT(197, shmdt, shmdt, 1)
+-UK_SYS_CUSTOM(198, socket, socket, 3)
++UK_SYS_DIRECT(198, socket, socket, 3)
+ UK_SYS_DIRECT(199, socketpair, socketpair, 4)
+-UK_SYS_CUSTOM(200, bind, bind, 3)
+-UK_SYS_CUSTOM(201, listen, listen, 2)
+-UK_SYS_CUSTOM(202, accept, accept, 3)
+-UK_SYS_CUSTOM(203, connect, connect, 3)
+-UK_SYS_CUSTOM(204, getsockname, getsockname, 3)
+-UK_SYS_CUSTOM(205, getpeername, getpeername, 3)
+-UK_SYS_HYBRID(206, sendto, sendto, 6)
+-UK_SYS_HYBRID(207, recvfrom, recvfrom, 6)
+-UK_SYS_CUSTOM(208, setsockopt, setsockopt, 5)
+-UK_SYS_CUSTOM(209, getsockopt, getsockopt, 5)
+-UK_SYS_CUSTOM(210, shutdown, shutdown, 2)
+-UK_SYS_CUSTOM(211, sendmsg, sendmsg, 3)
+-UK_SYS_CUSTOM(212, recvmsg, recvmsg, 3)
++UK_SYS_DIRECT(200, bind, bind, 3)
++UK_SYS_DIRECT(201, listen, listen, 2)
++UK_SYS_DIRECT(202, accept, accept, 3)
++UK_SYS_DIRECT(203, connect, connect, 3)
++UK_SYS_DIRECT(204, getsockname, getsockname, 3)
++UK_SYS_DIRECT(205, getpeername, getpeername, 3)
++UK_SYS_DIRECT(206, sendto, sendto, 6)
++UK_SYS_DIRECT(207, recvfrom, recvfrom, 6)
++UK_SYS_DIRECT(208, setsockopt, setsockopt, 5)
++UK_SYS_DIRECT(209, getsockopt, getsockopt, 5)
++UK_SYS_DIRECT(210, shutdown, shutdown, 2)
++UK_SYS_DIRECT(211, sendmsg, sendmsg, 3)
++UK_SYS_DIRECT(212, recvmsg, recvmsg, 3)
+ UK_SYS_DIRECT(213, readahead, readahead, 3)
+ UK_SYS_CUSTOM(214, brk, brk, 1)
+ UK_SYS_CUSTOM(215, munmap, munmap, 2)
+@@ -255,7 +255,7 @@ UK_SYS_DIRECT(238, migrate_pages, migrate_pages, 4)
+ UK_SYS_DIRECT(239, move_pages, move_pages, 6)
+ UK_SYS_DIRECT(240, rt_tgsigqueueinfo, rt_tgsigqueueinfo, 4)
+ UK_SYS_DIRECT(241, perf_event_open, perf_event_open, 5)
+-UK_SYS_CUSTOM(242, accept4, accept4, 4)
++UK_SYS_DIRECT(242, accept4, accept4, 4)
+ UK_SYS_DIRECT(243, recvmmsg, recvmmsg, 5)
+ UK_SYS_DIRECT(260, wait4, wait4, 4)
+ UK_SYS_DIRECT(261, prlimit64, prlimit64, 4)
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -229,10 +229,6 @@ static __always_inline void uk_leave_kernel(unsigned long in_user)
+ 	}
+ }
+ 
+-#ifdef CONFIG_SMP
+-void kw_uk_cpu_hold(struct task_struct *p, int cpu);
+-void kw_uk_cpu_leave(struct task_struct *p);
+-#endif
+ void uk_mmu_put_program(struct uk_program *prog);
+ 
+ #endif /* _ASM_WASM_UNIKERNEL_H */
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -133,16 +133,6 @@ long kw_host_call(long (*fn)(void *), void *arg);
+ #endif
+ 
+ #ifdef CONFIG_KW_UNIKERNEL
+-int wasm_uk_cow_init(unsigned long cow_start, unsigned long cow_size)
+-	__unkernel_import(wasm_uk_cow_init);
+-void *wasm_uk_fork(int child_cpu, struct task_struct *idle,
+-		   struct task_struct *child, int *is_child_out)
+-	__unkernel_import(wasm_uk_fork);
+-void wasm_uk_cpu_dead(int cpu)
+-	__unkernel_import(wasm_uk_cpu_dead);
+-int wasm_uk_cpu_is_dead(int cpu)
+-	__unkernel_import(wasm_uk_cpu_is_dead);
+-
+ /*
+  * Programs from files (uk_exec.c). The host compiles a position-independent
+  * wasm64 module and instantiates it on the kernel's memory, function table
+@@ -215,9 +205,6 @@ void wasm_program_yield(void)
+ /* In place of the return from a kw_uk_yield() that another CPU was in. */
+ void __noreturn wasm_program_resume(void)
+ 	__unkernel_import(wasm_program_resume);
+-/* An exception of the program passed through the kernel, and leaves it now. */
+-void wasm_program_rethrow(void)
+-	__unkernel_import(wasm_program_rethrow);
+ /* The pages that an MMU program sees at its addresses: none at first. */
+ int wasm_mmu_create(void)
+ 	__unkernel_import(wasm_mmu_create);
+@@ -237,32 +224,9 @@ void wasm_mmu_clear_range(int pt_handle, unsigned int vpn,
+ 			  unsigned int count, int write_only)
+ 	__unkernel_import(wasm_mmu_clear_range);
+ 
+-int wasm_hnet_claim_port(unsigned int guest_port)
+-	__unkernel_import(wasm_hnet_claim_port);
+-int wasm_hnet_accept(int listen_hfd, void *peer_out, unsigned int nonblock)
+-	__unkernel_import(wasm_hnet_accept);
+-long wasm_hnet_recv(int hfd, void *buf, unsigned long len, unsigned int flags)
+-	__unkernel_import(wasm_hnet_recv);
+-long wasm_hnet_send(int hfd, const void *buf, unsigned long len, unsigned int flags)
+-	__unkernel_import(wasm_hnet_send);
+-int wasm_hnet_poll(const int *hfds, const unsigned int *events,
+-		   unsigned int *revents, unsigned int nfds, int timeout_ms)
+-	__unkernel_import(wasm_hnet_poll);
+ /* CPU @cpu has interrupts: stop the program that it may be running in a window. */
+ void wasm_cpu_kick(unsigned int cpu)
+ 	__unkernel_import(wasm_cpu_kick);
+-void wasm_hnet_wake(unsigned int cpu)
+-	__unkernel_import(wasm_hnet_wake);
+-int wasm_hnet_shutdown(int hfd, int how)
+-	__unkernel_import(wasm_hnet_shutdown);
+-int wasm_hnet_close(int hfd)
+-	__unkernel_import(wasm_hnet_close);
+-int wasm_hnet_connect(unsigned int af, unsigned int sock_type,
+-		      const void *addr_bytes, unsigned int port_be,
+-		      unsigned int nonblock)
+-	__unkernel_import(wasm_hnet_connect);
+-int wasm_hnet_so_error(int hfd)
+-	__unkernel_import(wasm_hnet_so_error);
+ 
+ /*
+  * TCP connections that are sockets of the host (net/ipv4/kwtcp.c). No call
+diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
+--- a/arch/wasm/kernel/entry.S
++++ b/arch/wasm/kernel/entry.S
+@@ -82,32 +82,6 @@ wasm_arch_switch:
+ 	local.get 5
+ 	end_function
+ 
+-#ifdef CONFIG_KW_UNIKERNEL
+-.functype wasm_uk_fork(i32, iLONG, iLONG, iLONG) -> (iLONG)
+-.import_module wasm_uk_fork, unkernel
+-.import_name wasm_uk_fork, wasm_uk_fork
+-.globl wasm_arch_uk_fork
+-wasm_arch_uk_fork:
+-	.functype wasm_arch_uk_fork(i32, iLONG, iLONG, iLONG) -> (iLONG)
+-	.local iLONG, iLONG /* 4: saved __stack_pointer, 5: prev */
+-
+-	global.get __stack_pointer
+-	local.set 4
+-
+-	local.get 0
+-	local.get 1
+-	local.get 2
+-	local.get 3
+-	call wasm_uk_fork
+-	local.set 5
+-
+-	local.get 4
+-	global.set __stack_pointer
+-
+-	local.get 5
+-	end_function
+-#endif
+-
+ #ifdef CONFIG_KW_PARK
+ /*
+  * kw_resume(): entry point of a restored snapshot, called by the host on a
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -52,11 +52,6 @@ u32 *kw_irq_word_of(int cpu)
+ 	return cpu ? &kw_irq_words[cpu].pending : &wasm_host_irqs;
+ }
+ 
+-#ifdef CONFIG_KW_UNIKERNEL
+-struct kw_hnet_cpu_state { u32 polling; u32 guest_dirty; u32 pad[30]; } __aligned(128);
+-extern struct kw_hnet_cpu_state kw_hnet_cpu[NR_CPUS];
+-#endif
+-
+ void kw_irq_raise(int cpu, u32 bits)
+ {
+ 	u32 *word = kw_irq_word_of(cpu);
+@@ -65,12 +60,7 @@ void kw_irq_raise(int cpu, u32 bits)
+ 	/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */
+ 	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
+ #ifdef CONFIG_KW_UNIKERNEL
+-	if ((unsigned int)cpu < NR_CPUS) {
+-		wasm_cpu_kick((unsigned int)cpu);
+-		WRITE_ONCE(kw_hnet_cpu[cpu].guest_dirty, 1);
+-		if (unlikely(READ_ONCE(kw_hnet_cpu[cpu].polling)))
+-			wasm_hnet_wake((unsigned int)cpu);
+-	}
++	wasm_cpu_kick((unsigned int)cpu);
+ #endif
+ }
+ 
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -90,17 +90,14 @@ struct kw_move_stats {
+ static DEFINE_PER_CPU(struct kw_move_stats, kw_move_stats);
+ 
+ /*
+- * @t started on a fresh stack here: @cpu's host must drop its old one, unless
+- * the old one went with the host that had it (kw_stack_host_replaced()).
++ * @t started on a fresh stack here: @cpu's host must drop its old one.
+  */
+ static void kw_stack_drop(int cpu, struct task_struct *t)
+ {
+ 	struct kw_stack_drops *d = per_cpu_ptr(&kw_stack_drops, cpu);
+ 
+ 	raw_spin_lock(&d->lock);
+-	if (t->thread.stack_gen != kw_cpu_gen[cpu]) {
+-		/* Nothing to drop. */
+-	} else if (d->n < KW_STACK_DROPS) {
++	if (d->n < KW_STACK_DROPS) {
+ 		d->task[d->n] = t;
+ 		WRITE_ONCE(d->n, d->n + 1);
+ 	} else {
+@@ -110,22 +107,6 @@ static void kw_stack_drop(int cpu, struct task_struct *t)
+ 	raw_spin_unlock(&d->lock);
+ }
+ 
+-/*
+- * @cpu, which is offline, gets a new host: no stack that was on @cpu exists
+- * any more. What the old host had yet to drop must not reach the new one,
+- * where a task_struct allocated at the same address may have its stack.
+- */
+-void kw_stack_host_replaced(unsigned int cpu)
+-{
+-	struct kw_stack_drops *d = per_cpu_ptr(&kw_stack_drops, cpu);
+-	unsigned long flags;
+-
+-	raw_spin_lock_irqsave(&d->lock, flags);
+-	kw_cpu_gen[cpu]++;
+-	WRITE_ONCE(d->n, 0);
+-	raw_spin_unlock_irqrestore(&d->lock, flags);
+-}
+-
+ /*
+  * Tell this CPU's host to drop the stacks that started again elsewhere.
+  * Called before every switch, so before this CPU could hold a newer stack
+@@ -203,8 +184,6 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ #if defined(CONFIG_KW_UNIKERNEL) && defined(CONFIG_SMP)
+ 	/* It came here from an entry to the kernel that does not say so. */
+ 	WARN_ON_ONCE(kw_cpu_in_user());
+-	if (unlikely(prev_dead))
+-		kw_uk_cpu_leave(prev);
+ #endif
+ #ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
+ 	int cpu = smp_processor_id();
+@@ -224,12 +203,10 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 			     next->thread.stack_cpu != cpu))
+ 			kw_stack_drop(next->thread.stack_cpu, next);
+ 		is_new = 1;
+-	} else if (unlikely(next->thread.stack_cpu != cpu ||
+-			    next->thread.stack_gen != kw_cpu_gen[cpu])) {
+-		/* Moved while released, or CPU recycled into a fresh host process. */
++	} else if (unlikely(next->thread.stack_cpu != cpu)) {
++		/* Moved while released. */
+ 		WARN_ON_ONCE(!next->thread.movable && !next->thread.restart_fn);
+-		if (next->thread.stack_cpu != cpu)
+-			kw_stack_drop(next->thread.stack_cpu, next);
++		kw_stack_drop(next->thread.stack_cpu, next);
+ 		if (next->thread.movable)
+ 			this_cpu_inc(kw_move_stats.moved);
+ 		else
+@@ -238,10 +215,8 @@ __switch_to(struct task_struct *prev, struct task_struct *next)
+ 	} else if (next->thread.movable) {
+ 		this_cpu_inc(kw_move_stats.resumed);
+ 	}
+-	if (is_new) {
++	if (is_new)
+ 		next->thread.stack_cpu = cpu;
+-		next->thread.stack_gen = kw_cpu_gen[cpu];
+-	}
+ #else
+ 	if (test_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN)) {
+ 		clear_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN);
+@@ -547,9 +522,6 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	p->thread.park_arg = NULL;
+ 	p->thread.park_state = KW_PARK_NONE;
+ #ifdef CONFIG_SMP
+-#ifdef CONFIG_KW_UNIKERNEL
+-	p->thread.uk_fork_cpu = 0;	/* the parent's: kw_uk_cpu_hold() */
+-#endif
+ 	p->thread.restart_fn = NULL;
+ 	p->thread.movable = 0;
+ 	p->thread.move_to = 0;
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -57,9 +57,8 @@ __visible unsigned long wasm_memory_grow(unsigned long delta_pages)
+ #ifdef CONFIG_KW_UNIKERNEL
+ /*
+  * Defined in an image that has no program linked to the kernel but its init.
+- * That needs no memory set aside for it, unlike programs whose private memory
+- * must be in one place for the host to make it copy-on-write at a fork(). All
+- * others have address spaces of their own.
++ * That needs no arena (uk_priv_alloc()). All others have address spaces of
++ * their own.
+  */
+ extern const char kw_uk_only_init[] __weak;
+ #endif
+@@ -98,22 +97,19 @@ void __init setup_arch(char **cmdline_p)
+ #endif
+ #ifdef CONFIG_KW_UNIKERNEL
+ 	if (!kw_uk_only_init) {
+-		extern unsigned long kw_uk_cow_heap_start, kw_uk_cow_heap_end;
+-		unsigned long cow_floor = kernel_end;
++		extern unsigned long kw_uk_arena_start, kw_uk_arena_end;
++		unsigned long arena_floor = kernel_end;
+ #ifdef CONFIG_SMP
+-		if (wasm_init_flag() && wasm_init_flag() + sizeof(u32) > cow_floor)
+-			cow_floor = PAGE_ALIGN(wasm_init_flag() + sizeof(u32));
++		if (wasm_init_flag() && wasm_init_flag() + sizeof(u32) > arena_floor)
++			arena_floor = PAGE_ALIGN(wasm_init_flag() + sizeof(u32));
+ #endif
+-		unsigned long arena_base = ALIGN(cow_floor, 65536UL);
++		unsigned long arena_base = ALIGN(arena_floor, 65536UL);
+ 		unsigned long avail = (memory_end > arena_base) ? (memory_end - arena_base) : 0;
+ 		unsigned long arena_sz = min_t(unsigned long, 512UL << 20, ALIGN_DOWN(avail / 2, 65536UL));
+ 		if (arena_sz >= (16UL << 20)) {
+-			/* Reserve [kernel_end .. arena_base + arena_sz) contiguously so no
+-			 * kernel page/slab/kstack can ever be allocated from the alignment
+-			 * gap between _end and kw_uk_cow_heap_start (mapped MAP_PRIVATE). */
+-			memblock_reserve(kernel_end, (arena_base + arena_sz) - kernel_end);
+-			kw_uk_cow_heap_start = arena_base;
+-			kw_uk_cow_heap_end = arena_base + arena_sz;
++			memblock_reserve(arena_base, arena_sz);
++			kw_uk_arena_start = arena_base;
++			kw_uk_arena_end = arena_base + arena_sz;
+ 		}
+ 	}
+ #endif
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -33,15 +33,6 @@
+ #include <asm/wasm.h>
+ 
+ static struct completion kw_cpu_running[NR_CPUS];
+-static atomic_t kw_fork_go[NR_CPUS];
+-unsigned int kw_cpu_gen[NR_CPUS];
+-
+-void kw_fork_init_completion(unsigned int cpu)
+-{
+-	init_completion(&kw_cpu_running[cpu]);
+-	atomic_set(&kw_fork_go[cpu], 0);
+-	kw_stack_host_replaced(cpu);
+-}
+ 
+ /*
+  * The other CPUs come up after boot, by default: a CPU's host thread takes
+@@ -78,23 +69,26 @@ static int __init kw_smp_param(char *p)
+ }
+ early_param("kw.smp", kw_smp_param);
+ 
+-static void kw_smp_bringup_fn(struct work_struct *work)
++/* Bring up those of the first @count CPUs that are not (process context). */
++static void kw_smp_bringup(unsigned int count)
+ {
+-#ifdef CONFIG_KW_UNIKERNEL
+-	extern char __uk_cow_start[] __weak;
+-	if (__uk_cow_start)
+-		return;
+-#endif
+ 	unsigned int cpu;
+ 	int ret;
+ 
+ 	for_each_present_cpu(cpu) {
++		if (cpu >= count)
++			break;
+ 		if (cpu_online(cpu))
+ 			continue;
+ 		ret = cpu_device_up(get_cpu_device(cpu));
+ 		if (ret)
+ 			pr_warn("smp: CPU%u did not come up (%d)\n", cpu, ret);
+ 	}
++}
++
++static void kw_smp_bringup_fn(struct work_struct *work)
++{
++	kw_smp_bringup(nr_cpu_ids);
+ 	WRITE_ONCE(kw_smp_pending, false);
+ 	/* Not on the console: the user's shell has it by now. */
+ 	printk(KERN_DEBUG "smp: %u CPUs after boot\n", num_online_cpus());
+@@ -152,6 +146,15 @@ void kw_smp_bringup_sync(void)
+ 	flush_work(&kw_smp_work);
+ }
+ 
++/*
++ * A snapshot that was taken with maxcpus=1, of a machine that had as many as
++ * there can be: the others are as many as this host has (process context).
++ */
++void kw_smp_bringup_restored(void)
++{
++	kw_smp_bringup(wasm_cpu_count());
++}
++
+ void __init kw_smp_init_cpus(void)
+ {
+ 	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
+@@ -183,21 +186,13 @@ void __init smp_cpus_done(unsigned int max_cpus)
+ {
+ }
+ 
+-int kw_fork_started_cpu = -1;
+-
+ int __cpu_up(unsigned int cpu, struct task_struct *tidle)
+ {
+-	int ret = 0;
++	int ret;
+ 
+ 	tidle->thread_info.cpu = cpu;
+-	if (READ_ONCE(kw_fork_started_cpu) == (int)cpu) {
+-		WRITE_ONCE(kw_fork_started_cpu, -1);
+-		atomic_set_release(&kw_fork_go[cpu], 1);
+-	} else {
+-		init_completion(&kw_cpu_running[cpu]);
+-		atomic_set_release(&kw_fork_go[cpu], 1);
+-		ret = wasm_cpu_start(cpu, tidle);
+-	}
++	init_completion(&kw_cpu_running[cpu]);
++	ret = wasm_cpu_start(cpu, tidle);
+ 	if (ret) {
+ 		pr_crit("CPU%u: the host cannot start it (%d)\n", cpu, ret);
+ 		return ret;
+@@ -222,18 +217,10 @@ asmlinkage void __noreturn kw_secondary_start(void)
+ 	unsigned int cpu = smp_processor_id();
+ 	struct mm_struct *mm = &init_mm;
+ 
+-	/*
+-	 * A CPU starts with interrupts off, but one that uk_sys_fork() made has
+-	 * the globals of the CPU that forked, which had them on.
+-	 */
+-	local_irq_disable();
+ 	kw_irq_word_set(kw_irq_word_of(cpu));
+-	while (!atomic_read_acquire(&kw_fork_go[cpu]))
+-		cpu_relax();
+ 	/* The idle task runs on this, the thread's first stack. */
+ 	current_thread_info()->flags &= ~_TIF_NEVER_RUN;
+ 	current->thread.stack_cpu = cpu;
+-	current->thread.stack_gen = kw_cpu_gen[cpu];
+ 	kw_cpu_start();
+ 
+ 	mmgrab(mm);
+@@ -345,38 +332,3 @@ void smp_send_stop(void)
+ 		pr_warn("smp: failed to stop secondary CPUs %*pbl\n",
+ 			cpumask_pr_args(cpu_online_mask));
+ }
+-
+-#ifdef CONFIG_HOTPLUG_CPU
+-#include <linux/cpuhotplug.h>
+-#include <linux/sched/hotplug.h>
+-
+-int __cpu_disable(void)
+-{
+-	unsigned int cpu = smp_processor_id();
+-
+-	set_cpu_online(cpu, false);
+-	return 0;
+-}
+-
+-void __cpu_die(unsigned int cpu)
+-{
+-	int tries = 200000;
+-#ifdef CONFIG_KW_UNIKERNEL
+-	while (tries-- > 0 && !wasm_uk_cpu_is_dead(cpu))
+-		udelay(10);
+-#endif
+-}
+-
+-void __noreturn arch_cpu_idle_dead(void)
+-{
+-	unsigned int cpu = smp_processor_id();
+-
+-	idle_task_exit();
+-	cpuhp_ap_report_dead();
+-#ifdef CONFIG_KW_UNIKERNEL
+-	wasm_uk_cpu_dead(cpu);
+-#endif
+-	for (;;)
+-		;
+-}
+-#endif
+diff --git a/arch/wasm/kernel/uk_dyn_syscall.c b/arch/wasm/kernel/uk_dyn_syscall.c
+--- a/arch/wasm/kernel/uk_dyn_syscall.c
++++ b/arch/wasm/kernel/uk_dyn_syscall.c
+@@ -38,54 +38,6 @@ static long __section(".text.uk_syscall_body") uk_syscall_body(void *arg)
+ 
+ restart:
+ 	switch (nr) {
+-	case __NR_socket:
+-		return __uk_kstack_socket(u->a0, u->a1, u->a2);
+-	case __NR_connect:
+-		return __uk_kstack_connect(u->a0, u->a1, u->a2);
+-	case __NR_bind:
+-		return __uk_kstack_bind(u->a0, u->a1, u->a2);
+-	case __NR_listen:
+-		return __uk_kstack_listen(u->a0, u->a1);
+-	case __NR_accept:
+-		return __uk_kstack_accept(u->a0, u->a1, u->a2);
+-	case __NR_accept4:
+-		return __uk_kstack_accept4(u->a0, u->a1, u->a2, u->a3);
+-	case __NR_recvfrom:
+-		return __uk_kstack_recvfrom(u->a0, u->a1, u->a2, u->a3, u->a4, u->a5);
+-	case __NR_read:
+-		return __uk_kstack_read(u->a0, u->a1, u->a2);
+-	case __NR_sendto:
+-		return __uk_kstack_sendto(u->a0, u->a1, u->a2, u->a3, u->a4, u->a5);
+-	case __NR_write:
+-		return __uk_kstack_write(u->a0, u->a1, u->a2);
+-	case __NR_sendmsg:
+-		return __uk_kstack_sendmsg(u->a0, u->a1, u->a2);
+-	case __NR_recvmsg:
+-		return __uk_kstack_recvmsg(u->a0, u->a1, u->a2);
+-	case __NR_writev:
+-		return __uk_kstack_writev(u->a0, u->a1, u->a2);
+-	case __NR_readv:
+-		return __uk_kstack_readv(u->a0, u->a1, u->a2);
+-	case __NR_getsockname:
+-		return __uk_kstack_getsockname(u->a0, u->a1, u->a2);
+-	case __NR_getpeername:
+-		return __uk_kstack_getpeername(u->a0, u->a1, u->a2);
+-	case __NR_setsockopt:
+-		return __uk_kstack_setsockopt(u->a0, u->a1, u->a2, u->a3, u->a4);
+-	case __NR_getsockopt:
+-		return __uk_kstack_getsockopt(u->a0, u->a1, u->a2, u->a3, u->a4);
+-	case __NR_shutdown:
+-		return __uk_kstack_shutdown(u->a0, u->a1);
+-	case __NR_fcntl:
+-		return __uk_kstack_fcntl(u->a0, u->a1, u->a2);
+-	case __NR_close:
+-		return __uk_kstack_close(u->a0);
+-	case __NR_epoll_ctl:
+-		return __uk_kstack_epoll_ctl(u->a0, u->a1, u->a2, u->a3);
+-	case __NR_epoll_pwait:
+-		return __uk_kstack_epoll_pwait(u->a0, u->a1, u->a2, u->a3, u->a4, u->a5);
+-	case __NR_ppoll:
+-		return __uk_kstack_ppoll(u->a0, u->a1, u->a2, u->a3, u->a4);
+ 	case __NR_mmap:
+ 		return __uk_kstack_mmap(u->a0, u->a1, u->a2, u->a3, u->a4, u->a5);
+ 	case __NR_munmap:
+@@ -177,11 +129,6 @@ kw_uk_syscall(long nr, long a0, long a1, long a2,
+ #ifdef __NR_gettimeofday
+ 	case __NR_gettimeofday:  return kw_sys_gettimeofday(a0, a1);
+ #endif
+-	case __NR_read:          return kw_sys_read(a0, a1, a2);
+-	case __NR_write:         return kw_sys_write(a0, a1, a2);
+-	case __NR_recvfrom:      return kw_sys_recvfrom(a0, a1, a2, a3, a4, a5);
+-	case __NR_sendto:        return kw_sys_sendto(a0, a1, a2, a3, a4, a5);
+-	case __NR_epoll_pwait:   return kw_sys_epoll_pwait(a0, a1, a2, a3, a4, a5);
+ 	case __NR_clone:         return kw_sys_clone(a0, a1, a2, a3, a4);
+ 	default: break;
+ 	}
+diff --git a/arch/wasm/kernel/uk_syscalls.S b/arch/wasm/kernel/uk_syscalls.S
+--- a/arch/wasm/kernel/uk_syscalls.S
++++ b/arch/wasm/kernel/uk_syscalls.S
+@@ -98,9 +98,6 @@
+  * an exception, which passes through here.
+  */
+ .functype __uk_run_signal_handlers() -> (iLONG)
+-.functype wasm_program_rethrow() -> ()
+-.import_module wasm_program_rethrow, unkernel
+-.import_name wasm_program_rethrow, wasm_program_rethrow
+ .section .text.uk_run_signal_handlers,"",@
+ .globl uk_run_signal_handlers
+ uk_run_signal_handlers:
+@@ -130,7 +127,6 @@ uk_run_signal_handlers:
+ 	global.get current
+ 	local.get 0
+ 	iLONG.store TASK_UK_IN_HANDLER
+-	call wasm_program_rethrow
+ 	throw_ref
+ 	end_function
+ 
+@@ -260,7 +256,7 @@ UK_KSTACK_WRAP2 kw_sys_getcwd, __uk_kstack_getcwd
+ UK_KSTACK_WRAP2 kw_sys_eventfd2, __uk_kstack_eventfd2
+ UK_KSTACK_WRAP1 kw_sys_epoll_create1, __uk_kstack_epoll_create1
+ UK_KSTACK_WRAP4 kw_sys_epoll_ctl, __uk_kstack_epoll_ctl
+-UK_KSTACK_WRAP6 __uk_enter_epoll_pwait, __uk_kstack_epoll_pwait
++UK_KSTACK_WRAP6 kw_sys_epoll_pwait, __uk_kstack_epoll_pwait
+ UK_KSTACK_WRAP1 kw_sys_dup, __uk_kstack_dup
+ UK_KSTACK_WRAP3 kw_sys_dup3, __uk_kstack_dup3
+ UK_KSTACK_WRAP3 kw_sys_fcntl, __uk_kstack_fcntl
+@@ -300,8 +296,8 @@ UK_KSTACK_WRAP2 kw_sys_pipe2, __uk_kstack_pipe2
+ UK_KSTACK_WRAP4 kw_sys_quotactl, __uk_kstack_quotactl
+ UK_KSTACK_WRAP3 kw_sys_getdents64, __uk_kstack_getdents64
+ UK_KSTACK_WRAP3 kw_sys_lseek, __uk_kstack_lseek
+-UK_KSTACK_WRAP3 __uk_enter_read, __uk_kstack_read
+-UK_KSTACK_WRAP3 __uk_enter_write, __uk_kstack_write
++UK_KSTACK_WRAP3 kw_sys_read, __uk_kstack_read
++UK_KSTACK_WRAP3 kw_sys_write, __uk_kstack_write
+ UK_KSTACK_WRAP3 kw_sys_readv, __uk_kstack_readv
+ UK_KSTACK_WRAP3 kw_sys_writev, __uk_kstack_writev
+ UK_KSTACK_WRAP4 kw_sys_pread64, __uk_kstack_pread64
+@@ -431,8 +427,8 @@ UK_KSTACK_WRAP3 kw_sys_accept, __uk_kstack_accept
+ UK_KSTACK_WRAP3 kw_sys_connect, __uk_kstack_connect
+ UK_KSTACK_WRAP3 kw_sys_getsockname, __uk_kstack_getsockname
+ UK_KSTACK_WRAP3 kw_sys_getpeername, __uk_kstack_getpeername
+-UK_KSTACK_WRAP6 __uk_enter_sendto, __uk_kstack_sendto
+-UK_KSTACK_WRAP6 __uk_enter_recvfrom, __uk_kstack_recvfrom
++UK_KSTACK_WRAP6 kw_sys_sendto, __uk_kstack_sendto
++UK_KSTACK_WRAP6 kw_sys_recvfrom, __uk_kstack_recvfrom
+ UK_KSTACK_WRAP5 kw_sys_setsockopt, __uk_kstack_setsockopt
+ UK_KSTACK_WRAP5 kw_sys_getsockopt, __uk_kstack_getsockopt
+ UK_KSTACK_WRAP2 kw_sys_shutdown, __uk_kstack_shutdown
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -1,11 +1,10 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Native wasm64 unikernel support (CONFIG_KW_UNIKERNEL) with Process-Split
+- * Wasm64 SFI SMP + hardware MAP_PRIVATE COW fork().
++ * Native wasm64 programs (CONFIG_KW_UNIKERNEL): one that is linked into the
++ * kernel, and those from files.
+  */
+ 
+ #include <linux/cred.h>
+-#include <linux/cpuhotplug.h>
+ #include <linux/context_tracking.h>
+ #include <linux/bitmap.h>
+ #include <linux/blkdev.h>
+@@ -15,27 +14,22 @@
+ #include <linux/fiemap.h>
+ #include <linux/file.h>
+ #include <linux/fs.h>
+-#include <uapi/linux/eventpoll.h>
+ #include <linux/falloc.h>
+ #include <linux/fcntl.h>
+ #include <linux/fdtable.h>
+ #include <linux/futex.h>
+-#include <linux/hrtimer.h>
+ #include <linux/if.h>
+-#include <linux/irq_work.h>
+ #include <linux/in.h>
+-#include <linux/in6.h>
+ #include <linux/init.h>
+-#include <linux/kthread.h>
++#include <linux/kdev_t.h>
+ #include <linux/list.h>
++#include <linux/major.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+ #include <linux/mutex.h>
+ #include <linux/net.h>
+-#include <linux/poll.h>
+ #include <linux/printk.h>
+ #include <linux/rcupdate.h>
+-#include <linux/route.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/stat.h>
+@@ -56,7 +50,6 @@
+ #include <linux/uio.h>
+ #include <linux/vmalloc.h>
+ #include <linux/wait.h>
+-#include <linux/workqueue.h>
+ #include <uapi/linux/wait.h>
+ #include <asm/irq.h>
+ #include <asm/entry-common.h>
+@@ -68,34 +61,16 @@
+ #include <asm/uk_syscalls_se.h>
+ #include <asm/unistd.h>
+ #include <linux/kw_park.h>
+-#include <linux/delay.h>
+ #include <asm/park.h>
+ #include <asm/wasm.h>
+ 
+ extern void * const sys_call_table[];
+-extern char __uk_cow_start[] __weak;
+-extern struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu);
+-extern void kw_uk_fork_wake(struct task_struct *p, bool vfork);
+ extern pid_t kw_uk_clone_held(struct kernel_clone_args *args, int target_cpu,
+ 			      int *parent_tid, int *child_tid);
+-extern void schedule_tail(struct task_struct *prev);
+-extern void *wasm_arch_uk_fork(int child_cpu, struct task_struct *idle,
+-			       struct task_struct *child, int *is_child_out);
+-
+-#ifdef CONFIG_SMP
+-extern int kw_fork_started_cpu;
+-extern int kw_uk_cpu_up_target(unsigned int cpu, enum cpuhp_state target);
+-#ifdef CONFIG_HOTPLUG_CPU
+-extern int kw_uk_cpu_down(unsigned int cpu);
+-#endif
+-extern void kw_fork_init_completion(unsigned int cpu);
+-static DEFINE_MUTEX(uk_fork_bringup_lock);
+-#endif
+ 
+-/* Set by setup.c right after kernel_end (MAP_SHARED metadata read before COW init). */
+-unsigned long kw_uk_cow_heap_start;
+-unsigned long kw_uk_cow_heap_end;
+-unsigned long kw_uk_priv_heap_end;
++/* The arena, which setup_arch() sets aside behind the kernel (uk_priv_alloc()). */
++unsigned long kw_uk_arena_start;
++unsigned long kw_uk_arena_end;
+ 
+ int __weak kw_unikernel_entry(int argc, char **argv, char **envp)
+ {
+@@ -150,7 +125,8 @@ void kw_user_enter(void)
+ #endif
+ 
+ /* -------------------------------------------------------------------------
+- * Per-process MAP_PRIVATE state (lives in .uk.user.bss -> COW on fork()!)
++ * The private memory of the program that is linked into the kernel: an arena,
++ * where any size is in one piece, and the brk.
+  * ------------------------------------------------------------------------- */
+ struct uk_priv_node {
+ 	unsigned long addr;
+@@ -159,21 +135,19 @@ struct uk_priv_node {
+ 
+ #define UK_PRIV_MAX_FREES 512
+ 
+-static unsigned long uk_priv_cur __section(".uk.user.bss");
+-static unsigned long uk_priv_end __section(".uk.user.bss");
+-static unsigned long uk_priv_high __section(".uk.user.bss");
+-static struct uk_priv_node uk_priv_frees[UK_PRIV_MAX_FREES] __section(".uk.user.bss");
+-static unsigned int uk_priv_free_cnt __section(".uk.user.bss");
+-static unsigned long uk_brk_base __section(".uk.user.bss");
+-static unsigned long uk_brk_cur __section(".uk.user.bss");
+-static unsigned long uk_brk_end __section(".uk.user.bss");
++static unsigned long uk_priv_cur;
++static unsigned long uk_priv_end;
++static unsigned long uk_priv_high;
++static struct uk_priv_node uk_priv_frees[UK_PRIV_MAX_FREES];
++static unsigned int uk_priv_free_cnt;
++static unsigned long uk_brk_base;
++static unsigned long uk_brk_cur;
++static unsigned long uk_brk_end;
+ 
+ static void uk_priv_init(void)
+ {
+-	if (kw_uk_cow_heap_start && kw_uk_cow_heap_end > kw_uk_cow_heap_start) {
+-		uk_priv_cur = kw_uk_cow_heap_start;
+-		uk_priv_end = kw_uk_cow_heap_end;
+-	}
++	uk_priv_cur = kw_uk_arena_start;
++	uk_priv_end = kw_uk_arena_end;
+ }
+ 
+ /*
+@@ -240,7 +214,7 @@ static void *uk_priv_alloc(size_t size)
+ 
+ static bool uk_priv_owns(unsigned long addr)
+ {
+-	return kw_uk_cow_heap_start && addr >= kw_uk_cow_heap_start && addr < kw_uk_cow_heap_end;
++	return addr >= kw_uk_arena_start && addr < kw_uk_arena_end;
+ }
+ 
+ static void uk_priv_free(unsigned long addr, size_t size)
+@@ -795,6 +769,18 @@ int uk_space_fork(struct uk_program *parent, struct uk_program *child)
+ 	return ret;
+ }
+ 
++/* Whether @fd has memory of a device, such as /dev/fb0. /dev/zero has none. */
++static bool uk_is_device_memory(int fd)
++{
++	CLASS(fd_raw, f)(fd);
++	struct inode *inode;
++
++	if (fd_empty(f))
++		return false;
++	inode = file_inode(fd_file(f));
++	return S_ISCHR(inode->i_mode) && inode->i_rdev != MKDEV(MEM_MAJOR, 5);
++}
++
+ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 			unsigned long prot, unsigned long flags,
+ 			unsigned long fd, unsigned long off)
+@@ -814,6 +800,9 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 	if (!uk_page_align_checked(len, &alen) || alen > memory_end - memory_start)
+ 		return -ENOMEM;
+ 	len = alen;
++	/* Programs in the kernel's memory get copies of files, and that would not be the device's. */
++	if (!(flags & MAP_ANONYMOUS) && (long)fd >= 0 && uk_is_device_memory(fd))
++		return -ENODEV;
+ 
+ 	if ((flags & MAP_FIXED) && addr) {
+ 		struct file *f = NULL;
+@@ -1551,7 +1540,7 @@ static long uk_sys_futex(u32 *uaddr, int op, u32 val,
+ }
+ 
+ /* -------------------------------------------------------------------------
+- * Per-task SMP-safe TLS, CPU slot allocator, and hot-unplug reaper
++ * Per-task TLS, and how programs end
+  * ------------------------------------------------------------------------- */
+ unsigned long kw_uk_tls_get(void)
+ {
+@@ -1594,117 +1583,6 @@ void kw_uk_power_ready(void)
+ 	uk_leave_kernel(in_user);
+ }
+ 
+-#ifdef CONFIG_SMP
+-/*
+- * A process that uk_sys_fork() makes has a CPU slot: a CPU brought up in a
+- * host process of its own, which holds the wasm stacks of all its tasks. Its
+- * threads and its children in the same memory hold the slot too, and when the
+- * last of them has left its stack for good, however it ended, the CPU goes
+- * down and the slot is free for another process.
+- */
+-struct uk_cpu_slot {
+-	bool used;			/* under uk_cpu_slot_lock */
+-	atomic_t tasks;			/* that hold it: thread.uk_fork_cpu */
+-	struct irq_work left;		/* the last one did, under its runqueue's lock */
+-	struct work_struct reap;
+-};
+-
+-static void uk_cpu_slot_left(struct irq_work *w);
+-static void uk_reap_cpu_fn(struct work_struct *w);
+-
+-static struct uk_cpu_slot uk_cpu_slots[NR_CPUS] = {
+-	[0 ... NR_CPUS - 1] = {
+-		.left = IRQ_WORK_INIT_HARD(uk_cpu_slot_left),
+-	},
+-};
+-static DEFINE_SPINLOCK(uk_cpu_slot_lock);
+-static DECLARE_WAIT_QUEUE_HEAD(uk_cpu_slot_wait);
+-static atomic_t uk_cpus_leaving;	/* slots with no task left, not yet free */
+-static struct workqueue_struct *uk_reap_wq;
+-
+-/* A free CPU slot, now the caller's, or -1. */
+-static int uk_alloc_cpu_slot(void)
+-{
+-	int cpu, chosen = -1;
+-
+-	spin_lock(&uk_cpu_slot_lock);
+-	for_each_possible_cpu(cpu) {
+-		if (cpu && !cpu_online(cpu) && !uk_cpu_slots[cpu].used) {
+-			uk_cpu_slots[cpu].used = true;
+-			chosen = cpu;
+-			break;
+-		}
+-	}
+-	spin_unlock(&uk_cpu_slot_lock);
+-	return chosen;
+-}
+-
+-static void uk_free_cpu_slot(int cpu)
+-{
+-	spin_lock(&uk_cpu_slot_lock);
+-	uk_cpu_slots[cpu].used = false;
+-	spin_unlock(&uk_cpu_slot_lock);
+-	wake_up_all(&uk_cpu_slot_wait);
+-}
+-
+-/* @p, which has not run yet, is to have its stack in the host of @cpu's slot (0: has none). */
+-void kw_uk_cpu_hold(struct task_struct *p, int cpu)
+-{
+-	p->thread.uk_fork_cpu = cpu;
+-	if (cpu > 0)
+-		atomic_inc(&uk_cpu_slots[cpu].tasks);
+-}
+-
+-/*
+- * @p is dead and about to be switched out (__switch_to()). To take its CPU
+- * down, the CPU must switch to other tasks, so this comes not too early.
+- */
+-void kw_uk_cpu_leave(struct task_struct *p)
+-{
+-	int cpu = p->thread.uk_fork_cpu;
+-
+-	if (cpu > 0 && atomic_dec_and_test(&uk_cpu_slots[cpu].tasks)) {
+-		atomic_inc(&uk_cpus_leaving);
+-		irq_work_queue_on(&uk_cpu_slots[cpu].left, 0);
+-	}
+-}
+-
+-static void uk_cpu_slot_left(struct irq_work *w)
+-{
+-	struct uk_cpu_slot *slot = container_of(w, struct uk_cpu_slot, left);
+-
+-	queue_work_on(0, uk_reap_wq, &slot->reap);
+-}
+-
+-static void uk_reap_cpu_fn(struct work_struct *w)
+-{
+-	int cpu = container_of(w, struct uk_cpu_slot, reap) - uk_cpu_slots;
+-	int err = 0;
+-
+-	mutex_lock(&uk_fork_bringup_lock);
+-#ifdef CONFIG_HOTPLUG_CPU
+-	err = kw_uk_cpu_down(cpu);
+-#endif
+-	mutex_unlock(&uk_fork_bringup_lock);
+-	/* One that the host made no process for is not up, and may stay prepared for the next. */
+-	if (err && cpu_online(cpu))
+-		pr_err("unkernel: CPU%d of an ended process does not go down (%d)\n", cpu, err);
+-	atomic_dec(&uk_cpus_leaving);
+-	uk_free_cpu_slot(cpu);
+-}
+-
+-static void uk_cpu_slots_init(void)
+-{
+-	int cpu;
+-
+-	for_each_possible_cpu(cpu)
+-		INIT_WORK(&uk_cpu_slots[cpu].reap, uk_reap_cpu_fn);
+-	uk_reap_wq = alloc_workqueue("uk_reap", WQ_PERCPU, 1);
+-	if (!uk_reap_wq)
+-		panic("unkernel: no workqueue for the CPUs of ended processes");
+-}
+-#endif
+-
+ /* -------------------------------------------------------------------------
+  * Unix signals (rt_sigaction + delivery on syscall return for Postgres!)
+  * ------------------------------------------------------------------------- */
+@@ -1835,8 +1713,9 @@ static long uk_end_handler(void *arg)
+ }
+ 
+ /*
+- * A handler may fork(), and returns in the child as well: as another task, so
+- * what comes after it is a function of its own, as uk_sys_fork() explains.
++ * A handler may fork(), and returns in the child as well: as another task, for
++ * which the compiler would take `current` from before. So what comes after it is
++ * a function of its own.
+  */
+ static noinline void uk_call_handler(struct uk_signal_frame *frame)
+ {
+@@ -2142,8 +2021,7 @@ static int uk_next_cpu(void)
+ /*
+  * The CPU a new program thread runs on, for good: its stack is a fiber of that CPU's host thread,
+  * which can't move. The online CPUs in turn, so that a program's threads run in parallel, each
+- * CPU a host thread over the one memory. (rekernel's hosts run a CPU per host process instead,
+- * with the program's data private to each after a fork(), and keep a thread on its creator's.)
++ * CPU a host thread over the one memory.
+  *
+  * A program from a file is in the function table of the one CPU that ran its exec, so its
+  * threads stay there, and so does a vfork() child, which returns into its parent's code. One in a
+@@ -2152,20 +2030,12 @@ static int uk_next_cpu(void)
+ static int uk_clone_cpu(unsigned long flags)
+ {
+ #ifdef CONFIG_SMP
+-	/*
+-	 * Process-split COW fork() hosts (__uk_cow_start defined by the linker
+-	 * script) remap .uk.user.* and the private arena MAP_PRIVATE per host
+-	 * process, so a process's threads must stay on its creator's CPU to
+-	 * share that process's private memory. Threaded shared-address-space
+-	 * hosts leave __uk_cow_start undefined and spread threads across all
+-	 * online CPUs.
+-	 */
+ 	if (uk_in_window(uk_current_program()))
+ 		return -1;
+ 	if (uk_current_program()) {
+ 		if (!uk_current_is_mmu() || (flags & CLONE_VM))
+ 			return (int)raw_smp_processor_id();
+-	} else if (__uk_cow_start || !(flags & CLONE_THREAD)) {
++	} else if (!(flags & CLONE_THREAD)) {
+ 		return (int)raw_smp_processor_id();
+ 	}
+ 	return uk_next_cpu();
+@@ -2297,39 +2167,6 @@ static long uk_clone_kstack(void *arg)
+ 	return uk_clone(c->fn, c->stack, c->flags, c->arg, c->ptid, c->tls, c->ctid);
+ }
+ 
+-static long uk_sys_fork(unsigned long clone_flags);
+-extern long kw_sys_exit_group(long code);
+-
+-struct uk_vfork_call {
+-	int (*fn)(void *);
+-	void *arg;
+-};
+-
+-static long uk_vfork_child(void *p)
+-{
+-	const struct uk_vfork_call *call = p;
+-
+-	return kw_sys_exit_group(call->fn(call->arg));
+-}
+-
+-/*
+- * The child of posix_spawn() and vfork_call(), which is to share the memory of
+- * its waiting parent until it execs. Where that memory is a host process's,
+- * the new program would take the place of the parent's, so the child gets a
+- * copy instead. (What uk_sys_fork() says of `current` goes for this too.)
+- */
+-static noinline long uk_vfork_copy(int (*fn)(void *), void *stack, void *arg)
+-{
+-	long pid = uk_sys_fork(CLONE_VFORK | SIGCHLD);
+-
+-	if (pid == 0) {
+-		struct uk_vfork_call call = { fn, arg };
+-
+-		kw_uk_call_on_stack(uk_vfork_child, &call, (unsigned long)stack & ~15UL);
+-	}
+-	return pid;
+-}
+-
+ /*
+  * On the kernel's stack: this sleeps, for a vfork() child too, and meanwhile
+  * the program's own may hold the contents of another's (uk_fork.c).
+@@ -2337,14 +2174,9 @@ static noinline long uk_vfork_copy(int (*fn)(void *), void *stack, void *arg)
+ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 		 int *ptid, void *tls, int *ctid)
+ {
+-	unsigned long in_user;
++	unsigned long in_user = uk_enter_kernel();
+ 	long ret;
+ 
+-	if (__uk_cow_start && fn && stack && !uk_current_program() &&
+-	    flags == (CLONE_VM | CLONE_VFORK | SIGCHLD))
+-		return uk_vfork_copy(fn, stack, arg);
+-
+-	in_user = uk_enter_kernel();
+ 	if (uk_on_kstack(kw_uk_stack_pointer())) {
+ 		ret = uk_clone(fn, stack, flags, arg, ptid, tls, ctid);
+ 	} else {
+@@ -2356,187 +2188,6 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 	return ret;
+ }
+ 
+-/* -------------------------------------------------------------------------
+- * Process-Split Wasm64 SFI COW fork() (one host OS process per guest process!)
+- * ------------------------------------------------------------------------- */
+-#ifdef CONFIG_SMP
+-struct uk_fork_step {
+-	unsigned long clone_flags;
+-	unsigned long in_user;		/* uk_leave_kernel() */
+-	int child_cpu;
+-	struct task_struct *child;
+-	struct task_struct *prev;
+-	long rc;
+-};
+-
+-static long uk_fork_phase1_kstack(void *arg)
+-{
+-	struct uk_fork_step *st = arg;
+-	int err;
+-
+-	/*
+-	 * The CPUs of ended processes go down first. One worker does that, with
+-	 * the help of every online CPU (stop_machine()), so if forks outran it,
+-	 * the CPUs left behind would slow it down further, until all are taken.
+-	 */
+-	wait_event(uk_cpu_slot_wait, !atomic_read(&uk_cpus_leaving));
+-	/* A process that ended gives up its CPU a little after its parent knows. */
+-	if (!wait_event_timeout(uk_cpu_slot_wait,
+-				(st->child_cpu = uk_alloc_cpu_slot()) >= 0, HZ / 4)) {
+-		pr_warn_ratelimited("unkernel: fork: no free SMP CPU slots (NR_CPUS=%d)\n", nr_cpu_ids);
+-		return -EAGAIN;
+-	}
+-
+-	mutex_lock(&uk_fork_bringup_lock);
+-	err = kw_uk_cpu_up_target(st->child_cpu, CPUHP_BRINGUP_CPU - 1);
+-	if (err) {
+-		mutex_unlock(&uk_fork_bringup_lock);
+-		uk_free_cpu_slot(st->child_cpu);
+-		return err;
+-	}
+-
+-	kw_fork_init_completion(st->child_cpu);
+-	idle_task(st->child_cpu)->thread_info.cpu = st->child_cpu;
+-
+-	st->child = kw_uk_fork_prepare(st->clone_flags & ~CSIGNAL, st->child_cpu);
+-	if (IS_ERR(st->child)) {
+-		long e = PTR_ERR(st->child);
+-		mutex_unlock(&uk_fork_bringup_lock);
+-		uk_free_cpu_slot(st->child_cpu);
+-		return e;
+-	}
+-
+-	WRITE_ONCE(kw_fork_started_cpu, st->child_cpu);
+-	return 0;
+-}
+-
+-static int uk_fork_undone(void *unused)
+-{
+-	do_exit(SIGKILL);
+-}
+-
+-/*
+- * The host has no process for @child, which so has never run: it ends as a
+- * task of this CPU, which also gives up its slot, and is waited for here. No
+- * other wait sees a child without an exit signal.
+- */
+-static void uk_fork_undo(struct task_struct *child)
+-{
+-	pid_t pid = task_pid_vnr(child);
+-	int cpu = raw_smp_processor_id();
+-	sigset_t all, blocked;
+-
+-	child->exit_signal = 0;
+-	child->thread.fn = uk_fork_undone;
+-	child->thread.fn_arg = NULL;
+-	set_ti_thread_flag(task_thread_info(child), TIF_NEVER_RUN);
+-	child->thread_info.cpu = cpu;
+-	cpumask_copy(&child->cpus_mask, cpumask_of(cpu));
+-	/* A signal would end the wait before the child has ended. */
+-	sigfillset(&all);
+-	sigprocmask(SIG_SETMASK, &all, &blocked);
+-	kw_uk_fork_wake(child, false);
+-	kernel_wait4(pid, NULL, __WALL, NULL);
+-	sigprocmask(SIG_SETMASK, &blocked, NULL);
+-}
+-
+-/* The CPU of a child for which the host has a process, a child of this CPU's. */
+-static int uk_fork_cpu_online(int cpu)
+-{
+-	int err = kw_uk_cpu_up_target(cpu, CPUHP_ONLINE);
+-
+-	/*
+-	 * No teardown asks for the end of a process whose CPU was never up. If
+-	 * it has not ended either, the CPU may come up yet, and its slot is not
+-	 * for another process: keep it.
+-	 */
+-	if (err && !wasm_uk_cpu_is_dead(cpu))
+-		atomic_inc(&uk_cpu_slots[cpu].tasks);
+-	return err;
+-}
+-
+-static long uk_fork_parent_finish_kstack(void *arg)
+-{
+-	struct uk_fork_step *st = arg;
+-	long err = st->rc;
+-	pid_t pid;
+-
+-	if (err < 0)
+-		WRITE_ONCE(kw_fork_started_cpu, -1);
+-	else
+-		err = uk_fork_cpu_online(st->child_cpu);
+-	mutex_unlock(&uk_fork_bringup_lock);
+-	if (err) {
+-		uk_fork_undo(st->child);
+-		pid = err;
+-	} else {
+-		/* It may end, and be gone, as soon as it runs. */
+-		pid = task_pid_vnr(st->child);
+-		kw_uk_fork_wake(st->child, st->clone_flags & CLONE_VFORK);
+-	}
+-	uk_leave_kernel(st->in_user);
+-	return pid;
+-}
+-
+-static long uk_fork_child_finish_kstack(void *arg)
+-{
+-	struct uk_fork_step *st = arg;
+-
+-	schedule_tail(st->prev);
+-	uk_leave_kernel(st->in_user);
+-	return 0;
+-}
+-#endif
+-
+-/*
+- * wasm_arch_uk_fork() returns twice, and in the child as another task. The
+- * compiler takes `current` for constant in a function (as it is everywhere
+- * else) and keeps the parent's in a local across the call, so neither this
+- * function nor its callers may use `current` once it returned: name the task.
+- */
+-static long uk_sys_fork(unsigned long clone_flags)
+-{
+-#ifdef CONFIG_SMP
+-	/* Only the program linked into the kernel has its data in the COW range. */
+-	if (uk_current_program())
+-		return -ENOSYS;
+-	/* Too little memory for any that is a process's own (setup_arch()). */
+-	if (!kw_uk_cow_heap_end)
+-		return -ENOMEM;
+-
+-	struct task_struct *parent = current;
+-	struct uk_fork_step st;
+-	void *prev;
+-	int is_child = 0;
+-	long err;
+-
+-	memset(&st, 0, sizeof(st));
+-	st.clone_flags = clone_flags;
+-	st.in_user = uk_enter_kernel();
+-
+-	err = kw_uk_call_on_stack(uk_fork_phase1_kstack, &st, uk_task_kstack_top(parent));
+-	if (err < 0) {
+-		uk_leave_kernel(st.in_user);
+-		return err;
+-	}
+-
+-	/* Run host fork() directly on the MAP_PRIVATE COW user stack so child inherits
+-	 * both native C call stack and Wasm shadow stack with zero-copy hardware COW! */
+-	prev = wasm_arch_uk_fork(st.child_cpu, idle_task(st.child_cpu), st.child, &is_child);
+-	if (!is_child) {
+-		st.rc = (long)prev;
+-		return kw_uk_call_on_stack(uk_fork_parent_finish_kstack, &st,
+-					   uk_task_kstack_top(parent));
+-	}
+-
+-	st.prev = (struct task_struct *)prev;
+-	return kw_uk_call_on_stack(uk_fork_child_finish_kstack, &st,
+-				   uk_task_kstack_top(st.child));
+-#else
+-	return -ENOSYS;
+-#endif
+-}
+-
+ static void __noreturn uk_do_process_exit(long code)
+ {
+ 	/* Any thread of init may end it. */
+@@ -2570,7 +2221,6 @@ static void uk_reset_thread(void)
+ 	current->thread.uk_clear_child_tid = NULL;
+ 	current->thread.uk_in_handler = 0;
+ 	current->thread.uk_on_given_stack = 0;
+-	current->thread.uk_shares_memory = 0;
+ 	current->thread.uk_mmu_fork_cpu = -1;
+ 	current->thread.uk_any_cpu = 0;
+ }
+@@ -2717,621 +2367,111 @@ restart:
+ }
+ 
+ /* -------------------------------------------------------------------------
+- * Capability-only direct host sockets (wasm_hnet_*) for declared PORTs
+- * Per-process tables live in .uk.user.bss (MAP_PRIVATE COW) so fork()
+- * inherits both guest FD mappings and host client FDs in 1:1 lockstep!
++ * Per-syscall direct ABI (`kw_sys_<name>`):
++ *   Tier 1 (FAST):   pure user-stack execution, directly inlinable by LTO/wasm-opt
++ *   Tier 2 (HYBRID): user-stack fast-path + direct .S kstack fallback
++ *   Tier 3 (CUSTOM): direct .S kstack switch -> exact-arity __uk_kstack_<name>
++ *   Tier 4 (DYN):    kw_uk_syscall(nr, a0..a5) fallback for non-constant syscall()
+  * ------------------------------------------------------------------------- */
+-#define UK_HNET_MAX_FDS 1024
+-#define UK_HNET_MAX_EP  1024
+-
+-struct kw_hnet_cpu_state {
+-	u32 polling;
+-	u32 guest_dirty;
+-	u32 pad[30];
+-} __aligned(128);
+-
+-struct kw_hnet_cpu_state kw_hnet_cpu[NR_CPUS] __aligned(128);
+-atomic64_t kw_hnet_guest_gen __aligned(128) = ATOMIC64_INIT(1);
+ 
+-void kw_hnet_notify_guest_event(void);
+-void kw_hnet_notify_guest_event(void)
++noinline int uk_syscall_epilogue_slow(long *retp)
+ {
+-	unsigned int c;
+-
+-	atomic64_inc(&kw_hnet_guest_gen);
+-	smp_mb();
+-	for (c = 0; c < nr_cpu_ids && c < NR_CPUS; c++) {
+-		if (unlikely(READ_ONCE(kw_hnet_cpu[c].polling)))
+-			wasm_hnet_wake(c);
+-	}
++	/*
++	 * What a return to user mode runs first (resume_user_mode_work()): the
++	 * task's work, an unmount's last mntput() and a file's last fput() among
++	 * it, so umount(2) and deferred closes complete before returning.
++	 */
++	if (unlikely(task_work_pending(current)))
++		task_work_run();
++	if (unlikely(uk_deliver_pending_signals(retp)))
++		return 1;
++	kw_poll_now();
++	uk_resched();
++	return 0;
+ }
+ 
+-struct uk_hnet_fd {
+-	int hfd_plus1;     /* 0 = unused, >0 => host capability handle (hfd_plus1 - 1) */
+-	u32 local_ip;      /* network byte order */
+-	u32 peer_ip;       /* network byte order */
+-	u16 guest_port;    /* host byte order */
+-	u16 peer_port;     /* network byte order */
+-	u8 is_listener;
+-	u8 nonblock;
+-	u8 orig_af;        /* guest socket family (AF_INET / AF_INET6) */
+-	u8 conn_af;        /* host socket family (AF_INET / AF_INET6) */
+-	u8 sock_type;      /* SOCK_STREAM / SOCK_DGRAM */
+-	u8 peer_ip6[16];
+-};
+-
+-struct uk_sock_meta {
+-	u8 af;
+-	u8 type;
+-	u8 nonblock;
+-};
+-
+-struct uk_hnet_ep_entry {
+-	int used;
+-	int epfd;
+-	int fd;
+-	u32 events;
+-	u64 data;
+-};
+-
++/* ---- Tier 1: Pure user-stack fast-path syscalls (zero kstack switch) ---- */
+ 
+-/*
+- * What the process's descriptors are, as far as the kernel's file table does
+- * not say. It stays when execve() gives the rest of the process's private
+- * memory back (rekernel's execve() leaves out these pages), as they do.
+- */
+-struct uk_hnet_state {
+-	struct uk_hnet_fd fds[UK_HNET_MAX_FDS];
+-	struct uk_sock_meta meta[UK_HNET_MAX_FDS];
+-	struct uk_hnet_ep_entry ep[UK_HNET_MAX_EP];
+-	u32 has_fds;
+-	u32 ep_hi;
+-} __aligned(SZ_64K);	/* pages of any host */
+-
+-static struct uk_hnet_state uk_hnet __section(".uk.user.bss");
+-void * const kw_uk_exec_keep = &uk_hnet;
+-const unsigned long kw_uk_exec_keep_size = sizeof(uk_hnet);
+-
+-static bool uk_parse_outbound_addr(const void *sa, int salen,
+-				   u8 *orig_af_out, u8 *conn_af_out,
+-				   u8 addr16_out[16], u16 *port_be_out)
++long __section(".text.kw_sys_getpid") kw_sys_getpid(void)
+ {
+-	u16 fam;
++	return task_tgid_vnr(current);
++}
+ 
+-	if (!sa || salen < (int)sizeof(u16) || !uk_valid_ram_range((unsigned long)sa, (size_t)salen))
+-		return false;
+-	memcpy(&fam, sa, sizeof(fam));
+-	if (fam == AF_INET) {
+-		const struct sockaddr_in *sin = sa;
+-		u32 ip_h;
+-
+-		if (salen < (int)sizeof(*sin) || sin->sin_port == 0)
+-			return false;
+-		ip_h = ntohl(sin->sin_addr.s_addr);
+-		if ((ip_h >> 24) == 127 || ip_h == 0)
+-			return false;
+-		*orig_af_out = AF_INET;
+-		*conn_af_out = AF_INET;
+-		memset(addr16_out, 0, 16);
+-		memcpy(addr16_out, &sin->sin_addr.s_addr, 4);
+-		*port_be_out = sin->sin_port;
+-		return true;
+-	}
+-	if (fam == AF_INET6) {
+-		const struct sockaddr_in6 *sin6 = sa;
+-		const u8 *a = sin6->sin6_addr.s6_addr;
+-		static const u8 v4mapped[12] = { 0,0,0,0, 0,0,0,0, 0,0,0xff,0xff };
+-		static const u8 lo6[16] = { 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1 };
+-		static const u8 zero6[16] = { 0 };
+-
+-		if (salen < (int)sizeof(*sin6) || sin6->sin6_port == 0)
+-			return false;
+-		if (memcmp(a, lo6, 16) == 0 || memcmp(a, zero6, 16) == 0)
+-			return false;
+-		*orig_af_out = AF_INET6;
+-		*port_be_out = sin6->sin6_port;
+-		if (memcmp(a, v4mapped, 12) == 0) {
+-			u32 ip4_be;
+-			u32 ip_h;
+-			memcpy(&ip4_be, a + 12, 4);
+-			ip_h = ntohl(ip4_be);
+-			if ((ip_h >> 24) == 127 || ip_h == 0)
+-				return false;
+-			*conn_af_out = AF_INET;
+-			memset(addr16_out, 0, 16);
+-			memcpy(addr16_out, a + 12, 4);
+-			return true;
+-		}
+-		*conn_af_out = AF_INET6;
+-		memcpy(addr16_out, a, 16);
+-		return true;
+-	}
+-	return false;
++long __section(".text.kw_sys_gettid") kw_sys_gettid(void)
++{
++	return task_pid_vnr(current);
+ }
+ 
+-static void uk_fill_peer_sockaddr(const struct uk_hnet_fd *he, void *sa_out, int *salen_out)
++long __section(".text.kw_sys_getppid") kw_sys_getppid(void)
+ {
+-	int take;
++	unsigned long in_user = uk_enter_kernel();
++	pid_t pid;
+ 
+-	if (!sa_out || !salen_out)
+-		return;
+-	take = *salen_out;
+-	if (he->orig_af == AF_INET6) {
+-		struct sockaddr_in6 sin6;
+-		memset(&sin6, 0, sizeof(sin6));
+-		sin6.sin6_family = AF_INET6;
+-		sin6.sin6_port = he->peer_port;
+-		if (he->conn_af == AF_INET) {
+-			sin6.sin6_addr.s6_addr[10] = 0xff;
+-			sin6.sin6_addr.s6_addr[11] = 0xff;
+-			memcpy(&sin6.sin6_addr.s6_addr[12], &he->peer_ip, 4);
+-		} else {
+-			memcpy(sin6.sin6_addr.s6_addr, he->peer_ip6, 16);
+-		}
+-		if (take > (int)sizeof(sin6))
+-			take = (int)sizeof(sin6);
+-		if (take > 0)
+-			memcpy(sa_out, &sin6, (size_t)take);
+-		*salen_out = (int)sizeof(sin6);
+-		return;
+-	}
+-	{
+-		struct sockaddr_in sin;
+-		memset(&sin, 0, sizeof(sin));
+-		sin.sin_family = AF_INET;
+-		sin.sin_port = he->peer_port;
+-		sin.sin_addr.s_addr = he->peer_ip ? he->peer_ip : htonl(INADDR_LOOPBACK);
+-		if (take > (int)sizeof(sin))
+-			take = (int)sizeof(sin);
+-		if (take > 0)
+-			memcpy(sa_out, &sin, (size_t)take);
+-		*salen_out = (int)sizeof(sin);
+-	}
++	rcu_read_lock();
++	pid = task_tgid_vnr(rcu_dereference(current->real_parent));
++	rcu_read_unlock();
++	uk_leave_kernel(in_user);
++	return pid;
+ }
+ 
+-static long uk_hnet_connect_fd(int fd, u8 orig_af, u8 conn_af, u8 sock_type,
+-			       const u8 addr16[16], u16 port_be)
++long __section(".text.kw_sys_getuid") kw_sys_getuid(void)
+ {
+-	struct uk_hnet_fd *he = &uk_hnet.fds[fd];
+-	long fl;
+-	u8 nonblock;
+-	int rc;
+-
+-	if (he->hfd_plus1 > 0) {
+-		wasm_hnet_close(he->hfd_plus1 - 1);
+-		he->hfd_plus1 = 0;
+-	}
+-	fl = __se_sys_fcntl(fd, F_GETFL, 0);
+-	nonblock = (fl >= 0 && (fl & O_NONBLOCK)) ? 1 : uk_hnet.meta[fd].nonblock;
+-	rc = wasm_hnet_connect(conn_af, sock_type, addr16, (u32)port_be, nonblock);
+-	if (rc < 0)
+-		return rc;
+-	uk_hnet.has_fds = 1;
+-	he->hfd_plus1 = (rc & 0x3fffffff) + 1;
+-	he->orig_af = orig_af;
+-	he->conn_af = conn_af;
+-	he->sock_type = sock_type;
+-	he->is_listener = 0;
+-	he->nonblock = nonblock;
+-	he->peer_port = port_be;
+-	if (conn_af == AF_INET) {
+-		memcpy(&he->peer_ip, addr16, 4);
+-		memset(he->peer_ip6, 0, 16);
+-	} else {
+-		he->peer_ip = 0;
+-		memcpy(he->peer_ip6, addr16, 16);
+-	}
+-	return (rc & 0x40000000) ? -EINPROGRESS : 0;
++	return from_kuid_munged(current_user_ns(), current_uid());
+ }
+-static int uk_hnet_poll_hfds[UK_HNET_MAX_EP] __section(".uk.user.bss");
+-static u32 uk_hnet_poll_evs[UK_HNET_MAX_EP] __section(".uk.user.bss");
+-static u32 uk_hnet_poll_revs[UK_HNET_MAX_EP] __section(".uk.user.bss");
+-static u64 uk_hnet_poll_datas[UK_HNET_MAX_EP] __section(".uk.user.bss");
+-static u32 uk_hnet_guest_dirty __section(".uk.user.bss");
+-static s64 uk_hnet_seen_gen __section(".uk.user.bss");
+-static u32 uk_fast_ticks __section(".uk.user.bss");
+-
+-static inline int uk_hnet_poll_blocking(const int *hfds, const u32 *evs,
+-					u32 *revs, u32 nfds, int timeout_ms)
++
++long __section(".text.kw_sys_geteuid") kw_sys_geteuid(void)
+ {
+-	return wasm_hnet_poll(hfds, evs, revs, nfds, timeout_ms);
++	return from_kuid_munged(current_user_ns(), current_euid());
+ }
+ 
+-static inline struct uk_hnet_fd *uk_hnet_get(long fd)
++long __section(".text.kw_sys_getgid") kw_sys_getgid(void)
+ {
+-	if (likely(!uk_hnet.has_fds))
+-		return NULL;
+-	if ((unsigned long)fd >= UK_HNET_MAX_FDS)
+-		return NULL;
+-	if (uk_hnet.fds[fd].hfd_plus1 <= 0)
+-		return NULL;
+-	return &uk_hnet.fds[fd];
++	return from_kgid_munged(current_user_ns(), current_gid());
+ }
+ 
+-typedef long (*uk_sys_fn_t)(const struct pt_regs *);
++long __section(".text.kw_sys_getegid") kw_sys_getegid(void)
++{
++	return from_kgid_munged(current_user_ns(), current_egid());
++}
+ 
+-static int uk_hnet_poll_interruptible(const int *hfds, const u32 *evs,
+-				      u32 *revs, u32 nfds, int timeout_ms)
++long __section(".text.kw_sys_gettimeofday") kw_sys_gettimeofday(long a0, long a1)
+ {
+-	unsigned int cpu = smp_processor_id();
+-	int r;
++	if (a0 != 0) {
++		u64 ns = ktime_get_real_ns();
++		s64 tv[2] = { (s64)(ns / 1000000000ULL), (s64)((ns % 1000000000ULL) / 1000ULL) };
+ 
+-	if (timeout_ms == 0)
+-		return wasm_hnet_poll(hfds, evs, revs, nfds, 0);
++		if (test_thread_flag(TIF_UNIKERNEL))
++			memcpy((void *)a0, tv, sizeof(tv));
++		else if (copy_to_user((void __user *)a0, tv, sizeof(tv)))
++			return -EFAULT;
++	}
++	if (a1 != 0) {
++		char zero[8] = { 0 };
+ 
+-	WRITE_ONCE(kw_hnet_cpu[cpu].polling, 1);
+-	smp_mb();
+-	if (kw_irq_pending() || need_resched() || signal_pending(current)) {
+-		WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
+-		return 0;
++		if (test_thread_flag(TIF_UNIKERNEL))
++			memset((void *)a1, 0, 8);
++		else if (copy_to_user((void __user *)a1, zero, sizeof(zero)))
++			return -EFAULT;
+ 	}
+-	r = uk_hnet_poll_blocking(hfds, evs, revs, nfds, timeout_ms);
+-	WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
+-	return r;
++	return 0;
+ }
+ 
+-static int uk_hnet_wait_one(int hfd, u32 ev)
++long __section(".text.__uk_kstack_mprotect")
++__uk_kstack_mprotect(long a0, long a1, long a2)
+ {
+-	int hfds[1] = { hfd };
+-	u32 evs[1] = { ev };
+-	u32 revs[1] = { 0 };
+-	int r;
+-
+-	for (;;) {
+-		if (signal_pending(current))
+-			return -ERESTARTSYS;
+-		r = uk_hnet_poll_interruptible(hfds, evs, revs, 1, 250);
+-		if (r < 0)
+-			return r;
+-		if (r > 0 && revs[0] != 0)
+-			return 0;
+-		kw_poll_now();
+-		cond_resched();
+-		if (signal_pending(current))
+-			return -ERESTARTSYS;
+-	}
++	long ret;
++restart:
++	if (uk_current_is_mmu())
++		ret = __se_sys_mprotect(a0, a1, a2);
++	else
++		ret = 0;
++	UK_KSTACK_EPILOGUE(ret, restart);
+ }
+ 
+-static void uk_hnet_ep_del_fd(int fd)
++long __section(".text.kw_sys_set_robust_list") kw_sys_set_robust_list(long a0, long a1)
+ {
+-	int i;
+-
+-	for (i = 0; i < UK_HNET_MAX_EP; i++) {
+-		if (uk_hnet.ep[i].used && (uk_hnet.ep[i].fd == fd || uk_hnet.ep[i].epfd == fd))
+-			uk_hnet.ep[i].used = 0;
+-	}
+-}
+-
+-static long uk_hnet_epoll_pwait(int epfd, struct epoll_event *events,
+-				int maxevents, int timeout_ms,
+-				long sigmask, long sigsetsize)
+-{
+-	int *hfds = uk_hnet_poll_hfds;
+-	u32 *evs = uk_hnet_poll_evs;
+-	u32 *revs = uk_hnet_poll_revs;
+-	u64 *datas = uk_hnet_poll_datas;
+-	u32 n_hnet = 0;
+-	int i;
+-	u64 deadline_ns = 0;
+-
+-	if (maxevents <= 0 || !events)
+-		return __se_sys_epoll_pwait(epfd, (long)events, maxevents, timeout_ms, sigmask, sigsetsize);
+-
+-	for (i = 0; i < (int)uk_hnet.ep_hi && n_hnet < UK_HNET_MAX_EP; i++) {
+-		if (uk_hnet.ep[i].used && uk_hnet.ep[i].epfd == epfd) {
+-			struct uk_hnet_fd *he = uk_hnet_get(uk_hnet.ep[i].fd);
+-			if (!he) {
+-				uk_hnet.ep[i].used = 0;
+-				continue;
+-			}
+-			hfds[n_hnet] = he->hfd_plus1 - 1;
+-			evs[n_hnet] = uk_hnet.ep[i].events;
+-			datas[n_hnet] = uk_hnet.ep[i].data;
+-			revs[n_hnet] = 0;
+-			n_hnet++;
+-		}
+-	}
+-
+-	if (n_hnet == 0)
+-		return __se_sys_epoll_pwait(epfd, (long)events, maxevents, timeout_ms, sigmask, sigsetsize);
+-
+-	if (timeout_ms > 0)
+-		deadline_ns = wasm_cpu_clock_get_monotonic() + (u64)timeout_ms * 1000000ULL;
+-
+-	for (;;) {
+-		int r;
+-		long gr;
+-		int wait_ms;
+-
+-		/* 1. Nonblocking check of host sockets (zero kernel overhead!). */
+-		r = wasm_hnet_poll(hfds, evs, revs, n_hnet, 0);
+-		if (r > 0) {
+-			int out = 0;
+-			for (i = 0; i < (int)n_hnet && out < maxevents; i++) {
+-				if (revs[i]) {
+-					events[out].events = revs[i];
+-					events[out].data = datas[i];
+-					out++;
+-				}
+-			}
+-			if (out > 0)
+-				return out;
+-		}
+-
+-		/* 2. Nonblocking check of guest FDs (latch pipe, postmaster pipe, Unix sock). */
+-		{
+-			unsigned int cpu = smp_processor_id();
+-			s64 snap_gen = atomic64_read(&kw_hnet_guest_gen);
+-			WRITE_ONCE(kw_hnet_cpu[cpu].guest_dirty, 0);
+-			uk_hnet_guest_dirty = 0;
+-			gr = __se_sys_epoll_pwait(epfd, (long)events, maxevents, 0, sigmask, sigsetsize);
+-			if (gr != 0) {
+-				uk_hnet_guest_dirty = 1;
+-				return gr;
+-			}
+-			uk_hnet_seen_gen = snap_gen;
+-		}
+-
+-		if (timeout_ms == 0)
+-			return 0;
+-
+-		if (signal_pending(current))
+-			return -EINTR;
+-
+-		if (timeout_ms < 0) {
+-			wait_ms = -1;
+-		} else {
+-			u64 now = wasm_cpu_clock_get_monotonic();
+-			if (now >= deadline_ns)
+-				return 0;
+-			wait_ms = (int)((deadline_ns - now + 999999ULL) / 1000000ULL);
+-			if (wait_ms <= 0)
+-				wait_ms = 1;
+-		}
+-
+-		/* 3. Sleep in host poll() on host sockets + this CPU's wake pipe!
+-		 * Re-check guest epoll AFTER arming kw_hnet_cpu[cpu].polling so no latch
+-		 * or Unix socket wakeup can ever be missed. */
+-		{
+-			unsigned int cpu = smp_processor_id();
+-			WRITE_ONCE(kw_hnet_cpu[cpu].polling, 1);
+-			smp_mb();
+-			if (kw_irq_pending() || need_resched() || signal_pending(current)) {
+-				WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
+-				kw_poll_now();
+-				cond_resched();
+-				if (signal_pending(current))
+-					return -EINTR;
+-				continue;
+-			}
+-			gr = __se_sys_epoll_pwait(epfd, (long)events, maxevents, 0, sigmask, sigsetsize);
+-			if (gr != 0) {
+-				WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
+-				return gr;
+-			}
+-			r = uk_hnet_poll_blocking(hfds, evs, revs, n_hnet, wait_ms);
+-			WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
+-		}
+-
+-		if (r < 0)
+-			return r;
+-		if (r > 0) {
+-			int out = 0;
+-			for (i = 0; i < (int)n_hnet && out < maxevents; i++) {
+-				if (revs[i]) {
+-					events[out].events = revs[i];
+-					events[out].data = datas[i];
+-					out++;
+-				}
+-			}
+-			if (out > 0)
+-				return out;
+-		}
+-		kw_poll_now();
+-		cond_resched();
+-	}
+-}
+-
+-static long uk_hnet_ppoll(struct pollfd *fds, unsigned long nfds,
+-			  const struct __kernel_timespec *tmo,
+-			  long sigmask, long sigsetsize)
+-{
+-	int hfds[64];
+-	u32 evs[64];
+-	u32 revs[64];
+-	int h_idx[64];
+-	u32 n_hnet = 0;
+-	unsigned long i;
+-	int timeout_ms = -1;
+-	u64 deadline_ns = 0;
+-
+-	if (!fds || nfds == 0 || nfds > 64)
+-		return __se_sys_ppoll((long)fds, (long)nfds, (long)tmo, sigmask, sigsetsize);
+-
+-	for (i = 0; i < nfds; i++) {
+-		struct uk_hnet_fd *he = uk_hnet_get(fds[i].fd);
+-		if (he) {
+-			hfds[n_hnet] = he->hfd_plus1 - 1;
+-			evs[n_hnet] = (u32)(u16)fds[i].events;
+-			revs[n_hnet] = 0;
+-			h_idx[n_hnet] = (int)i;
+-			n_hnet++;
+-		}
+-	}
+-	if (n_hnet == 0)
+-		return __se_sys_ppoll((long)fds, (long)nfds, (long)tmo, sigmask, sigsetsize);
+-
+-	if (tmo) {
+-		s64 ms = tmo->tv_sec * 1000LL + (tmo->tv_nsec + 999999LL) / 1000000LL;
+-		timeout_ms = (ms > INT_MAX) ? INT_MAX : (ms < 0 ? 0 : (int)ms);
+-	}
+-	if (timeout_ms > 0)
+-		deadline_ns = wasm_cpu_clock_get_monotonic() + (u64)timeout_ms * 1000000ULL;
+-
+-	for (;;) {
+-		int r;
+-		int wait_ms;
+-		struct __kernel_timespec zero_ts = { 0, 0 };
+-
+-		r = wasm_hnet_poll(hfds, evs, revs, n_hnet, 0);
+-		if (r > 0) {
+-			int out = 0;
+-			for (i = 0; i < nfds; i++)
+-				fds[i].revents = 0;
+-			for (i = 0; i < n_hnet; i++) {
+-				if (revs[i]) {
+-					fds[h_idx[i]].revents = (short)revs[i];
+-					out++;
+-				}
+-			}
+-			if (out > 0)
+-				return out;
+-		}
+-		if (n_hnet < nfds) {
+-			long gr = __se_sys_ppoll((long)fds, (long)nfds, (long)&zero_ts, sigmask, sigsetsize);
+-			if (gr != 0)
+-				return gr;
+-		}
+-		if (timeout_ms == 0)
+-			return 0;
+-		if (signal_pending(current))
+-			return -EINTR;
+-		if (timeout_ms < 0) {
+-			wait_ms = -1;
+-		} else {
+-			u64 now = wasm_cpu_clock_get_monotonic();
+-			if (now >= deadline_ns)
+-				return 0;
+-			wait_ms = (int)((deadline_ns - now + 999999ULL) / 1000000ULL);
+-			if (wait_ms <= 0)
+-				wait_ms = 1;
+-		}
+-		r = uk_hnet_poll_interruptible(hfds, evs, revs, n_hnet, wait_ms);
+-		if (r < 0)
+-			return r;
+-		if (r > 0) {
+-			int out = 0;
+-			for (i = 0; i < nfds; i++)
+-				fds[i].revents = 0;
+-			for (i = 0; i < n_hnet; i++) {
+-				if (revs[i]) {
+-					fds[h_idx[i]].revents = (short)revs[i];
+-					out++;
+-				}
+-			}
+-			if (out > 0)
+-				return out;
+-		}
+-		kw_poll_now();
+-	}
+-}
+-
+-/* -------------------------------------------------------------------------
+- * Per-syscall direct ABI (`kw_sys_<name>`):
+- *   Tier 1 (FAST):   pure user-stack execution, directly inlinable by LTO/wasm-opt
+- *   Tier 2 (HYBRID): user-stack fast-path + direct .S kstack fallback
+- *   Tier 3 (CUSTOM): direct .S kstack switch -> exact-arity __uk_kstack_<name>
+- *   Tier 4 (DYN):    kw_uk_syscall(nr, a0..a5) fallback for non-constant syscall()
+- * ------------------------------------------------------------------------- */
+-
+-noinline int uk_syscall_epilogue_slow(long *retp)
+-{
+-	/*
+-	 * What a return to user mode runs first (resume_user_mode_work()): the
+-	 * task's work, an unmount's last mntput() and a file's last fput() among
+-	 * it, so umount(2) and deferred closes complete before returning.
+-	 */
+-	if (unlikely(task_work_pending(current)))
+-		task_work_run();
+-	if (unlikely(uk_deliver_pending_signals(retp)))
+-		return 1;
+-	kw_poll_now();
+-	uk_resched();
+-	return 0;
+-}
+-
+-/* ---- Tier 1: Pure user-stack fast-path syscalls (zero kstack switch) ---- */
+-
+-long __section(".text.kw_sys_getpid") kw_sys_getpid(void)
+-{
+-	return task_tgid_vnr(current);
+-}
+-
+-long __section(".text.kw_sys_gettid") kw_sys_gettid(void)
+-{
+-	return task_pid_vnr(current);
+-}
+-
+-long __section(".text.kw_sys_getppid") kw_sys_getppid(void)
+-{
+-	unsigned long in_user = uk_enter_kernel();
+-	pid_t pid;
+-
+-	rcu_read_lock();
+-	pid = task_tgid_vnr(rcu_dereference(current->real_parent));
+-	rcu_read_unlock();
+-	uk_leave_kernel(in_user);
+-	return pid;
+-}
+-
+-long __section(".text.kw_sys_getuid") kw_sys_getuid(void)
+-{
+-	return from_kuid_munged(current_user_ns(), current_uid());
+-}
+-
+-long __section(".text.kw_sys_geteuid") kw_sys_geteuid(void)
+-{
+-	return from_kuid_munged(current_user_ns(), current_euid());
+-}
+-
+-long __section(".text.kw_sys_getgid") kw_sys_getgid(void)
+-{
+-	return from_kgid_munged(current_user_ns(), current_gid());
+-}
+-
+-long __section(".text.kw_sys_getegid") kw_sys_getegid(void)
+-{
+-	return from_kgid_munged(current_user_ns(), current_egid());
+-}
+-
+-long __section(".text.kw_sys_gettimeofday") kw_sys_gettimeofday(long a0, long a1)
+-{
+-	if (a0 != 0) {
+-		u64 ns = ktime_get_real_ns();
+-		s64 tv[2] = { (s64)(ns / 1000000000ULL), (s64)((ns % 1000000000ULL) / 1000ULL) };
+-
+-		if (test_thread_flag(TIF_UNIKERNEL))
+-			memcpy((void *)a0, tv, sizeof(tv));
+-		else if (copy_to_user((void __user *)a0, tv, sizeof(tv)))
+-			return -EFAULT;
+-	}
+-	if (a1 != 0) {
+-		char zero[8] = { 0 };
+-
+-		if (test_thread_flag(TIF_UNIKERNEL))
+-			memset((void *)a1, 0, 8);
+-		else if (copy_to_user((void __user *)a1, zero, sizeof(zero)))
+-			return -EFAULT;
+-	}
+-	return 0;
+-}
+-
+-long __section(".text.__uk_kstack_mprotect")
+-__uk_kstack_mprotect(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	if (uk_current_is_mmu())
+-		ret = __se_sys_mprotect(a0, a1, a2);
+-	else
+-		ret = 0;
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.kw_sys_set_robust_list") kw_sys_set_robust_list(long a0, long a1)
+-{
+-	return 0;
+-}
++	return 0;
++}
+ 
+ long __section(".text.kw_sys_get_robust_list") kw_sys_get_robust_list(long a0, long a1, long a2)
+ {
+@@ -3411,264 +2551,6 @@ long __section(".text.kw_sys_clock_gettime") kw_sys_clock_gettime(long a0, long
+ 	return __uk_enter_clock_gettime(a0, a1);
+ }
+ 
+-long __section(".text.__uk_kstack_read")
+-__uk_kstack_read(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			for (;;) {
+-				ret = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)a1, (unsigned long)a2, 0);
+-				if (ret != -EAGAIN || he->nonblock)
+-					break;
+-				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLIN);
+-				if (ret < 0)
+-					goto out;
+-			}
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_read(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.kw_sys_read") kw_sys_read(long a0, long a1, long a2)
+-{
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			long r = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)a1, (unsigned long)a2, 0);
+-			if (r != -EAGAIN || he->nonblock)
+-				return r;
+-		}
+-	}
+-	return __uk_enter_read(a0, a1, a2);
+-}
+-
+-long __section(".text.__uk_kstack_write")
+-__uk_kstack_write(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			for (;;) {
+-				ret = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)a1, (unsigned long)a2, 0);
+-				if (ret != -EAGAIN || he->nonblock)
+-					goto out;
+-				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLOUT);
+-				if (ret < 0)
+-					goto out;
+-			}
+-		}
+-	}
+-	ret = __se_sys_write(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.kw_sys_write") kw_sys_write(long a0, long a1, long a2)
+-{
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			long r = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)a1, (unsigned long)a2, 0);
+-			if (r != -EAGAIN || he->nonblock)
+-				return r;
+-		} else if (uk_hnet.ep_hi > 0) {
+-			uk_hnet_guest_dirty = 1;
+-		}
+-	}
+-	return __uk_enter_write(a0, a1, a2);
+-}
+-
+-long __section(".text.__uk_kstack_recvfrom")
+-__uk_kstack_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
+-{
+-	long ret;
+-restart:
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			u32 fl = (u32)a3;
+-			for (;;) {
+-				ret = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)a1, (unsigned long)a2, fl);
+-				if (ret != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
+-					break;
+-				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLIN);
+-				if (ret < 0)
+-					goto out;
+-			}
+-			if (ret >= 0 && a4 && a5)
+-				uk_fill_peer_sockaddr(he, (void *)a4, (int *)a5);
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_recvfrom(a0, a1, a2, a3, a4, a5);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.kw_sys_recvfrom")
+-kw_sys_recvfrom(long a0, long a1, long a2, long a3, long a4, long a5)
+-{
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			u32 fl = (u32)a3;
+-			long r = wasm_hnet_recv(he->hfd_plus1 - 1, (void *)a1, (unsigned long)a2, fl);
+-			if (r != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT)) {
+-				if (r >= 0 && a4 && a5)
+-					uk_fill_peer_sockaddr(he, (void *)a4, (int *)a5);
+-				return r;
+-			}
+-		}
+-	}
+-	return __uk_enter_recvfrom(a0, a1, a2, a3, a4, a5);
+-}
+-
+-long __section(".text.__uk_kstack_sendto")
+-__uk_kstack_sendto(long a0, long a1, long a2, long a3, long a4, long a5)
+-{
+-	long ret;
+-restart:
+-	{
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (a4 && a5 && (unsigned long)a0 < UK_HNET_MAX_FDS) {
+-			u8 orig_af = 0, conn_af = 0, addr16[16];
+-			u16 port_be = 0;
+-			if (uk_parse_outbound_addr((const void *)a4, (int)a5,
+-						   &orig_af, &conn_af, addr16, &port_be)) {
+-				bool need_conn = !he || he->conn_af != conn_af || he->peer_port != port_be;
+-				if (!need_conn) {
+-					if (conn_af == AF_INET)
+-						need_conn = (memcmp(&he->peer_ip, addr16, 4) != 0);
+-					else
+-						need_conn = (memcmp(he->peer_ip6, addr16, 16) != 0);
+-				}
+-				if (need_conn) {
+-					long crc = uk_hnet_connect_fd((int)a0, orig_af, conn_af, SOCK_DGRAM, addr16, port_be);
+-					if (crc < 0) {
+-						ret = crc;
+-						goto out;
+-					}
+-					he = uk_hnet_get(a0);
+-				}
+-			}
+-		}
+-		if (he) {
+-			u32 fl = (u32)a3;
+-			for (;;) {
+-				ret = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)a1, (unsigned long)a2, fl);
+-				if (ret != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
+-					goto out;
+-				ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLOUT);
+-				if (ret < 0)
+-					goto out;
+-			}
+-		}
+-	}
+-	ret = __se_sys_sendto(a0, a1, a2, a3, a4, a5);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.kw_sys_sendto")
+-kw_sys_sendto(long a0, long a1, long a2, long a3, long a4, long a5)
+-{
+-	if (unlikely(uk_hnet.has_fds) && a4 == 0) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			u32 fl = (u32)a3;
+-			long r = wasm_hnet_send(he->hfd_plus1 - 1, (const void *)a1, (unsigned long)a2, fl);
+-			if (r != -EAGAIN || he->nonblock || (fl & MSG_DONTWAIT))
+-				return r;
+-		} else if (uk_hnet.ep_hi > 0) {
+-			uk_hnet_guest_dirty = 1;
+-		}
+-	}
+-	return __uk_enter_sendto(a0, a1, a2, a3, a4, a5);
+-}
+-
+-long __section(".text.__uk_kstack_epoll_pwait")
+-__uk_kstack_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
+-{
+-	long ret;
+-restart:
+-	if (unlikely(uk_hnet.ep_hi > 0))
+-		ret = uk_hnet_epoll_pwait((int)a0, (struct epoll_event *)a1,
+-					  (int)a2, (int)a3, a4, a5);
+-	else
+-		ret = __se_sys_epoll_pwait(a0, a1, a2, a3, a4, a5);
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.kw_sys_epoll_pwait")
+-kw_sys_epoll_pwait(long a0, long a1, long a2, long a3, long a4, long a5)
+-{
+-	if (unlikely(uk_hnet.ep_hi > 0) && a1 != 0 && a2 > 0 && a4 == 0) {
+-		unsigned int cpu = smp_processor_id();
+-		if (likely((++uk_fast_ticks & 1023U) != 0) &&
+-		    !uk_hnet_guest_dirty &&
+-		    atomic64_read(&kw_hnet_guest_gen) == uk_hnet_seen_gen &&
+-		    !READ_ONCE(kw_hnet_cpu[cpu].guest_dirty) &&
+-		    !kw_irq_pending() && !need_resched() && !signal_pending(current)) {
+-			int *hfds = uk_hnet_poll_hfds;
+-			u32 *evs = uk_hnet_poll_evs;
+-			u32 *revs = uk_hnet_poll_revs;
+-			u64 *datas = uk_hnet_poll_datas;
+-			u32 n_hnet = 0, i;
+-			int epfd = (int)a0;
+-			for (i = 0; i < uk_hnet.ep_hi && n_hnet < UK_HNET_MAX_EP; i++) {
+-				if (uk_hnet.ep[i].used && uk_hnet.ep[i].epfd == epfd) {
+-					struct uk_hnet_fd *he = uk_hnet_get(uk_hnet.ep[i].fd);
+-					if (he) {
+-						hfds[n_hnet] = he->hfd_plus1 - 1;
+-						evs[n_hnet] = uk_hnet.ep[i].events;
+-						datas[n_hnet] = uk_hnet.ep[i].data;
+-						revs[n_hnet] = 0;
+-						n_hnet++;
+-					}
+-				}
+-			}
+-			if (n_hnet > 0) {
+-				int timeout_ms = (int)a3;
+-				int r;
+-				WRITE_ONCE(kw_hnet_cpu[cpu].polling, 1);
+-				smp_mb();
+-				if (atomic64_read(&kw_hnet_guest_gen) == uk_hnet_seen_gen &&
+-				    !READ_ONCE(kw_hnet_cpu[cpu].guest_dirty) &&
+-				    !kw_irq_pending() && !need_resched()) {
+-					r = wasm_hnet_poll(hfds, evs, revs, n_hnet, timeout_ms);
+-					WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
+-					if (r > 0) {
+-						struct epoll_event *out_ev = (struct epoll_event *)a1;
+-						int maxev = (int)a2, out = 0;
+-						for (i = 0; i < n_hnet && out < maxev; i++) {
+-							if (revs[i]) {
+-								out_ev[out].events = revs[i];
+-								out_ev[out].data = datas[i];
+-								out++;
+-							}
+-						}
+-						if (out > 0)
+-							return out;
+-					} else if (r == 0 && timeout_ms == 0) {
+-						return 0;
+-					}
+-				} else {
+-					WRITE_ONCE(kw_hnet_cpu[cpu].polling, 0);
+-				}
+-			}
+-		}
+-	}
+-	return __uk_enter_epoll_pwait(a0, a1, a2, a3, a4, a5);
+-}
+-
+ long __section(".text.__uk_kstack_clone")
+ __uk_kstack_clone(long a0, long a1, long a2, long a3, long a4)
+ {
+@@ -3681,592 +2563,14 @@ restart:
+ long __section(".text.kw_sys_clone")
+ kw_sys_clone(long a0, long a1, long a2, long a3, long a4)
+ {
++	/* fork() is kw_uk_clone(), of a program with an address space of its own. */
+ 	if (!(a0 & CLONE_VM))
+-		return uk_sys_fork((unsigned long)a0);
++		return -ENOSYS;
+ 	return __uk_enter_clone(a0, a1, a2, a3, a4);
+ }
+ 
+ /* ---- Tier 3A: Custom kernel-stack syscall handlers ---- */
+ 
+-long __section(".text.__uk_kstack_socket")
+-__uk_kstack_socket(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	ret = __se_sys_socket(a0, a1, a2);
+-	if (ret >= 0 && ret < UK_HNET_MAX_FDS) {
+-		uk_hnet.meta[ret].af = (u8)a0;
+-		uk_hnet.meta[ret].type = (u8)(a1 & 0xf);
+-		uk_hnet.meta[ret].nonblock = (a1 & SOCK_NONBLOCK) ? 1 : 0;
+-	}
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_connect")
+-__uk_kstack_connect(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	{
+-		u8 orig_af = 0, conn_af = 0, addr16[16];
+-		u16 port_be = 0;
+-		if ((unsigned long)a0 < UK_HNET_MAX_FDS &&
+-		    uk_parse_outbound_addr((const void *)a1, (int)a2,
+-					   &orig_af, &conn_af, addr16, &port_be)) {
+-			u8 stype = uk_hnet.meta[a0].type ? uk_hnet.meta[a0].type : SOCK_STREAM;
+-			ret = uk_hnet_connect_fd((int)a0, orig_af, conn_af, stype, addr16, port_be);
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_connect(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_bind")
+-__uk_kstack_bind(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	{
+-		const struct sockaddr_in *sin = (const struct sockaddr_in *)a1;
+-		if ((unsigned long)a0 < UK_HNET_MAX_FDS && sin &&
+-		    (unsigned long)a2 >= sizeof(*sin) &&
+-		    uk_valid_ram_range((unsigned long)sin, sizeof(*sin)) &&
+-		    sin->sin_family == AF_INET) {
+-			u16 gport = ntohs(sin->sin_port);
+-			int hfd = wasm_hnet_claim_port(gport);
+-			if (hfd >= 0) {
+-				struct uk_hnet_fd *he = &uk_hnet.fds[a0];
+-				long fl = __se_sys_fcntl(a0, F_GETFL, 0);
+-				uk_hnet.has_fds = 1;
+-				he->hfd_plus1 = hfd + 1;
+-				he->local_ip = sin->sin_addr.s_addr;
+-				he->peer_ip = 0;
+-				he->guest_port = gport;
+-				he->peer_port = 0;
+-				he->is_listener = 1;
+-				he->nonblock = (fl >= 0 && (fl & O_NONBLOCK)) ? 1 : 0;
+-				ret = 0;
+-				goto out;
+-			}
+-		}
+-	}
+-	ret = __se_sys_bind(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_listen")
+-__uk_kstack_listen(long a0, long a1)
+-{
+-	long ret;
+-restart:
+-	if (uk_hnet_get(a0)) {
+-		ret = 0;
+-		goto out;
+-	}
+-	ret = __se_sys_listen(a0, a1);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-static long uk_hnet_accept_common(long a0, long a1, long a2, u32 flags)
+-{
+-	struct uk_hnet_fd *he = uk_hnet_get(a0);
+-	u8 peer[8] = { 0 };
+-	int new_hfd;
+-	long gfd, ret;
+-
+-	for (;;) {
+-		new_hfd = wasm_hnet_accept(he->hfd_plus1 - 1, peer, !!(flags & SOCK_NONBLOCK));
+-		if (new_hfd != -EAGAIN || he->nonblock)
+-			break;
+-		ret = uk_hnet_wait_one(he->hfd_plus1 - 1, POLLIN);
+-		if (ret < 0)
+-			return ret;
+-	}
+-	if (new_hfd < 0)
+-		return new_hfd;
+-	gfd = __se_sys_socket(AF_INET,
+-			      SOCK_STREAM | (flags & (SOCK_NONBLOCK | SOCK_CLOEXEC)), 0);
+-	if (gfd < 0 || gfd >= UK_HNET_MAX_FDS) {
+-		if (gfd >= 0)
+-			__se_sys_close(gfd);
+-		wasm_hnet_close(new_hfd);
+-		return (gfd < 0) ? gfd : -EMFILE;
+-	}
+-	uk_hnet.fds[gfd].hfd_plus1 = new_hfd + 1;
+-	uk_hnet.fds[gfd].local_ip = he->local_ip;
+-	uk_hnet.fds[gfd].guest_port = he->guest_port;
+-	memcpy(&uk_hnet.fds[gfd].peer_ip, &peer[0], 4);
+-	memcpy(&uk_hnet.fds[gfd].peer_port, &peer[4], 2);
+-	uk_hnet.fds[gfd].is_listener = 0;
+-	uk_hnet.fds[gfd].nonblock = (flags & SOCK_NONBLOCK) ? 1 : 0;
+-	if (a1 && a2) {
+-		struct sockaddr_in sin;
+-		int *alen = (int *)a2;
+-		int take = *alen;
+-		memset(&sin, 0, sizeof(sin));
+-		sin.sin_family = AF_INET;
+-		sin.sin_port = uk_hnet.fds[gfd].peer_port;
+-		sin.sin_addr.s_addr = uk_hnet.fds[gfd].peer_ip;
+-		if (take > (int)sizeof(sin))
+-			take = (int)sizeof(sin);
+-		if (take > 0)
+-			memcpy((void *)a1, &sin, (size_t)take);
+-		*alen = (int)sizeof(sin);
+-	}
+-	return gfd;
+-}
+-
+-long __section(".text.__uk_kstack_accept")
+-__uk_kstack_accept(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	if (uk_hnet_get(a0))
+-		ret = uk_hnet_accept_common(a0, a1, a2, 0);
+-	else
+-		ret = __se_sys_accept(a0, a1, a2);
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_accept4")
+-__uk_kstack_accept4(long a0, long a1, long a2, long a3)
+-{
+-	long ret;
+-restart:
+-	if (uk_hnet_get(a0))
+-		ret = uk_hnet_accept_common(a0, a1, a2, (u32)a3);
+-	else
+-		ret = __se_sys_accept4(a0, a1, a2, a3);
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_sendmsg")
+-__uk_kstack_sendmsg(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	{
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		const struct user_msghdr *mh = (const struct user_msghdr *)a1;
+-		if (mh && mh->msg_name && mh->msg_namelen > 0 && (unsigned long)a0 < UK_HNET_MAX_FDS) {
+-			u8 orig_af = 0, conn_af = 0, addr16[16];
+-			u16 port_be = 0;
+-			if (uk_parse_outbound_addr(mh->msg_name, mh->msg_namelen,
+-						   &orig_af, &conn_af, addr16, &port_be)) {
+-				long crc = uk_hnet_connect_fd((int)a0, orig_af, conn_af, SOCK_DGRAM, addr16, port_be);
+-				if (crc < 0) {
+-					ret = crc;
+-					goto out;
+-				}
+-				he = uk_hnet_get(a0);
+-			}
+-		}
+-		if (he && mh && mh->msg_iov) {
+-			unsigned long i;
+-			long total = 0;
+-			for (i = 0; i < mh->msg_iovlen; i++) {
+-				if (!mh->msg_iov[i].iov_len)
+-					continue;
+-				ret = wasm_hnet_send(he->hfd_plus1 - 1, mh->msg_iov[i].iov_base, mh->msg_iov[i].iov_len, (u32)a2);
+-				if (ret < 0) {
+-					ret = total > 0 ? total : ret;
+-					goto out;
+-				}
+-				total += ret;
+-				if ((size_t)ret < mh->msg_iov[i].iov_len)
+-					break;
+-			}
+-			ret = total;
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_sendmsg(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_recvmsg")
+-__uk_kstack_recvmsg(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		struct user_msghdr *mh = (struct user_msghdr *)a1;
+-		if (he && mh && mh->msg_iov) {
+-			unsigned long i;
+-			long total = 0;
+-			for (i = 0; i < mh->msg_iovlen; i++) {
+-				if (!mh->msg_iov[i].iov_len)
+-					continue;
+-				ret = wasm_hnet_recv(he->hfd_plus1 - 1, mh->msg_iov[i].iov_base, mh->msg_iov[i].iov_len, (u32)a2);
+-				if (ret <= 0) {
+-					ret = total > 0 ? total : ret;
+-					goto out;
+-				}
+-				total += ret;
+-				if ((size_t)ret < mh->msg_iov[i].iov_len || he->sock_type == SOCK_DGRAM)
+-					break;
+-			}
+-			if (total >= 0 && mh->msg_name && mh->msg_namelen > 0)
+-				uk_fill_peer_sockaddr(he, mh->msg_name, &mh->msg_namelen);
+-			mh->msg_controllen = 0;
+-			mh->msg_flags = 0;
+-			ret = total;
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_recvmsg(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_writev")
+-__uk_kstack_writev(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			const struct iovec *iov = (const struct iovec *)a1;
+-			long cnt = a2, i, total = 0;
+-			for (i = 0; i < cnt; i++) {
+-				if (!iov[i].iov_len)
+-					continue;
+-				ret = wasm_hnet_send(he->hfd_plus1 - 1, iov[i].iov_base, iov[i].iov_len, 0);
+-				if (ret < 0) {
+-					ret = total > 0 ? total : ret;
+-					goto out;
+-				}
+-				total += ret;
+-				if ((size_t)ret < iov[i].iov_len)
+-					break;
+-			}
+-			ret = total;
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_writev(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_readv")
+-__uk_kstack_readv(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			const struct iovec *iov = (const struct iovec *)a1;
+-			long cnt = a2, i, total = 0;
+-			for (i = 0; i < cnt; i++) {
+-				if (!iov[i].iov_len)
+-					continue;
+-				ret = wasm_hnet_recv(he->hfd_plus1 - 1, iov[i].iov_base, iov[i].iov_len, 0);
+-				if (ret <= 0) {
+-					ret = total > 0 ? total : ret;
+-					goto out;
+-				}
+-				total += ret;
+-				if ((size_t)ret < iov[i].iov_len)
+-					break;
+-			}
+-			ret = total;
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_readv(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-static void uk_hnet_fill_sockname(struct uk_hnet_fd *he, long a1, long a2, bool is_local)
+-{
+-	struct sockaddr_in sin;
+-	int *alen = (int *)a2;
+-	int take = *alen;
+-	memset(&sin, 0, sizeof(sin));
+-	sin.sin_family = AF_INET;
+-	if (is_local) {
+-		sin.sin_port = htons(he->guest_port);
+-		sin.sin_addr.s_addr = he->local_ip ? he->local_ip : htonl(INADDR_LOOPBACK);
+-	} else {
+-		sin.sin_port = he->peer_port;
+-		sin.sin_addr.s_addr = he->peer_ip ? he->peer_ip : htonl(INADDR_LOOPBACK);
+-	}
+-	if (take > (int)sizeof(sin))
+-		take = (int)sizeof(sin);
+-	if (take > 0)
+-		memcpy((void *)a1, &sin, (size_t)take);
+-	*alen = (int)sizeof(sin);
+-}
+-
+-long __section(".text.__uk_kstack_getsockname")
+-__uk_kstack_getsockname(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	{
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he && a1 && a2) {
+-			uk_hnet_fill_sockname(he, a1, a2, true);
+-			ret = 0;
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_getsockname(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_getpeername")
+-__uk_kstack_getpeername(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	{
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he && a1 && a2) {
+-			uk_hnet_fill_sockname(he, a1, a2, false);
+-			ret = 0;
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_getpeername(a0, a1, a2);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_setsockopt")
+-__uk_kstack_setsockopt(long a0, long a1, long a2, long a3, long a4)
+-{
+-	long ret;
+-restart:
+-	if (uk_hnet_get(a0)) {
+-		ret = 0;
+-		goto out;
+-	}
+-	ret = __se_sys_setsockopt(a0, a1, a2, a3, a4);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_getsockopt")
+-__uk_kstack_getsockopt(long a0, long a1, long a2, long a3, long a4)
+-{
+-	long ret;
+-restart:
+-	{
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			if (a3 && a4) {
+-				int val = 0;
+-				int *olen = (int *)a4;
+-				int take = (*olen < (int)sizeof(int)) ? *olen : (int)sizeof(int);
+-				if (a1 == SOL_SOCKET && a2 == SO_ERROR)
+-					val = wasm_hnet_so_error(he->hfd_plus1 - 1);
+-				if (take > 0)
+-					memcpy((void *)a3, &val, (size_t)take);
+-				*olen = (int)sizeof(int);
+-			}
+-			ret = 0;
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_getsockopt(a0, a1, a2, a3, a4);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_shutdown")
+-__uk_kstack_shutdown(long a0, long a1)
+-{
+-	long ret;
+-restart:
+-	{
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he) {
+-			ret = wasm_hnet_shutdown(he->hfd_plus1 - 1, (int)a1);
+-			goto out;
+-		}
+-	}
+-	ret = __se_sys_shutdown(a0, a1);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_fcntl")
+-__uk_kstack_fcntl(long a0, long a1, long a2)
+-{
+-	long ret;
+-restart:
+-	if (a1 == F_SETFL) {
+-		u8 nb = (a2 & O_NONBLOCK) ? 1 : 0;
+-		struct uk_hnet_fd *he = uk_hnet_get(a0);
+-		if (he)
+-			he->nonblock = nb;
+-		if ((unsigned long)a0 < UK_HNET_MAX_FDS)
+-			uk_hnet.meta[a0].nonblock = nb;
+-	}
+-	ret = __se_sys_fcntl(a0, a1, a2);
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-/* The descriptor @fd is closed: so is its host socket. */
+-static void uk_hnet_forget(unsigned long fd)
+-{
+-	if (unlikely(uk_hnet.has_fds)) {
+-		struct uk_hnet_fd *he = uk_hnet_get(fd);
+-		if (he) {
+-			int hfd = he->hfd_plus1 - 1;
+-			he->hfd_plus1 = 0;
+-			wasm_hnet_close(hfd);
+-		}
+-		if (fd < UK_HNET_MAX_FDS) {
+-			if (uk_hnet.ep_hi > 0)
+-				uk_hnet_ep_del_fd((int)fd);
+-			memset(&uk_hnet.meta[fd], 0, sizeof(uk_hnet.meta[fd]));
+-		}
+-	} else if (unlikely(fd < UK_HNET_MAX_FDS && uk_hnet.meta[fd].af != 0)) {
+-		memset(&uk_hnet.meta[fd], 0, sizeof(uk_hnet.meta[fd]));
+-	}
+-}
+-
+-long __section(".text.__uk_kstack_close")
+-__uk_kstack_close(long a0)
+-{
+-	long ret;
+-restart:
+-	uk_hnet_forget(a0);
+-	ret = __se_sys_close(a0);
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-extern int kw_uk_begin_new_exec(void);
+-
+-/*
+- * Does another process run in this one's memory, as made by clone(CLONE_VM)?
+- * They are all on the CPU whose host process has that memory.
+- */
+-static bool uk_memory_is_shared(void)
+-{
+-	struct task_struct *p, *t;
+-	bool shared = current->thread.uk_shares_memory;
+-
+-	rcu_read_lock();
+-	for_each_process_thread(p, t)
+-		shared |= t->thread.uk_shares_memory && !READ_ONCE(t->exit_state) &&
+-			  t->thread.uk_fork_cpu == current->thread.uk_fork_cpu;
+-	rcu_read_unlock();
+-	return shared;
+-}
+-
+-static long uk_begin_exec(void *unused)
+-{
+-	unsigned int fd;
+-	int err;
+-
+-	/* The new program would take the place of the other's (uk_vfork_copy()). */
+-	if (uk_memory_is_shared())
+-		return -ENOSYS;
+-	err = kw_uk_begin_new_exec();
+-	if (err)
+-		return err;
+-	for (fd = 0; fd < UK_HNET_MAX_FDS; fd++) {
+-		bool closes;
+-
+-		rcu_read_lock();
+-		closes = fd < files_fdtable(current->files)->max_fds &&
+-			 close_on_exec(fd, current->files);
+-		rcu_read_unlock();
+-		if (closes)
+-			uk_hnet_forget(fd);
+-	}
+-	close_cloexec_files(current->files);
+-	uk_reset_thread();
+-	return 0;
+-}
+-
+-/*
+- * The kernel's part of the execve() of a program linked into it, which
+- * rekernel does by giving the process its first memory back: the other
+- * threads end, signals go to their default, and descriptors that are to be
+- * closed are. If it fails, the process ends with its next system call, but
+- * for ENOSYS, when nothing was done: the memory is not the process's alone.
+- */
+-long kw_uk_begin_exec(void)
+-{
+-	unsigned long in_user = uk_enter_kernel();
+-	long err = kw_uk_call_on_stack(uk_begin_exec, NULL, uk_kstack_top());
+-
+-	uk_leave_kernel(in_user);
+-	return err;
+-}
+-
+-long __section(".text.__uk_kstack_epoll_ctl")
+-__uk_kstack_epoll_ctl(long a0, long a1, long a2, long a3)
+-{
+-	long ret;
+-restart:
+-	if (unlikely(uk_hnet.has_fds)) {
+-		int epfd = (int)a0, op = (int)a1, fd = (int)a2;
+-		const struct epoll_event *ev = (const struct epoll_event *)a3;
+-		if (uk_hnet_get(fd)) {
+-			int i, free_i = -1, found_i = -1;
+-			for (i = 0; i < UK_HNET_MAX_EP; i++) {
+-				if (uk_hnet.ep[i].used) {
+-					if (uk_hnet.ep[i].epfd == epfd && uk_hnet.ep[i].fd == fd)
+-						found_i = i;
+-				} else if (free_i < 0) {
+-					free_i = i;
+-				}
+-			}
+-			if (op == EPOLL_CTL_DEL) {
+-				if (found_i >= 0)
+-					uk_hnet.ep[found_i].used = 0;
+-			} else if (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) {
+-				int slot = (found_i >= 0) ? found_i : free_i;
+-				if (slot >= 0 && ev) {
+-					uk_hnet.ep[slot].used = 1;
+-					uk_hnet.ep[slot].epfd = epfd;
+-					uk_hnet.ep[slot].fd = fd;
+-					uk_hnet.ep[slot].events = ev->events;
+-					uk_hnet.ep[slot].data = ev->data;
+-					if ((u32)(slot + 1) > uk_hnet.ep_hi)
+-						uk_hnet.ep_hi = (u32)(slot + 1);
+-				}
+-			}
+-			ret = 0;
+-			goto out;
+-		}
+-		if (uk_hnet.ep_hi > 0)
+-			uk_hnet_guest_dirty = 1;
+-	}
+-	ret = __se_sys_epoll_ctl(a0, a1, a2, a3);
+-out:
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+-long __section(".text.__uk_kstack_ppoll")
+-__uk_kstack_ppoll(long a0, long a1, long a2, long a3, long a4)
+-{
+-	long ret;
+-restart:
+-	if (unlikely(uk_hnet.has_fds))
+-		ret = uk_hnet_ppoll((struct pollfd *)a0, (unsigned long)a1,
+-				    (const struct __kernel_timespec *)a2, a3, a4);
+-	else
+-		ret = __se_sys_ppoll(a0, a1, a2, a3, a4);
+-	UK_KSTACK_EPILOGUE(ret, restart);
+-}
+-
+ long __section(".text.__uk_kstack_mmap")
+ __uk_kstack_mmap(long a0, long a1, long a2, long a3, long a4, long a5)
+ {
+@@ -4373,7 +2677,7 @@ __uk_kstack_exit(long a0)
+  * when a caller actually invokes kw_uk_syscall). */
+ 
+ /* -------------------------------------------------------------------------
+- * Boot-time VFS/network setup, COW region activation, and PID 1 entry
++ * Boot-time VFS/network setup and PID 1 entry
+  * ------------------------------------------------------------------------- */
+ static void uk_setup_fs(void)
+ {
+@@ -4514,6 +2818,7 @@ static int kw_unikernel_after_snap(void *from_snap)
+ 	long rc;
+ 
+ 	if (from_snap) {
++		kw_smp_bringup_restored();
+ #ifdef CONFIG_BLK_DEV_KWDAX
+ 		extern void kwdax_probe_after_restore(void);
+ 		kwdax_probe_after_restore();
+@@ -4524,17 +2829,6 @@ static int kw_unikernel_after_snap(void *from_snap)
+ #endif
+ 	}
+ 
+-#ifdef CONFIG_SMP
+-	/* Activate hardware MAP_PRIVATE COW over [__uk_cow_start, kw_uk_cow_heap_end)
+-	 * BEFORE userland runs or forks! Everything outside stays MAP_SHARED. */
+-	if (kw_uk_cow_heap_end > kw_uk_cow_heap_start) {
+-		unsigned long cow_start = __uk_cow_start ? (unsigned long)__uk_cow_start : kw_uk_cow_heap_start;
+-		unsigned long cow_size = kw_uk_cow_heap_end - cow_start;
+-		int cow_rc = wasm_uk_cow_init(cow_start, cow_size);
+-		if (cow_rc != 0)
+-			panic("unkernel: no private memory at 0x%lx, 0x%lx: %d", cow_start, cow_size, cow_rc);
+-	}
+-#endif
+ 	uk_priv_init();
+ 
+ 	set_thread_flag(TIF_UNIKERNEL);
+@@ -4599,7 +2893,6 @@ static int kw_unikernel_after_snap(void *from_snap)
+ 	{
+ 		unsigned long stack_bytes = ALIGN(stack_kb << 10, 65536UL);
+ 
+-		/* A process's own, so in its private memory, if there is any. */
+ 		if (!uk_priv_cur) {
+ 			stack = vzalloc(stack_bytes);
+ 		} else if (uk_priv_end - uk_priv_cur > stack_bytes) {
+@@ -4608,7 +2901,6 @@ static int kw_unikernel_after_snap(void *from_snap)
+ 		} else {
+ 			stack = NULL;
+ 		}
+-		kw_uk_priv_heap_end = uk_priv_end;
+ 		if (!stack)
+ 			panic("unkernel: no memory for a stack of %zu KiB", stack_kb);
+ 
+@@ -4641,10 +2933,6 @@ int kw_unikernel_exec(void)
+ 		extern void rcu_expedite_gp(void);
+ 		rcu_expedite_gp();
+ 	}
+-	uk_cpu_slots_init();
+-	/* The CPU of its host process, as each process has one of its own that it forks. */
+-	if (__uk_cow_start)
+-		set_cpus_allowed_ptr(current, cpumask_of(0));
+ #endif
+ 	set_thread_flag(TIF_UNIKERNEL);
+ 
+diff --git a/arch/wasm/kernel/vmlinux.lds.S b/arch/wasm/kernel/vmlinux.lds.S
+--- a/arch/wasm/kernel/vmlinux.lds.S
++++ b/arch/wasm/kernel/vmlinux.lds.S
+@@ -87,14 +87,11 @@ SECTIONS
+ 
+ 	BSS_SECTION(0, 0, 0)
+ 	/*
+-	 * The unikernel's per-process state (unikernel.c's .uk.user.bss: brk,
+-	 * private mappings, signal actions, host sockets) in the image, which
+-	 * setup_arch() reserves. Unplaced, it went behind _end, into pages the
+-	 * page allocator gives out and the start of the private-mapping arena.
+-	 * A .bss name: zeroed, not stored in the module's data.
++	 * What the thread-local data of a program that is linked to the kernel
++	 * starts as (CONFIG_KW_UNIKERNEL). The kernel has none.
+ 	 */
+-	.bss..uk_user : AT(ADDR(.bss..uk_user) - LOAD_OFFSET) {
+-		*(.uk.user.bss)
++	.tdata : AT(ADDR(.tdata) - LOAD_OFFSET) {
++		*(.tdata .tdata.* .tbss .tbss.*)
+ 	}
+ 	_end = .;
+ 
+diff --git a/drivers/net/kwnet.c b/drivers/net/kwnet.c
+--- a/drivers/net/kwnet.c
++++ b/drivers/net/kwnet.c
+@@ -15,14 +15,20 @@
+  * The host terminates the link itself (a user-mode TCP/IP stack), so it does
+  * not need checksums: the device claims checksum offload and TSO, and marks
+  * received frames CHECKSUM_UNNECESSARY.
++ *
++ * A snapshot can be restored into a host that has no network. The device is
++ * detached there, as if it had been unplugged.
+  */
+ 
+ #include <linux/etherdevice.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
++#include <linux/kw_park.h>
+ #include <linux/kwnet.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
++#include <linux/notifier.h>
++#include <linux/rtnetlink.h>
+ #include <linux/skbuff.h>
+ #include <linux/workqueue.h>
+ #include <asm/irq.h>
+@@ -56,6 +62,7 @@ struct kwnet {
+ 	struct sk_buff_head txq;	/* frames sent from other CPUs */
+ 	struct work_struct tx_work;	/* sends them, on CPU 0 */
+ #endif
++	struct notifier_block restore;
+ };
+ 
+ static int kwnet_poll(struct napi_struct *napi, int budget)
+@@ -193,6 +200,23 @@ bool dev_is_kwnet(const struct net_device *dev)
+ 	return dev->netdev_ops == &kwnet_ops;
+ }
+ 
++static int kwnet_restored(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct net_device *dev = container_of(nb, struct kwnet, restore)->dev;
++	u8 mac[ETH_ALEN];
++
++	rtnl_lock();
++	if (wasm_driver_net_init(mac) < 0) {
++		netif_device_detach(dev);
++	} else {
++		if (is_valid_ether_addr(mac))
++			eth_hw_addr_set(dev, mac);
++		netif_device_attach(dev);
++	}
++	rtnl_unlock();
++	return NOTIFY_OK;
++}
++
+ static int __init kwnet_init(void)
+ {
+ 	struct net_device *dev;
+@@ -238,6 +262,8 @@ static int __init kwnet_init(void)
+ 	err = register_netdev(dev);
+ 	if (err)
+ 		goto err_irq;
++	priv->restore.notifier_call = kwnet_restored;
++	kw_park_register_restore_notifier(&priv->restore);
+ 	netdev_info(dev, "kwnet host network, MAC %pM, MTU %u\n",
+ 		    dev->dev_addr, dev->mtu);
+ 	return 0;
+diff --git a/fs/eventpoll.c b/fs/eventpoll.c
+--- a/fs/eventpoll.c
++++ b/fs/eventpoll.c
+@@ -1498,12 +1498,6 @@ static int ep_poll_callback(wait_queue_entry_t *wait, unsigned mode, int sync, v
+ 	int ewake = 0;
+ 
+ 	spin_lock_irqsave(&ep->lock, flags);
+-#ifdef CONFIG_KW_UNIKERNEL
+-	{
+-		extern void kw_hnet_notify_guest_event(void);
+-		kw_hnet_notify_guest_event();
+-	}
+-#endif
+ 
+ 	ep_set_busy_poll_napi_id(epi);
+ 
+diff --git a/fs/exec.c b/fs/exec.c
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1116,49 +1116,6 @@ static struct file *bprm_identity_file(const struct linux_binprm *bprm)
+ 	return bprm->file;
+ }
+ 
+-#ifdef CONFIG_KW_UNIKERNEL
+-extern void kw_uk_vfork_done(void);
+-
+-/*
+- * The part of begin_new_exec() that is about neither memory, credentials nor
+- * a file, for a program linked into the kernel that another one replaces
+- * (arch/wasm/kernel/unikernel.c). An error ends the process.
+- */
+-int kw_uk_begin_new_exec(void)
+-{
+-	struct task_struct *me = current;
+-	struct files_struct *files = NULL;
+-	int retval;
+-
+-	io_uring_task_cancel();
+-	retval = de_thread(me);
+-	if (retval)
+-		goto out;
+-	posixtimer_exec();
+-	retval = unshare_fd(CLONE_FILES, &files);
+-	if (retval)
+-		goto out;
+-	if (files)
+-		switch_files_struct(me, files);
+-	retval = unshare_sighand(me);
+-	if (retval)
+-		goto out;
+-	/* As in mm_exit_exec_release() and exec_mmap(). The memory follows, but no other task has it. */
+-	futex_exit_exec_release(me);
+-	futex_exec_done(me);
+-	kw_uk_vfork_done();
+-	me->flags &= ~PF_FORKNOEXEC;
+-	me->sas_ss_sp = me->sas_ss_size = 0;
+-	WRITE_ONCE(me->self_exec_id, me->self_exec_id + 1);
+-	flush_signal_handlers(me, 0);
+-	return 0;
+-out:
+-	if (!fatal_signal_pending(me))
+-		force_fatal_sig(SIGSEGV);
+-	return retval;
+-}
+-#endif
+-
+ /*
+  * Calling this is the point of no return. None of the failures will be
+  * seen by userspace since either the process is already taking a fatal
+diff --git a/kernel/cpu.c b/kernel/cpu.c
+--- a/kernel/cpu.c
++++ b/kernel/cpu.c
+@@ -3343,18 +3343,3 @@ static int __init mitigations_parse_cmdline(char *arg)
+ }
+ #endif
+ early_param("mitigations", mitigations_parse_cmdline);
+-
+-#ifdef CONFIG_KW_UNIKERNEL
+-#ifdef CONFIG_SMP
+-int kw_uk_cpu_up_target(unsigned int cpu, enum cpuhp_state target)
+-{
+-	return cpu_up(cpu, target);
+-}
+-#ifdef CONFIG_HOTPLUG_CPU
+-int kw_uk_cpu_down(unsigned int cpu)
+-{
+-	return cpu_down(cpu, CPUHP_OFFLINE);
+-}
+-#endif
+-#endif
+-#endif
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -3419,58 +3419,6 @@ static int __init init_fork_sysctl(void)
+ subsys_initcall(init_fork_sysctl);
+ 
+ #ifdef CONFIG_KW_UNIKERNEL
+-#include <asm/unikernel.h>
+-
+-struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu)
+-{
+-	struct kernel_clone_args args = {
+-		.flags = clone_flags,
+-		.exit_signal = SIGCHLD,
+-	};
+-	struct task_struct *p;
+-
+-	p = copy_process(NULL, 0, NUMA_NO_NODE, &args);
+-	if (IS_ERR(p))
+-		return p;
+-	p->flags &= ~PF_KTHREAD;
+-	task_thread_info(p)->flags &= ~_TIF_NEVER_RUN;
+-	set_ti_thread_flag(task_thread_info(p), TIF_UNIKERNEL);
+-	p->thread.uk_tls = current->thread.uk_tls;
+-	p->thread.uk_shares_memory = 0;
+-#ifdef CONFIG_SMP
+-	kw_uk_cpu_hold(p, target_cpu);
+-	p->thread.stack_cpu = target_cpu;
+-	p->thread.stack_gen = kw_cpu_gen[target_cpu];
+-	p->thread_info.cpu = target_cpu;
+-	cpumask_copy(&p->cpus_mask, cpumask_of(target_cpu));
+-	p->cpus_ptr = &p->cpus_mask;
+-	p->nr_cpus_allowed = 1;
+-#endif
+-	return p;
+-}
+-
+-/* If @vfork, return when @p has ended, or has done an exec. */
+-void kw_uk_fork_wake(struct task_struct *p, bool vfork)
+-{
+-	struct completion done;
+-
+-	if (vfork) {
+-		p->vfork_done = &done;
+-		init_completion(&done);
+-		get_task_struct(p);
+-	}
+-	wake_up_new_task(p);
+-	if (vfork)
+-		wait_for_vfork_done(p, &done);
+-}
+-
+-/* The running task did an exec without an mm to replace (kw_uk_begin_new_exec()). */
+-void kw_uk_vfork_done(void)
+-{
+-	if (current->vfork_done)
+-		complete_vfork_done(current);
+-}
+-
+ /*
+  * The new task starts on @target_cpu, which holds it from now on as it would
+  * from its first run (__ret_from_fork()), or where the scheduler puts it if
+@@ -3479,6 +3427,7 @@ void kw_uk_vfork_done(void)
+ pid_t kw_uk_clone_held(struct kernel_clone_args *args, int target_cpu,
+ 		       int *parent_tid, int *child_tid)
+ {
++	struct completion vfork;
+ 	struct task_struct *p;
+ 	pid_t nr;
+ 
+@@ -3486,18 +3435,12 @@ pid_t kw_uk_clone_held(struct kernel_clone_args *args, int target_cpu,
+ 	if (IS_ERR(p))
+ 		return PTR_ERR(p);
+ #ifdef CONFIG_SMP
+-	/* A thread, or a child in its creator's memory, is on its host's CPU too. */
+-	if (target_cpu == current->thread.uk_fork_cpu)
+-		kw_uk_cpu_hold(p, target_cpu);
+ 	if (target_cpu >= 0) {
+ 		p->thread_info.cpu = target_cpu;
+ 		p->cpus_ptr = cpumask_of(target_cpu);
+ 		p->migration_disabled = 1;
+ 	}
+ #endif
+-	/* Its threads are copies of it. */
+-	if (!(args->flags & CLONE_THREAD))
+-		p->thread.uk_shares_memory = !!(args->flags & CLONE_VM);
+ 	nr = task_pid_vnr(p);
+ 	/*
+ 	 * Publish CLONE_PARENT_SETTID / CLONE_CHILD_SETTID before the child
+@@ -3519,7 +3462,15 @@ pid_t kw_uk_clone_held(struct kernel_clone_args *args, int target_cpu,
+ 		else
+ 			smp_store_release(child_tid, nr);
+ 	}
+-	kw_uk_fork_wake(p, args->flags & CLONE_VFORK);
++	/* As kernel_clone() does it. */
++	if (args->flags & CLONE_VFORK) {
++		p->vfork_done = &vfork;
++		init_completion(&vfork);
++		get_task_struct(p);
++	}
++	wake_up_new_task(p);
++	if (args->flags & CLONE_VFORK)
++		wait_for_vfork_done(p, &vfork);
+ 	return nr;
+ }
+ #endif
+diff --git a/net/ipv4/kwtcp.c b/net/ipv4/kwtcp.c
+--- a/net/ipv4/kwtcp.c
++++ b/net/ipv4/kwtcp.c
+@@ -22,8 +22,10 @@
+ 
+ #include <linux/cpumask.h>
+ #include <linux/init.h>
++#include <linux/kw_park.h>
+ #include <linux/kwnet.h>
+ #include <linux/net.h>
++#include <linux/notifier.h>
+ #include <linux/percpu.h>
+ #include <linux/sched/signal.h>
+ #include <linux/skbuff.h>
+@@ -71,7 +73,7 @@ struct kwtcp_port {
+ };
+ 
+ #define KWTCP_MAX_PORTS	64
+-static struct kwtcp_port *kwtcp_ports;
++static struct kwtcp_port kwtcp_ports[KWTCP_MAX_PORTS];
+ static unsigned int kwtcp_num_ports;
+ 
+ struct kwtcp_cpu {
+@@ -1029,24 +1031,47 @@ bool kwtcp_idle(long long timeout)
+ 	return true;
+ }
+ 
+-static int __init kwtcp_init(void)
++/* Ask the host which ports it publishes. False: it has no connections. */
++static bool kwtcp_ask_ports(void)
+ {
+-	static u32 numbers[KWTCP_MAX_PORTS] __initdata;
+-	int cpu, count, i;
++	static u32 numbers[KWTCP_MAX_PORTS];
++	int count, i;
+ 
+ 	count = wasm_tcp_init(numbers, ARRAY_SIZE(numbers));
+ 	if (count < 0)
+-		return 0;	/* the host has none */
+-	kwtcp_ports = kcalloc(count, sizeof(*kwtcp_ports), GFP_KERNEL);
+-	if (count && !kwtcp_ports)
+-		return -ENOMEM;
+-	for (i = 0; i < count; i++) {
+-		kwtcp_ports[i].number = i;
++		return false;
++	for (i = 0; i < count; i++)
+ 		kwtcp_ports[i].port = numbers[i];
++	kwtcp_num_ports = count;
++	return true;
++}
++
++/*
++ * A snapshot was restored into another host. It was saved before the first
++ * program ran, which could have had connections, or listened.
++ */
++static int kwtcp_restored(struct notifier_block *nb, unsigned long action, void *data)
++{
++	if (!kwtcp_ask_ports())
++		static_branch_disable(&kwtcp_on);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block kwtcp_restore_nb = {
++	.notifier_call = kwtcp_restored,
++};
++
++static int __init kwtcp_init(void)
++{
++	int cpu, i;
++
++	if (!kwtcp_ask_ports())
++		return 0;
++	for (i = 0; i < KWTCP_MAX_PORTS; i++) {
++		kwtcp_ports[i].number = i;
+ 		INIT_WORK(&kwtcp_ports[i].work, kwtcp_port_work);
+ 		timer_setup(&kwtcp_ports[i].again, kwtcp_port_again, 0);
+ 	}
+-	kwtcp_num_ports = count;
+ 	for_each_possible_cpu(cpu)
+ 		INIT_WORK(per_cpu_ptr(&kwtcp_cpus.work, cpu), kwtcp_cpu_work);
+ 
+@@ -1077,7 +1102,7 @@ static int __init kwtcp_init(void)
+ 	kwtcp_ops.set_rcvbuf = NULL;
+ 
+ 	static_branch_enable(&kwtcp_on);
+-	return 0;
++	return kw_park_register_restore_notifier(&kwtcp_restore_nb);
+ }
+ /* After tcp_prot is complete, and before a program runs. */
+ device_initcall(kwtcp_init);

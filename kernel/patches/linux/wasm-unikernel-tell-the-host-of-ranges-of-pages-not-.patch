@@ -1,0 +1,730 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: unkernel contributors <unkernel@localhost>
+Date: Sat, 26 Dec 2026 07:55:50 +0200
+Subject: [PATCH] wasm: unikernel: tell the host of ranges of pages, not of one
+ entry each
+
+The host kept two entries for every page that a program can use, and the
+kernel wrote them one by one, each with a call to the CPU that has the
+program. Say which pages of the RAM are where, as many at once as lie side
+by side: the host knows best how it keeps them.
+
+A program was started in three places, and each looked for the CPU to do it
+on. There is one now: uk_mmu_start() and uk_call_on().
+---
+ arch/wasm/include/asm/unikernel.h |   8 +-
+ arch/wasm/include/asm/wasm.h      |  13 +-
+ arch/wasm/kernel/uk_exec.c        |  46 +----
+ arch/wasm/kernel/uk_mmu.c         | 325 ++++++++++++++----------------
+ arch/wasm/mm/fault.c              |  88 +++-----
+ arch/wasm/mm/tlb.c                |  16 +-
+ 6 files changed, 213 insertions(+), 283 deletions(-)
+
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -157,11 +157,13 @@ void __kw_uk_trap(int sig, unsigned long sp);
+ long __uk_kstack_preempt(void);
+ long __uk_kstack_fork_stack(void);
+ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write);
+-int kw_mmu_fault_page(unsigned long addr, bool write, unsigned int *pfn_out,
+-		      unsigned int *r_out, unsigned int *w_out);
+-void uk_mmu_sync_pte(struct mm_struct *mm, unsigned long addr, pte_t pte);
++bool kw_mmu_walk(unsigned long addr, bool write, pte_t *pte);
++int kw_mmu_fault(unsigned long addr, bool write);
++void uk_mmu_map_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsigned int nr);
+ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start,
+ 			unsigned long end);
++long uk_call_on(int cpu, long (*fn)(void *), void *arg);
++int uk_mmu_start(struct uk_program *prog, int handle);
+ int uk_mmu_setup_binary(struct linux_binprm *bprm, struct uk_program *prog);
+ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm);
+ #ifdef CONFIG_SMP
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -202,14 +202,19 @@ void wasm_program_unpublish(u64 share_id)
+ int wasm_program_start_mmu(int handle, int pt_handle, unsigned long mem_base,
+ 			   struct wasm_mmu_exports *exports_out)
+ 	__unkernel_import(wasm_program_start_mmu);
+-/* Allocate/free/update an 8 MiB shared 32-bit flat page table (pt_read + pt_write). */
++/* The pages that an MMU program sees at its addresses: none at first. */
+ int wasm_mmu_create(void)
+ 	__unkernel_import(wasm_mmu_create);
+ void wasm_mmu_destroy(int pt_handle)
+ 	__unkernel_import(wasm_mmu_destroy);
+-void wasm_mmu_set_pte(int pt_handle, unsigned int vpn,
+-		      unsigned int r_entry, unsigned int w_entry)
+-	__unkernel_import(wasm_mmu_set_pte);
++/*
++ * The @count pages from @vpn are those of the RAM from @pfn, to read or to
++ * write too. A page is 4 KiB here (WASM_MMU_SHIFT), whatever the kernel's are.
++ */
++#define WASM_MMU_SHIFT		12
++void wasm_mmu_map_range(int pt_handle, unsigned int vpn, unsigned int count,
++			unsigned int pfn, int write)
++	__unkernel_import(wasm_mmu_map_range);
+ void wasm_mmu_clear_range(int pt_handle, unsigned int vpn,
+ 			  unsigned int count, int write_only)
+ 	__unkernel_import(wasm_mmu_clear_range);
+diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
+--- a/arch/wasm/kernel/uk_exec.c
++++ b/arch/wasm/kernel/uk_exec.c
+@@ -182,36 +182,14 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
+ 		goto free_space;
+ 
+ 	if (info.flags & WASM_PROG_MMU) {
+-		struct wasm_mmu_exports exports;
+-
+ 		prog->mmu = true;
+ 		prog->data_size = PAGE_ALIGN(max_t(size_t, info.mem_size, PAGE_SIZE));
+ 		prog->stack_size = max_t(size_t, UK_STACK_SIZE,
+ 					 PAGE_ALIGN(UK_STACK_MIN + uk_strings_len(bprm) +
+ 						    uk_nr_words(bprm) * sizeof(long)));
+-		prog->mmu_handle = wasm_program_clone(image->handle);
+-		if (prog->mmu_handle < 0) {
+-			ret = prog->mmu_handle;
+-			goto free_space;
+-		}
+-		prog->pt_handle = wasm_mmu_create();
+-		if (prog->pt_handle < 0) {
+-			ret = prog->pt_handle;
+-			wasm_program_close(prog->mmu_handle);
+-			goto free_space;
+-		}
+-		ret = wasm_program_start_mmu(prog->mmu_handle, prog->pt_handle,
+-					     UK_MMU_DATA_BASE, &exports);
+-		if (ret < 0) {
+-			wasm_mmu_destroy(prog->pt_handle);
+-			wasm_program_close(prog->mmu_handle);
++		ret = uk_mmu_start(prog, wasm_program_clone(image->handle));
++		if (ret)
+ 			goto free_space;
+-		}
+-		prog->entry = (long (*)(void *))(unsigned long)exports.entry;
+-		prog->init_data = (void (*)(void))(unsigned long)exports.init_data;
+-		prog->call_clone = (int (*)(unsigned long, void *))(unsigned long)exports.call_clone;
+-		prog->call_sighandler = (void (*)(unsigned long, int))(unsigned long)exports.call_sighandler;
+-		prog->call_sigaction = (void (*)(unsigned long, int, void *, void *))(unsigned long)exports.call_sigaction;
+ 		return prog;
+ 	}
+ 
+@@ -245,6 +223,13 @@ free_prog:
+ 	return ERR_PTR(ret);
+ }
+ 
++/* Call @fn on CPU @cpu, whose host thread has what it is about. */
++long uk_call_on(int cpu, long (*fn)(void *), void *arg)
++{
++	/* Pinned there, as the tasks of a program are, or not of one at all. */
++	return cpu == raw_smp_processor_id() ? fn(arg) : work_on_cpu(cpu, fn, arg);
++}
++
+ static long uk_close_image(void *arg)
+ {
+ 	struct uk_image *image = arg;
+@@ -259,23 +244,14 @@ static void uk_put_image(struct uk_image *image)
+ {
+ 	if (!refcount_dec_and_test(&image->users))
+ 		return;
+-	/* Pinned to the CPU of the image, as its programs' tasks are, or not of one at all. */
+-	if (image->cpu == raw_smp_processor_id())
+-		uk_close_image(image);
+-	else
+-		work_on_cpu(image->cpu, uk_close_image, image);
++	uk_call_on(image->cpu, uk_close_image, image);
+ 	kfree(image);
+ }
+ 
+ static void uk_put_program(struct uk_program *prog)
+ {
+-	if (prog->mmu) {
++	if (prog->mmu)
+ 		uk_mmu_put_program(prog);
+-		uk_space_free(&prog->space);
+-		uk_put_image(prog->image);
+-		kfree(prog);
+-		return;
+-	}
+ 	uk_space_free(&prog->space);
+ 	uk_put_image(prog->image);
+ 	kfree(prog);
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -39,111 +39,131 @@
+ 
+ #define UK_MMU_AUXV_PAIRS	13
+ 
+-struct uk_mmu_pte_call {
++/*
++ * A change to what the host has the program see. The host thread of one CPU
++ * has the table of it.
++ */
++struct uk_mmu_change {
+ 	int pt_handle;
+-	unsigned int vpn;
+-	unsigned int r_entry;
+-	unsigned int w_entry;
++	unsigned long addr;
++	unsigned long size;	/* 0: all addresses */
++	unsigned long pa;
++	bool map;		/* or else nothing is there any more */
++	bool write;
+ };
+ 
+-static void uk_mmu_set_pte_local(void *arg)
++static void uk_mmu_change_here(void *arg)
+ {
+-	const struct uk_mmu_pte_call *c = arg;
++	const struct uk_mmu_change *c = arg;
++	unsigned int vpn = c->addr >> WASM_MMU_SHIFT, count = c->size >> WASM_MMU_SHIFT;
+ 
+-	wasm_mmu_set_pte(c->pt_handle, c->vpn, c->r_entry, c->w_entry);
++	if (c->map)
++		wasm_mmu_map_range(c->pt_handle, vpn, count, c->pa >> WASM_MMU_SHIFT, c->write);
++	else
++		wasm_mmu_clear_range(c->pt_handle, vpn, count, 0);
+ }
+ 
+-void uk_mmu_sync_pte(struct mm_struct *mm, unsigned long addr, pte_t pte)
++static void uk_mmu_change(struct uk_program *prog, struct uk_mmu_change *c)
+ {
+-	struct uk_program *prog = mm->context.program;
+-	struct uk_mmu_pte_call call;
+-	unsigned long v;
++	int cpu = get_cpu();
++
++	c->pt_handle = prog->pt_handle;
++	if (prog->cpu == cpu)
++		uk_mmu_change_here(c);
++	put_cpu();
++	if (prog->cpu != cpu)
++		smp_call_function_single(prog->cpu, uk_mmu_change_here, c, 1);
++}
+ 
+-	if (!prog || !prog->mmu || prog->pt_handle <= 0 || addr >= UK_MMU_TASK_SIZE)
+-		return;
++/* What a program can do with a page, by its entry. */
++#define UK_MMU_READ	1
++#define UK_MMU_WRITE	2
+ 
+-	call.pt_handle = prog->pt_handle;
+-	call.vpn = (unsigned int)(addr >> PAGE_SHIFT);
+-	v = pte_val(pte);
+-	if ((v & (_PAGE_PRESENT | _PAGE_USER)) == (_PAGE_PRESENT | _PAGE_USER)) {
+-		u64 pfn = (u64)pte_pfn(pte);
+-
+-		if (pfn && pfn <= 0xFFFFFFFFULL) {
+-			call.r_entry = (v & _PAGE_READ) ? (unsigned int)pfn : 0;
+-			call.w_entry = ((v & _PAGE_WRITE) && (v & _PAGE_DIRTY)) ? (unsigned int)pfn : 0;
+-		} else {
+-			call.r_entry = 0;
+-			call.w_entry = 0;
+-		}
+-	} else {
+-		call.r_entry = 0;
+-		call.w_entry = 0;
+-	}
++static unsigned int uk_mmu_access(pte_t pte)
++{
++	unsigned long v = pte_val(pte);
+ 
+-	{
+-		int cpu = get_cpu();
+-
+-		if (prog->cpu == cpu) {
+-			uk_mmu_set_pte_local(&call);
+-			put_cpu();
+-		} else {
+-			put_cpu();
+-			smp_call_function_single(prog->cpu, uk_mmu_set_pte_local, &call, 1);
+-		}
+-	}
++	if ((v & (_PAGE_PRESENT | _PAGE_USER | _PAGE_READ)) !=
++	    (_PAGE_PRESENT | _PAGE_USER | _PAGE_READ))
++		return 0;
++	/* The first write is a fault, which makes the page dirty. */
++	if ((v & (_PAGE_WRITE | _PAGE_DIRTY)) == (_PAGE_WRITE | _PAGE_DIRTY))
++		return UK_MMU_READ | UK_MMU_WRITE;
++	return UK_MMU_READ;
+ }
+ 
+-struct uk_mmu_flush_call {
+-	int pt_handle;
+-	unsigned int vpn;
+-	unsigned int count;
+-	int write_only;
+-};
+-
+-static void uk_mmu_flush_local(void *arg)
++/*
++ * The program sees what the @nr entries at @ptep say, whose lock is held.
++ * Nothing is to do for one that allows no access: whoever takes access away
++ * changes the entry first and flushes then, so nothing stale is left.
++ */
++void uk_mmu_map_ptes(struct mm_struct *mm, unsigned long addr, pte_t *ptep, unsigned int nr)
+ {
+-	const struct uk_mmu_flush_call *c = arg;
++	unsigned int i, n;
++
++	for (i = 0; i < nr; i += n) {
++		pte_t pte = ptep_get(ptep + i);
++		unsigned long pfn = pte_pfn(pte);
++		unsigned int access = uk_mmu_access(pte);
++		struct uk_mmu_change c = {
++			.addr = addr + i * PAGE_SIZE,
++			.pa = PFN_PHYS(pfn),
++			.map = true,
++			.write = access & UK_MMU_WRITE,
++		};
+ 
+-	wasm_mmu_clear_range(c->pt_handle, c->vpn, c->count, c->write_only);
++		/* As much at once as is alike, and side by side in the RAM. */
++		for (n = 1; i + n < nr; n++) {
++			pte = ptep_get(ptep + i + n);
++			if (uk_mmu_access(pte) != access || pte_pfn(pte) != pfn + n)
++				break;
++		}
++		c.size = n * PAGE_SIZE;
++		if (access)
++			uk_mmu_change(mm->context.program, &c);
++	}
+ }
+ 
+ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start, unsigned long end)
+ {
+ 	struct uk_program *prog = mm->context.program;
+-	struct uk_mmu_flush_call call;
++	struct uk_mmu_change c = { };
+ 
+ 	if (!prog || !prog->mmu || prog->pt_handle <= 0)
+ 		return;
+-
+-	call.pt_handle = prog->pt_handle;
+-	call.write_only = 0;
+-	if (!end || (start == 0 && end >= UK_MMU_TASK_SIZE)) {
+-		call.vpn = 0;
+-		call.count = 0;
+-	} else {
+-		if (start >= UK_MMU_TASK_SIZE)
+-			return;
+-		if (end > UK_MMU_TASK_SIZE)
+-			end = UK_MMU_TASK_SIZE;
++	if (end && (start || end < UK_MMU_TASK_SIZE)) {
+ 		start &= PAGE_MASK;
+-		end = PAGE_ALIGN(end);
++		end = PAGE_ALIGN(min(end, UK_MMU_TASK_SIZE));
+ 		if (end <= start)
+ 			return;
+-		call.vpn = (unsigned int)(start >> PAGE_SHIFT);
+-		call.count = (unsigned int)((end - start) >> PAGE_SHIFT);
++		c.addr = start;
++		c.size = end - start;
+ 	}
++	uk_mmu_change(prog, &c);
++}
+ 
+-	{
+-		int cpu = get_cpu();
+-
+-		if (prog->cpu == cpu) {
+-			uk_mmu_flush_local(&call);
+-			put_cpu();
+-		} else {
+-			put_cpu();
+-			smp_call_function_single(prog->cpu, uk_mmu_flush_local, &call, 1);
+-		}
++/*
++ * Linux allows the running program an access, and so does the host's copy
++ * then. On its own CPU, which has @prog's table: @pfn is what that says now.
++ */
++static int uk_mmu_allow(struct uk_program *prog, unsigned long addr, bool write,
++			unsigned int *pfn)
++{
++	struct uk_mmu_change c = { prog->pt_handle, addr & PAGE_MASK, PAGE_SIZE, .map = true };
++	pte_t pte;
++	int err;
++
++	while (!kw_mmu_walk(addr, write, &pte)) {
++		cond_resched();
++		err = kw_mmu_fault(addr, write);
++		if (err)
++			return err;
+ 	}
++	c.pa = PFN_PHYS(pte_pfn(pte));
++	c.write = uk_mmu_access(pte) & UK_MMU_WRITE;
++	uk_mmu_change_here(&c);
++	*pfn = (c.pa | (addr & ~PAGE_MASK)) >> WASM_MMU_SHIFT;
++	return 0;
+ }
+ 
+ /*
+@@ -154,8 +174,8 @@ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start, unsigned long
+ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write)
+ {
+ 	struct uk_program *prog = uk_current_program();
+-	unsigned int pfn = 0, r_entry = 0, w_entry = 0;
+-	int err;
++	unsigned int pfn = 0;
++	int err, sig;
+ 
+ 	if (unlikely(!prog || !prog->mmu))
+ 		panic("kw_uk_mmu_fault_pfn in non-MMU task %s[%d]", current->comm, task_pid_nr(current));
+@@ -167,21 +187,16 @@ unsigned int __uk_kstack_mmu_fault(unsigned long addr, int write)
+ 		do_group_exit(SIGSEGV);
+ 	}
+ 
+-	err = kw_mmu_fault_page(addr, write != 0, &pfn, &r_entry, &w_entry);
++	err = uk_mmu_allow(prog, addr, write, &pfn);
++	if (unlikely(fatal_signal_pending(current)))
++		do_group_exit(SIGKILL);
+ 	if (unlikely(err)) {
+-		int sig = (err == -EIO) ? SIGBUS : SIGSEGV;
+-
+-		if (err == -EINTR && fatal_signal_pending(current))
+-			do_group_exit(SIGKILL);
++		sig = err == -EIO ? SIGBUS : SIGSEGV;
+ 		pr_info("%s[%d]: %s at %lx (%s)\n", current->comm,
+ 			task_pid_nr(current), sig == SIGBUS ? "sigbus" : "segfault",
+ 			addr, write ? "write" : "read");
+ 		do_group_exit(sig);
+ 	}
+-
+-	wasm_mmu_set_pte(prog->pt_handle, (unsigned int)(addr >> PAGE_SHIFT), r_entry, w_entry);
+-	if (unlikely(fatal_signal_pending(current)))
+-		do_group_exit(SIGKILL);
+ 	return pfn;
+ }
+ 
+@@ -334,45 +349,44 @@ out:
+ }
+ 
+ /*
+- * arch_dup_mmap() for an MMU program: Linux's dup_mmap() already copied all
+- * VMAs and Sv48 page tables with CoW write-protection and flushed the parent's
+- * pt_mem. Here we only allocate a fresh empty pt_mem and instantiate a child
+- * Wasm module instance (zero memory copying).
++ * Give @prog an instance of its module, on this CPU, with no memory yet.
++ * @handle is one of the module for it alone, or the errno of not getting it.
+  */
+-struct uk_mmu_fork_remote_args {
+-	u64 share_id;
+-	struct uk_program *prog;
+-};
+-
+-static long uk_mmu_fork_remote(void *arg)
++int uk_mmu_start(struct uk_program *prog, int handle)
+ {
+-	struct uk_mmu_fork_remote_args *a = arg;
+-	struct uk_program *prog = a->prog;
+ 	struct wasm_mmu_exports exports;
+-	int handle, pt_handle, ret;
++	int ret;
+ 
+-	handle = wasm_program_import(a->share_id);
+ 	if (handle < 0)
+ 		return handle;
+-	pt_handle = wasm_mmu_create();
+-	if (pt_handle < 0) {
+-		wasm_program_close(handle);
+-		return pt_handle;
+-	}
+-	ret = wasm_program_start_mmu(handle, pt_handle, UK_MMU_DATA_BASE, &exports);
+-	if (ret < 0) {
+-		wasm_mmu_destroy(pt_handle);
+-		wasm_program_close(handle);
+-		return ret;
+-	}
++	ret = wasm_mmu_create();
++	if (ret < 0)
++		goto err_handle;
+ 	prog->mmu_handle = handle;
+-	prog->pt_handle = pt_handle;
+-	prog->entry = (long (*)(void *))(unsigned long)exports.entry;
+-	prog->init_data = (void (*)(void))(unsigned long)exports.init_data;
+-	prog->call_clone = (int (*)(unsigned long, void *))(unsigned long)exports.call_clone;
+-	prog->call_sighandler = (void (*)(unsigned long, int))(unsigned long)exports.call_sighandler;
+-	prog->call_sigaction = (void (*)(unsigned long, int, void *, void *))(unsigned long)exports.call_sigaction;
++	prog->pt_handle = ret;
++	ret = wasm_program_start_mmu(handle, prog->pt_handle, UK_MMU_DATA_BASE, &exports);
++	if (ret < 0)
++		goto err_pt;
++	prog->entry = (void *)(unsigned long)exports.entry;
++	prog->init_data = (void *)(unsigned long)exports.init_data;
++	prog->call_clone = (void *)(unsigned long)exports.call_clone;
++	prog->call_sighandler = (void *)(unsigned long)exports.call_sighandler;
++	prog->call_sigaction = (void *)(unsigned long)exports.call_sigaction;
+ 	return 0;
++
++err_pt:
++	wasm_mmu_destroy(prog->pt_handle);
++err_handle:
++	wasm_program_close(handle);
++	return ret;
++}
++
++/* On the CPU of @arg, a program whose module another CPU published. */
++static long uk_mmu_start_published(void *arg)
++{
++	struct uk_program *prog = arg;
++
++	return uk_mmu_start(prog, wasm_program_import(prog->image->id));
+ }
+ 
+ static long uk_image_publish_local(void *arg)
+@@ -400,10 +414,7 @@ static int uk_image_ensure_published(struct uk_image *image, int target_cpu)
+ 		cpumask_t online;
+ 
+ 		cpumask_copy(&online, cpu_online_mask);
+-		if (image->cpu == raw_smp_processor_id())
+-			ret = uk_image_publish_local(image);
+-		else
+-			ret = (int)work_on_cpu(image->cpu, uk_image_publish_local, image);
++		ret = uk_call_on(image->cpu, uk_image_publish_local, image);
+ 		if (ret == 0) {
+ 			unsigned int c;
+ 
+@@ -416,11 +427,16 @@ static int uk_image_ensure_published(struct uk_image *image, int target_cpu)
+ 	return ret;
+ }
+ 
++/*
++ * arch_dup_mmap() for an MMU program: Linux's dup_mmap() already copied all
++ * VMAs and Sv48 page tables with CoW write-protection and flushed what the
++ * host has of the parent's. The child gets an instance of its own, and
++ * nothing is copied.
++ */
+ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
+ {
+ 	struct uk_program *parent = oldmm->context.program;
+ 	struct uk_program *prog;
+-	struct wasm_mmu_exports exports;
+ 	int target_cpu = current->thread.uk_mmu_fork_cpu;
+ 	int ret;
+ 
+@@ -442,37 +458,17 @@ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
+ 	prog->data_size = parent->data_size;
+ 
+ 	if (target_cpu == parent->cpu) {
+-		prog->mmu_handle = wasm_program_clone(parent->mmu_handle);
+-		if (prog->mmu_handle < 0) {
+-			ret = prog->mmu_handle;
+-			goto err_space;
+-		}
+-		prog->pt_handle = wasm_mmu_create();
+-		if (prog->pt_handle < 0) {
+-			ret = prog->pt_handle;
+-			goto err_handle;
+-		}
+-		ret = wasm_program_start_mmu(prog->mmu_handle, prog->pt_handle,
+-					     UK_MMU_DATA_BASE, &exports);
+-		if (ret < 0)
+-			goto err_pt;
+-		prog->entry = (long (*)(void *))(unsigned long)exports.entry;
+-		prog->init_data = (void (*)(void))(unsigned long)exports.init_data;
+-		prog->call_clone = (int (*)(unsigned long, void *))(unsigned long)exports.call_clone;
+-		prog->call_sighandler = (void (*)(unsigned long, int))(unsigned long)exports.call_sighandler;
+-		prog->call_sigaction = (void (*)(unsigned long, int, void *, void *))(unsigned long)exports.call_sigaction;
++		ret = uk_mmu_start(prog, wasm_program_clone(parent->mmu_handle));
+ 	} else {
+-		struct uk_mmu_fork_remote_args args = {
+-			.share_id = parent->image->id,
+-			.prog = prog,
+-		};
+-
+ 		ret = uk_image_ensure_published(parent->image, target_cpu);
+-		if (ret < 0)
+-			goto err_space;
+-		ret = (int)work_on_cpu(target_cpu, uk_mmu_fork_remote, &args);
+-		if (ret < 0)
+-			goto err_space;
++		if (!ret)
++			ret = uk_call_on(target_cpu, uk_mmu_start_published, prog);
++	}
++	if (ret) {
++		uk_space_free(&prog->space);
++		refcount_dec(&parent->image->users);
++		kfree(prog);
++		return ret;
+ 	}
+ 
+ 	mm->task_size = oldmm->task_size;
+@@ -480,37 +476,18 @@ int uk_mmu_fork(struct mm_struct *oldmm, struct mm_struct *mm)
+ 	mm->mmap_legacy_base = oldmm->mmap_legacy_base;
+ 	mm->context.program = prog;
+ 	return 0;
+-
+-err_pt:
+-	wasm_mmu_destroy(prog->pt_handle);
+-err_handle:
+-	wasm_program_close(prog->mmu_handle);
+-err_space:
+-	uk_space_free(&prog->space);
+-	refcount_dec(&parent->image->users);
+-	kfree(prog);
+-	return ret;
+ }
+ 
+ static long uk_mmu_close_local(void *arg)
+ {
+ 	struct uk_program *prog = arg;
+ 
+-	if (prog->pt_handle > 0) {
+-		wasm_mmu_destroy(prog->pt_handle);
+-		prog->pt_handle = 0;
+-	}
+-	if (prog->mmu_handle > 0) {
+-		wasm_program_close(prog->mmu_handle);
+-		prog->mmu_handle = 0;
+-	}
++	wasm_mmu_destroy(prog->pt_handle);
++	wasm_program_close(prog->mmu_handle);
+ 	return 0;
+ }
+ 
+ void uk_mmu_put_program(struct uk_program *prog)
+ {
+-	if (prog->cpu == raw_smp_processor_id())
+-		uk_mmu_close_local(prog);
+-	else
+-		work_on_cpu(prog->cpu, uk_mmu_close_local, prog);
++	uk_call_on(prog->cpu, uk_mmu_close_local, prog);
+ }
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+--- a/arch/wasm/mm/fault.c
++++ b/arch/wasm/mm/fault.c
+@@ -419,67 +419,45 @@ EXPORT_SYMBOL(__clear_user);
+ 
+ #ifdef CONFIG_KW_UNIKERNEL
+ /*
+- * Resolve a software-MMU page fault for an isolated wasm64 program (uk_mmu.c).
+- * Walks/faults @addr in current->mm and returns 0 with 32-bit PFN (pa >> 12)
+- * and pt_read/pt_write PFN entries filled, or a negative errno / VM_FAULT error.
++ * For the isolated wasm64 programs (uk_mmu.c), in the running task's memory.
++ *
++ * The entry for @addr, if it allows the access. As a hardware walker does,
++ * this sets its A and D bits.
+  */
+-int kw_mmu_fault_page(unsigned long addr, bool write, unsigned int *pfn_out,
+-		      unsigned int *r_out, unsigned int *w_out)
++bool kw_mmu_walk(unsigned long addr, bool write, pte_t *pte)
+ {
+-	struct mm_struct *mm = current->mm;
+-	unsigned int access = write ? KW_ACCESS_WRITE : KW_ACCESS_READ;
+-	unsigned long need = _PAGE_PRESENT | _PAGE_USER |
+-			     (write ? _PAGE_WRITE : _PAGE_READ);
++	unsigned long need = _PAGE_PRESENT | _PAGE_USER | (write ? _PAGE_WRITE : _PAGE_READ);
+ 	unsigned long ad = _PAGE_ACCESSED | (write ? _PAGE_DIRTY : 0);
+-	int rounds = 0, code = SEGV_MAPERR;
++	pte_t *ptep = kw_walk(current->mm, addr);
++	unsigned long v;
++
++	do {
++		v = ptep ? pte_val(READ_ONCE(*ptep)) : 0;
++		if ((v & need) != need)
++			return false;
++	} while ((v & ad) != ad && !kw_set_ad(ptep, v, ad));
++	*pte = __pte(v | ad);
++	return true;
++}
+ 
+-	if (!mm || addr >= mm->task_size)
+-		return -EFAULT;
++/* A page fault at @addr. Returns 0, or a negative errno if the access is not allowed. */
++int kw_mmu_fault(unsigned long addr, bool write)
++{
++	int code = SEGV_MAPERR;
++	vm_fault_t fault;
+ 
+ 	for (;;) {
+-		pte_t *ptep = kw_walk(mm, addr);
+-		unsigned long v = ptep ? pte_val(READ_ONCE(*ptep)) : 0;
+-
+-		if ((v & need) == need) {
+-			if ((v & ad) != ad) {
+-				if (!kw_set_ad(ptep, v, ad))
+-					continue;
+-				v |= ad;
+-			}
+-			{
+-				u64 pfn = (u64)__page_val_to_pfn(v);
+-
+-				if (!pfn || pfn > 0xFFFFFFFFULL)
+-					return -EIO;
+-				*pfn_out = (unsigned int)pfn;
+-				*r_out = (v & _PAGE_READ) ? *pfn_out : 0;
+-				*w_out = ((v & _PAGE_WRITE) && (v & _PAGE_DIRTY)) ? *pfn_out : 0;
+-				return 0;
+-			}
+-		}
+-
+-		if (rounds) {
+-			if (fatal_signal_pending(current))
+-				return -EINTR;
+-			if (rounds >= 10000)
+-				return -EFAULT;
+-			cond_resched();
+-		}
+-		rounds++;
+-		{
+-			vm_fault_t fault = kw_handle_fault(NULL, addr, access, false, &code);
+-
+-			if (fault) {
+-				if (fault & VM_FAULT_OOM) {
+-					pagefault_out_of_memory();
+-					continue;
+-				}
+-				if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
+-					     VM_FAULT_HWPOISON_LARGE))
+-					return -EIO;
+-				return -EFAULT;
+-			}
+-		}
++		fault = kw_handle_fault(NULL, addr, write ? KW_ACCESS_WRITE : KW_ACCESS_READ,
++					false, &code);
++		if (fatal_signal_pending(current))
++			return -EINTR;
++		if (!(fault & VM_FAULT_OOM))
++			break;
++		pagefault_out_of_memory();
++		cond_resched();
+ 	}
++	if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON | VM_FAULT_HWPOISON_LARGE))
++		return -EIO;
++	return fault ? -EFAULT : 0;
+ }
+ #endif
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -476,12 +476,8 @@ void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
+ 			    unsigned long addr, pte_t *ptep, unsigned int nr)
+ {
+ #ifdef CONFIG_KW_UNIKERNEL
+-	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu) {
+-		unsigned int i;
+-
+-		for (i = 0; i < nr; i++)
+-			uk_mmu_sync_pte(vma->vm_mm, addr + (unsigned long)i * PAGE_SIZE, ptep[i]);
+-	}
++	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
++		uk_mmu_map_ptes(vma->vm_mm, addr, ptep, nr);
+ #endif
+ 	if (vma->vm_mm == kw_loaded_mm)
+ 		kw_flush_tlb_range(wasm_kw_cpu, addr,
+@@ -555,12 +551,8 @@ void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
+ 			    unsigned long addr, pte_t *ptep, unsigned int nr)
+ {
+ #ifdef CONFIG_KW_UNIKERNEL
+-	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu) {
+-		unsigned int i;
+-
+-		for (i = 0; i < nr; i++)
+-			uk_mmu_sync_pte(vma->vm_mm, addr + (unsigned long)i * PAGE_SIZE, ptep[i]);
+-	}
++	if (vma->vm_mm->context.program && vma->vm_mm->context.program->mmu)
++		uk_mmu_map_ptes(vma->vm_mm, addr, ptep, nr);
+ #endif
+ 	if (vma->vm_mm == kw_loaded_mm)
+ 		kw_flush_tlb_range(wasm_kw_cpu, addr,

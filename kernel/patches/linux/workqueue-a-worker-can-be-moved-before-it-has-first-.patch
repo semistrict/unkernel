@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sun, 27 Dec 2026 17:42:00 +0200
+Subject: [PATCH] workqueue: a worker can be moved before it has first run
+
+With ARCH_TASKS_STAY_ON_CPU the affinity of a kernel thread that its stack holds
+can only change if the thread is a workqueue's worker, for which PF_WQ_WORKER was
+the sign. A worker sets that itself, under wq_pool_attach_mutex. When a CPU came
+online, and its first worker had not run before, the worker waited for the mutex
+that rebind_workers() held meanwhile, and could not be moved. That warned, and
+the worker stayed on the wrong CPU, where it takes no work items: the CPU's items
+waited for good. It happens when the host has many other things to do.
+
+Ask what the thread runs instead, which is known from its creation.
+---
+ arch/wasm/kernel/process.c |  9 +++++----
+ include/linux/sched.h      |  2 ++
+ kernel/workqueue.c         | 11 +++++++++++
+ 3 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -384,14 +384,15 @@ static void __noreturn kw_user_resume(struct task_struct *prev)
+ 
+ /*
+  * An affinity change that excludes a held task's CPU (kernel/sched/core.c):
+- * a user task moves on its way to user mode, a workqueue's worker when it is
+- * idle next (arch_kthread_restart_point()), another kthread only as
+- * arch_kthread_move() moves itself. Others get EBUSY.
++ * a user task moves on its way to user mode, a workqueue's worker or rescuer
++ * when it is idle next (arch_kthread_restart_point()), another kthread only
++ * as arch_kthread_move() moves itself. Others get EBUSY.
+  */
+ bool arch_stay_may_move(struct task_struct *p)
+ {
+ 	if (p->flags & PF_KTHREAD)
+-		return (p->flags & PF_WQ_WORKER) || (p == current && p->thread.restart_fn);
++		return (p->flags & PF_WQ_WORKER) || wq_task_is_pool_worker(p) ||
++		       (p == current && p->thread.restart_fn);
+ 	return !(p->flags & PF_USER_WORKER);
+ }
+ 
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1962,6 +1962,8 @@ extern void sched_stay_switch_tail(struct task_struct *prev);
+  */
+ extern bool arch_stay_may_move(struct task_struct *p);
+ extern void arch_stay_move(struct task_struct *p);
++/* Is @p of a pool of workers? It is so before it first runs, too, and has PF_WQ_WORKER only later. */
++extern bool wq_task_is_pool_worker(struct task_struct *p);
+ /*
+  * Arch, called with p->pi_lock held, or the lock of the runqueue that @p waits
+  * in: @p, held, would do better on @cpu (sched_exec(), a wakeup on its busy
+diff --git a/kernel/workqueue.c b/kernel/workqueue.c
+--- a/kernel/workqueue.c
++++ b/kernel/workqueue.c
+@@ -3719,6 +3719,17 @@ sleep:
+ 	goto woke_up;
+ }
+ 
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++/*
++ * A worker waits for wq_pool_attach_mutex before it has PF_WQ_WORKER, and that
++ * can be the wait for its CPU to come online, where rebind_workers() moves it.
++ */
++bool wq_task_is_pool_worker(struct task_struct *p)
++{
++	return kthread_func(p) == worker_thread;
++}
++#endif
++
+ static bool assign_rescuer_work(struct pool_workqueue *pwq, struct worker *rescuer)
+ {
+ 	struct worker_pool *pool = pwq->pool;

@@ -7,9 +7,10 @@
  * js/core/tty.ts.
  *
  *   kwtty serve [PORT]   serve the host (CID 2) on PORT (default 1022, so
- *                        only root can bind it); without a vsock device
- *                        (no kwvsock) it sleeps forever, so respawn does
- *                        not loop
+ *                        only root can bind it), once every CPU is online
+ *                        (an SMP kernel brings them up after boot);
+ *                        without a vsock device (no kwvsock) it sleeps
+ *                        forever, so respawn does not loop
  *   kwtty login          the console's login shell (init runs it on the
  *                        console, its controlling terminal): the user
  *                        kw.user=NAME on the kernel command line names, else
@@ -68,7 +69,8 @@
  *                            and STDERR; bit 1: CONNECT; bit 2: USER; bit 3:
  *                            DETACH, ATTACH and REPLAY), u32 program pid
  *                            (0 with CONNECT), u32 pts number (0xffffffff
- *                            with PIPES or CONNECT)
+ *                            with PIPES or CONNECT), then on ATTACH a u32
+ *                            byte count of replay before live output
  *                  2 DATA    bytes from the pty, or stdout
  *                  4 EXIT    u8 how (0 exited, 1 signal), u8 exit status or
  *                            signal number, u8 core dumped
@@ -129,6 +131,7 @@
 #include <poll.h>
 #include <pty.h>
 #include <pwd.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -238,6 +241,71 @@ static void __attribute__((noreturn)) idle(void)
 {
 	for (;;)
 		pause();
+}
+
+/* The contents of a small sysfs file, or "" if it cannot be read. */
+static void read_line(const char *path, char *buf, size_t size)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t n = fd < 0 ? -1 : read(fd, buf, size - 1);
+
+	if (fd >= 0)
+		close(fd);
+	buf[n > 0 ? n : 0] = 0;
+}
+
+/* The CPUs in a list such as "0-3,5". */
+static int cpu_count(const char *s)
+{
+	int n = 0;
+	char *e;
+
+	while (*s >= '0' && *s <= '9') {
+		long a = strtol(s, &e, 10), z = a;
+
+		if (*e == '-')
+			z = strtol(e + 1, &e, 10);
+		n += z - a + 1;
+		if (*e != ',')
+			break;
+		s = e + 1;
+	}
+	return n;
+}
+
+/*
+ * An SMP kernel brings its other CPUs up once boot is done, when CPU 0
+ * first idles long enough (arch/wasm smp.c, kw.smp): serve once they are
+ * online, so that a program the host starts right after boot sees every
+ * CPU (nproc). At most 10 s; the host retries its connection meanwhile.
+ * Not with nosmp, kw.smp=boot or a maxcpus= other than NR_CPUS (which
+ * the kernel takes as none): the kernel brought up what it will before
+ * init then, and the CPUs above maxcpus= stay offline.
+ */
+static void wait_cpus(void)
+{
+	int64_t end = now_ms() + 10000;
+	char present[64], online[64], cmdline[4096], max[16], *t;
+	cpu_set_t set;
+	long nr;
+
+	read_line("/sys/devices/system/cpu/kernel_max", max, sizeof(max));
+	nr = strtol(max, NULL, 10) + 1;
+	read_line("/proc/cmdline", cmdline, sizeof(cmdline));
+	for (t = strtok(cmdline, " \n"); t; t = strtok(NULL, " \n"))
+		if ((!strncmp(t, "maxcpus=", 8) && strtol(t + 8, NULL, 0) != nr) || !strcmp(t, "nosmp") ||
+		    !strcmp(t, "kw.smp=boot"))
+			return;
+	for (;;) {
+		read_line("/sys/devices/system/cpu/present", present, sizeof(present));
+		read_line("/sys/devices/system/cpu/online", online, sizeof(online));
+		/* And active (a CPU is online first): nproc counts the affinity mask. */
+		if ((!strcmp(present, online) && sched_getaffinity(0, sizeof(set), &set) == 0 &&
+		     CPU_COUNT(&set) >= cpu_count(online)) || now_ms() > end)
+			return;
+		/* Longer than the idle that brings them up (kw.smp, 20 ms). */
+		usleep(25000);
+	}
 }
 
 /* Before OPENED: blocking I/O on the non-blocking socket, with a deadline. */
@@ -1206,7 +1274,7 @@ static void attach(int fd, const unsigned char *msg)
 		.ws_row = get16(msg), .ws_col = get16(msg + 2),
 		.ws_xpixel = get16(msg + 4), .ws_ypixel = get16(msg + 6),
 	};
-	unsigned char opened[14];
+	unsigned char opened[18];
 
 	if (x.s >= 0)
 		close(x.s);	/* another connection had it: it ends, its host sees the session lost */
@@ -1225,6 +1293,7 @@ static void attach(int fd, const unsigned char *msg)
 	put32(opened + 2, FEATURES);
 	put32(opened + 6, x.pid);
 	put32(opened + 10, x.pts);
+	put32(opened + 14, x.rplen);
 	queue(T_OPENED, opened, sizeof(opened));
 }
 
@@ -1940,6 +2009,26 @@ fail:
 	return 1;
 }
 
+/*
+ * Tell the host we listen on @port: a connection request to its own @port
+ * (CID 2), which nothing there accepts. A host that waits to connect to
+ * us tries again at once (js/core/tty.ts, Vsock onKnock()) instead of at
+ * its next retry, up to 100 ms later; another host refuses it. Not
+ * blocking: the request is sent before connect() returns.
+ */
+static void knock(unsigned int port)
+{
+	struct sockaddr_vm h = {
+		.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = port,
+	};
+	int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+	if (s < 0)
+		return;
+	connect(s, (struct sockaddr *)&h, sizeof(h));
+	close(s);
+}
+
 int main(int argc, char **argv)
 {
 	struct sockaddr_vm a = {
@@ -1982,6 +2071,7 @@ int main(int argc, char **argv)
 	if (cid == VMADDR_CID_ANY)
 		idle();
 
+	wait_cpus();
 	sigaction(SIGCHLD, &sa, NULL);	/* sessions reap themselves */
 	signal(SIGPIPE, SIG_IGN);
 	l = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -1989,6 +2079,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "kwtty: vsock port %u: %s\n", a.svm_port, strerror(errno));
 		idle();
 	}
+	knock(a.svm_port);
 	for (;;) {
 		struct sockaddr_vm peer = { 0 };
 		socklen_t plen = sizeof(peer);

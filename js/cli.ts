@@ -5,7 +5,8 @@
 // Usage below (`unkernel --help`); exit codes: 0 power off, 1 halt (or boot
 // failure), 2 restart, 124 --timeout, 253 panic, 254 wasm trap, 255 fatal.
 
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import { createServer, type Server, type Socket } from "node:net";
 import { availableParallelism } from "node:os";
@@ -35,7 +36,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, FileDaxDisk, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveJsPrograms, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -45,17 +46,17 @@ const bundledKernelUrl = new URL("./unkernel.wasm", import.meta.url);
 const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
 const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
-       [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME]
-       [--mem MiB] [--timeout seconds] [--input "text"] [--input-delay seconds]
+       [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
+       [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--code-cache MiB] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
        [--data FILE [--data-template FILE.kwsparse.gz]]
-       [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
+       [--no-net | --net-wisp URL] [--net-mtu N] [--allow-host] [--allow-private] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
-       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
+       [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi] [--js]
        [--restore FILE]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -65,6 +66,14 @@ to the SMP kernel in custom sections) mounts a distro image read-only under an
 overlay root and runs its /sbin/init; the root's changes go to the data disk's
 /data/distros/NAME/ with --data, else to memory. Without a distro it starts the
 base shell (busybox and the kw tools).
+
+--zram gives the guest swap on zram (/dev/zram0, compressed with lz4; the
+base initramfs sets it up with kw.zram=): half of --mem, or --zram=MiB. It
+takes memory only for what is swapped out, at about half its size.
+--zswap instead gives it a swap file on the data disk (--data; /data/swapfile)
+of --mem, or --zswap=MiB, behind zswap, which keeps swapped pages compressed
+in memory and writes those it evicts to the file (zswap.enabled=1
+kw.swapfile=).
 
 --distro picks the distro image: alpine (the default) or debian, none (the
 base shell), an image FILE, or an http(s) URL served with Range support. An
@@ -85,6 +94,18 @@ The distro images' console and the SDK's sessions run as the user "user" (uid
 1000, home /home/user), who has sudo without a password; --user NAME makes the
 console NAME's (root: --user root), appending kw.user=NAME to the command line.
 The base shell is root's.
+
+Guest address-space layout randomisation (ASLR) is off: the bundled initramfs
+sets kernel.randomize_va_space to 0, so a program gets the same addresses in
+every run. --aslr turns it on (Linux's default, 2), appending kw.aslr=1 to the
+command line.
+
+--code-cache sets the most kwemu's caches of decoded and compiled guest code
+may grow to in MiB per guest CPU, from 9 to 24 (the kernel's default, unless
+--mem is small for the CPUs), appending kw.cache=MiB to the command line.
+They start at 9, and a CPU that runs a compiler or another program with much
+hot code takes the rest; the memory is part of --mem, and the guest uses it
+until then. --code-cache 9 keeps them at 9.
 
 --kernel (or a positional path) replaces the kernel: a bundle, or a plain build
 (vendor/build/kernel/vmlinux32.wasm, or the wasm64 reference build
@@ -115,7 +136,11 @@ one (custom section unkernel.datadisk), else vendor/build/disk/kwdata.kwsparse.g
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
-The guest is 10.0.2.15, gateway 10.0.2.2 (= host 127.0.0.1), DNS 10.0.2.3.
+The guest is 10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3. By default, host
+loopback (10.0.2.2 -> 127.0.0.1), private networks (RFC1918, CGNAT, ULA), and
+link-local/cloud metadata addresses (169.254.0.0/16, including 169.254.169.254)
+are denied: pass --allow-host to allow 10.0.2.2 -> host 127.0.0.1, and
+--allow-private to allow private and link-local/metadata IP ranges.
 --net-wisp URL sends the guest's TCP and UDP through a Wisp server instead.
 --tailscale (or any --tailscale-* option) also joins a tailnet: the guest
 reaches its peers' 100.x addresses through a Tailscale node relayed over
@@ -241,6 +266,11 @@ program. It needs vsock, and kwwasi registered in
 the guest (the kw layer's /usr/lib/kw/rc does it at boot, also in the base
 shell).
 
+--js runs guest JS/Node programs (kwjs, vsock port 1023) in host Worker
+threads. WARNING: host JS execution runs outside the guest sandbox (JS
+constructor wrapping is defense-in-depth, not a security boundary); enable
+--js for trusted guests only.
+
 --shm gives the guest kwshm (/dev/kwshm: guest programs export shmem files to
 the host, which reads and writes their pages in place; the SDK's vm.shm). The
 CLI itself opens nothing; it is there for kwtest's checks. Without it there is
@@ -272,7 +302,8 @@ as a PPM, with --display); handy for tests. Otherwise a piped stdin is
 the console input.
 
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
-it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown),
+it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
+when FILE cannot be written, the machine runs on and FILE stays as it was),
 and --restore FILE resumes one instead of booting, with the same kernel (the
 snapshot carries the memory size; --mem, --initrd and --append do not apply)
 and the same devices (--no-net, --no-vsock, --display, --sound, --sound-in, --camera and --shm as
@@ -413,6 +444,26 @@ const userArg = opt("user");
 const cmdline = (appendArg ?? (useBundle && bundled.cmdline ? bundled.cmdline
 	: (diskSpecs.length || distroOpt) && initrdPath === "none" ? `console=hvc0 root=/dev/wda ${distroOpt ? "ro" : "rw"}` : "console=hvc0 rdinit=/init"))
 	+ (userArg ? ` kw.user=${userArg}` : "");
+// --zram[=MiB], --zswap[=MiB]: swap (CreateKernelOptions.zram, zswap).
+const sizeFlag = (name: string): boolean | number | undefined => {
+	const a = args.find((x) => x === `--${name}` || x.startsWith(`--${name}=`));
+	const v = a === undefined ? undefined : a === `--${name}` ? true : Number(a.slice(name.length + 3));
+	if (v !== undefined && v !== true && !(v >= 1)) {
+		process.stderr.write(`[host] ${a}: --${name} or --${name}=MiB\n`);
+		process.exit(1);
+	}
+	return v;
+};
+const zram = sizeFlag("zram"), zswap = sizeFlag("zswap");
+const codeCacheArg = opt("code-cache");
+if (flag("code-cache") && (!/^\d+$/.test(codeCacheArg ?? "") || Number(codeCacheArg) < 9 || Number(codeCacheArg) > 24)) {
+	process.stderr.write("[host] --code-cache MiB: a whole number from 9 to 24\n");
+	process.exit(1);
+}
+if (zram && zswap) {
+	process.stderr.write("[host] --zram and --zswap: choose one\n");
+	process.exit(1);
+}
 let initrd: Uint8Array | null | undefined;
 try {
 	initrd = useBundle ? undefined : initrdPath === "none" ? null : new Uint8Array(readFileSync(initrdPath));
@@ -527,6 +578,8 @@ const log = (m: string) => process.stderr.write(m + "\n");
 const wisp = opt("net-wisp");
 const mtu = opt("net-mtu");
 const useNet = !flag("no-net");
+const allowHost = flag("allow-host");
+const allowPrivate = flag("allow-private");
 // --tailscale*: the network is a spec with `tailscale` (in both modes), its state kept in a file.
 // Only a flag turns it on; TS_AUTHKEY in the environment is then a source for the key, never a switch.
 const tsStatePath = opt("tailscale-state");
@@ -544,12 +597,14 @@ const onTailscale = (e: TailscaleEvent) => {
 	}
 };
 // With --worker (or --tailscale-*) the network is a spec.
+// Default CLI posture denies host loopback (10.0.2.2) and private/link-local/metadata ranges
+// unless --allow-host / --allow-private are explicitly passed.
 const netSpec: NetSpec | undefined = useNet && (worker || tailscale)
-	? { kind: "net", backend: wisp ? { kind: "wisp", servers: wisp } : { kind: "direct" }, hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, tailscale }
+	? { kind: "net", backend: wisp ? { kind: "wisp", servers: wisp } : { kind: "direct" }, hostLoopback: !wisp && allowHost, allowPrivate, mtu: mtu ? Number(mtu) : undefined, tailscale }
 	: undefined;
 const net = !useNet || netSpec ? undefined : new NetStack({
 	backend: wisp ? wispBackend(wisp, { log }) : directBackend(),
-	hostLoopback: !wisp, mtu: mtu ? Number(mtu) : undefined, log,
+	hostLoopback: !wisp && allowHost, allowPrivate, mtu: mtu ? Number(mtu) : undefined, log,
 });
 
 if (restorePath && restore) process.stderr.write(`[host] restoring ${rel(restorePath)} (${restore.memory.byteLength / 1048576} MiB${(restore.cpus ?? 1) > 1 ? `, ${restore.cpus} CPUs` : ""})\n`);
@@ -622,6 +677,10 @@ if (flag("wasi") && flag("no-vsock")) {
 	process.stderr.write("[host] --wasi needs vsock (kwwasi connects over it); drop --no-vsock\n");
 	process.exit(1);
 }
+if (flag("js") && flag("no-vsock")) {
+	process.stderr.write("[host] --js needs vsock (kwjs connects over it); drop --no-vsock\n");
+	process.exit(1);
+}
 if (forwards.length && flag("no-vsock")) {
 	process.stderr.write("[host] --forward needs vsock (kwtty connects in the guest); drop --no-vsock\n");
 	process.exit(1);
@@ -689,7 +748,7 @@ async function forward(sock: Socket, guestPort: number): Promise<void> {
 }
 try {
 	const common = {
-		kernel: module, initrd, cmdline, memoryMiB, consoleSize, log, jit: !flag("no-jit"), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
+		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), codeCacheMiB: codeCacheArg === undefined ? undefined : Number(codeCacheArg), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
 		display: displaySize ?? (flag("display") || flag("gpu")),
 		gpu: flag("gpu"),
 		onDisplay: (m: DisplayMode | null) => log(m ? `[host] display: ${m.width}x${m.height}, stride ${m.stride}` : "[host] display: closed"),
@@ -717,6 +776,10 @@ try {
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
+	if (flag("js")) {
+		log("[host] warning: --js executes guest JavaScript in host Worker threads outside the guest sandbox; use with trusted guests only");
+		serveJsPrograms(vm.vsock!, { log });
+	}
 	vmReady(vm);
 } catch (e) {
 	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);
@@ -757,7 +820,11 @@ if (interactive) {
 }
 
 // {save=FILE}, {suspend=FILE}: snapshot the running machine into FILE
-// (encodeSnapshot), and with stop, stop it. The exit waits for the file.
+// (encodeSnapshot), and with stop, stop it. The file is written next to FILE
+// and renamed over it once complete, so a failed write leaves FILE as it was.
+// {suspend} commits (snapshot({ commit })): the kernel stops only once the
+// file is in place, and runs on when it cannot be written. The exit waits
+// for the file.
 let snapshotWrite: Promise<void> | null = null;
 function saveSnapshot(file: string, stop: boolean): Promise<void> {
 	const p = (snapshotWrite ?? Promise.resolve()).then(() => writeSnapshot(file, stop));
@@ -766,21 +833,34 @@ function saveSnapshot(file: string, stop: boolean): Promise<void> {
 }
 async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	const t = performance.now();
-	try {
-		const snap = await vm.snapshot({ stop });
+	const persist = async (snap: KernelSnapshot, signal?: AbortSignal) => {
 		const tSnap = performance.now() - t;
 		const bytes = encodeSnapshot(snap);
-		writeFileSync(file, bytes);
+		const tmp = `${file}.${process.pid}.tmp`;
+		try {
+			await writeFile(tmp, bytes, { flush: true, signal });
+			// Given up meanwhile (the commit timed out): the kernel runs on, so FILE must not change.
+			signal?.throwIfAborted();
+			renameSync(tmp, file);
+		} catch (e) {
+			rmSync(tmp, { force: true });
+			throw e;
+		}
 		process.stderr.write(`\n[host] snapshot: ${file}, ${(bytes.length / 1048576).toFixed(1)} MiB of ${snap.memory.byteLength / 1048576} MiB ` +
 			`(${((snap.freeBytes ?? 0) / 1048576).toFixed(0)} MiB free left out, ` +
 			`parked and copied in ${tSnap.toFixed(0)} ms, written in ${(performance.now() - t - tSnap).toFixed(0)} ms)\n`);
+	};
+	try {
+		// The default commit timeout (30 s) is short for writing a snapshot of several GiB.
+		if (stop) await vm.snapshot({ commit: persist, commitTimeoutMs: 600_000 });
+		else await persist(await vm.snapshot());
 	} catch (e) {
 		process.stderr.write(`\n[host] snapshot failed: ${(e as Error).message}\n`);
 	}
 }
 
-// vm.sync() (the sync IRQ, as the page raises it) and log when every
-// persistent disk has completed a flush issued after the request.
+// vm.sync() (the sync IRQ, as the page raises it) and log when the guest's
+// sync, which flushes the disk of every writable file system, has completed.
 function requestSync(): void {
 	const t = performance.now();
 	process.stderr.write("\n[host] sync requested\n");
@@ -916,6 +996,6 @@ if (timeout > 0) {
 	setTimeout(() => finish({ code: 124, reason: `timeout after ${timeout}s`, kind: "stopped" }), timeout * 1000);
 }
 vm.exited.then(async (res) => {
-	await snapshotWrite; // {suspend=FILE} stops the kernel before its file is written
+	await snapshotWrite; // a {save=FILE} may still be writing
 	finish(res);
 });

@@ -14,7 +14,7 @@ import { P9FrameAssembler, serve9p } from "../js/core/9p.ts";
 import { FsError, type Fs, type FsAttr, type FsFile } from "../js/core/fs.ts";
 import { MemoryFs, type MemoryFsChange } from "../js/core/memfs.ts";
 import { hostMode, nodeFs } from "../js/node/nodefs.ts";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
@@ -356,6 +356,24 @@ test("qid.version changes with the data; qid.path is stable across renames and m
 	assert.notEqual((await p.walk(0, ["a"])).qids[0]!.path, b.path);
 });
 
+test("the export root's qid.path does not come from the backend's inode number, so a guest restored onto another directory keeps its mount root; other files keep theirs", async () => {
+	const { mount } = setup();
+	const rootWith = (ino: number): Fs => ({
+		getattr: (p) => {
+			if (p === "/") return { type: "dir", ino };
+			if (p === "/f") return { type: "file", size: 0, ino: ino + 1 };
+			throw new FsError("ENOENT");
+		},
+		readdir: () => [{ name: "f", type: "file" }],
+		open: () => ({ read: () => new Uint8Array(0) }),
+	});
+	const a = (await mount(rootWith(100))).c;
+	const b = (await mount(rootWith(200))).c;
+	assert.equal((await a.getattr(0)).qid.path, (await b.getattr(0)).qid.path);
+	assert.equal((await a.walk(0, ["f"])).qids[0]!.path, 101n);
+	assert.equal((await b.walk(0, ["f"])).qids[0]!.path, 201n);
+});
+
 test("an open file keeps working after it is renamed or removed (MemoryFs); a fid walked over in place closes its file", async () => {
 	const { mount } = setup();
 	const fs = new MemoryFs({ "f.txt": "abc" });
@@ -671,6 +689,7 @@ test("a directory the backend knows by several names: a fid that reached it unde
 	await assert.rejects(c.lopen(other, O_RDONLY), errno(116));
 	await c.lopen(used, O_RDONLY);
 	assert.equal(dec.decode(await c.read(used, 0, 100)), "guest\n");
+	await c.clunk(used);
 	// A rename to another spelling of the same name replaces nothing.
 	const inMoved = (await c.walk(0, ["moved", "secret"])).fid;
 	await c.renameat(0, "moved", 0, "MOVED");
@@ -720,6 +739,7 @@ test("fids moved out of a directory stay good when it is then removed or renamed
 		assert.equal((await c.getattr(f)).size, 5, how);
 		await c.lopen(f, O_RDONLY);
 		assert.equal(dec.decode(await c.read(f, 0, 10)), "data\n");
+		await c.clunk(f);
 		await c.mkdir(sub, "x");
 		assert.ok(statSync(joinPath(dir, "b", `sub-${how}`, "x")).isDirectory());
 	}
@@ -1167,6 +1187,63 @@ test("snapshot of an export: the session and its connection are saved when quiet
 	srv2.close();
 });
 
+test("inodes: \"path\": a snapshot restores onto a copy of the tree with the same inode numbers; the backend's inode numbers are not used", async () => {
+	const tmp = mkdtempSync(joinPath(tmpdir(), "kw9p-ino-"));
+	try {
+		const a = joinPath(tmp, "a"), b = joinPath(tmp, "b");
+		mkdirSync(joinPath(a, "sub"), { recursive: true });
+		writeFileSync(joinPath(a, "sub", "f.txt"), "one");
+		const g = new GuestVsock(4000);
+		const host1 = hostFor(g);
+		const srv1 = serve9p(host1);
+		const exp = srv1.add(nodeFs(a), { inodes: "path" });
+		assert.equal(exp.byPath, true);
+		await g.connect();
+		const c = new Client(g);
+		const root = await c.mount(exp.name);
+		const sub = await c.walk(0, ["sub"]);             // a current directory, say
+		const f = await c.open("sub/f.txt", O_RDWR);
+		const before = { root: root.path, sub: sub.qids[0]!.path, f: (await c.getattr(f)).qid.path };
+		const st = statSync(joinPath(a, "sub"), { bigint: true });
+		assert.notEqual(before.sub, BigInt.asUintN(64, (st.dev << 40n) ^ st.ino), "not the host's inode number");
+		await tick(5);
+		const saved = JSON.parse(JSON.stringify(srv1.saveExport(exp)));
+
+		// The tree comes back as a copy elsewhere: every inode number on the host is new.
+		cpSync(a, b, { recursive: true });
+		rmSync(a, { recursive: true });
+		const host2 = hostFor(g);
+		const srv2 = serve9p(host2);
+		await srv2.restoreExport(nodeFs(b), { inodes: "path" }, saved, host2.adopt(saved.conn));
+		assert.equal((await c.getattr(sub.fid)).qid.path, before.sub, "the directory keeps its inode number");
+		assert.equal((await c.getattr(0)).qid.path, before.root);
+		assert.equal((await c.getattr(f)).qid.path, before.f);
+		assert.equal(dec.decode(await c.read(f, 0, 10)), "one", "the open file reopened on the copy");
+		assert.equal(await c.write(f, 3, "+two"), 4);
+		assert.equal(readFileSync(joinPath(b, "sub", "f.txt"), "utf8"), "one+two");
+		const d = await c.open("sub");
+		const e = (await c.readdir(d, 0, 8192)).find((x) => x.name === "f.txt")!;
+		assert.equal(e.ino, before.f, "readdir gives the same numbers");
+		assert.equal(g.resets, 0);
+		srv1.close();
+		srv2.close();
+
+		// Without it, the same copy gives the guest's directory another inode number, which the guest's kernel answers with ESTALE.
+		const g3 = new GuestVsock(4000);
+		const srv3 = serve9p(hostFor(g3));
+		const exp3 = srv3.add(nodeFs(b));
+		assert.equal(exp3.byPath, false);
+		await g3.connect();
+		const c3 = new Client(g3);
+		await c3.mount(exp3.name);
+		const st3 = statSync(joinPath(b, "sub"), { bigint: true });
+		assert.equal((await c3.walk(0, ["sub"])).qids[0]!.path, BigInt.asUintN(64, (st3.dev << 40n) ^ st3.ino), "the host's inode number by default");
+		srv3.close();
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
 test("snapshot mount checks: each saved mount path given, read-only as saved; others are mounted as at boot", () => {
 	const saved = { next: 3, mounts: [{ path: "/a", readOnly: false, export: {} as never }, { path: "/b", readOnly: true, export: {} as never }] };
 	const tree = { "f.txt": "x" };
@@ -1174,5 +1251,83 @@ test("snapshot mount checks: each saved mount path given, read-only as saved; ot
 	assert.match(snapshotMountMismatch(saved, parseMounts({ "/a": tree }, true))!, /has a host file system at \/b, which this machine is not given/);
 	assert.match(snapshotMountMismatch(saved, parseMounts({ "/a": tree, "/b": tree }, true))!, /\/b is read-only in the snapshot/);
 	assert.match(snapshotMountMismatch(saved, parseMounts({ "/a": { fs: tree, readOnly: true }, "/b": { fs: tree, readOnly: true } }, true))!, /\/a is not read-only/);
+	const byPath = { next: 2, mounts: [{ path: "/a", readOnly: false, inodes: "path" as const, export: {} as never }] };
+	assert.equal(snapshotMountMismatch(byPath, parseMounts({ "/a": { fs: tree, inodes: "path" } }, true)), null);
+	assert.match(snapshotMountMismatch(byPath, parseMounts({ "/a": tree }, true))!, /\/a has inode numbers from its paths in the snapshot/);
+	assert.match(snapshotMountMismatch(saved, parseMounts({ "/a": { fs: tree, inodes: "path" }, "/b": { fs: tree, readOnly: true } }, true))!, /\/a has inode numbers from the file system in the snapshot/);
 	assert.equal(snapshotMountMismatch(undefined, []), null);
+});
+
+test("nodeFs: double-mount symlink swap refuses escape via stale fid on mount A (ESTALE)", async () => {
+	const tmp = mkdtempSync(joinPath(tmpdir(), "kw9p-dbl-"));
+	try {
+		const shared = joinPath(tmp, "shared");
+		const outside = joinPath(tmp, "outside");
+		mkdirSync(joinPath(shared, "dir"), { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		writeFileSync(joinPath(shared, "dir", "inside.txt"), "inside");
+		writeFileSync(joinPath(outside, "secret.txt"), "host-secret");
+
+		const v = new FakeVsock();
+		const srv = serve9p(v);
+		// Two independent nodeFs mounts of the same directory
+		const expA = srv.add(nodeFs(shared));
+		const expB = srv.add(nodeFs(shared));
+		const cA = new Client(v.open());
+		const cB = new Client(v.open());
+		await cA.mount(expA.name);
+		await cB.mount(expB.name);
+
+		// Walk to /dir/inside.txt and /dir on mount A
+		const fileFidA = (await cA.walk(0, ["dir", "inside.txt"])).fid;
+		const dirFidA = (await cA.walk(0, ["dir"])).fid;
+
+		// Swap /dir for a symlink to `outside` through mount B
+		const dirFidB = (await cB.walk(0, ["dir"])).fid;
+		await cB.unlinkat(dirFidB, "inside.txt");
+		await cB.unlinkat(0, "dir", 0x200);
+		await cB.symlink(0, "dir", outside);
+
+		// Mount A's stale fids must answer ESTALE (116) on every path op and never touch `outside`
+		await assert.rejects(cA.getattr(fileFidA), (e: P9ClientError) => e.errno === 116);
+		await assert.rejects(cA.lopen(fileFidA, 0), (e: P9ClientError) => e.errno === 116);
+		await assert.rejects(cA.readdir(dirFidA, 0, 4096), (e: P9ClientError) => e.errno === 116);
+		await assert.rejects(cA.walk(dirFidA, ["secret.txt"]), (e: P9ClientError) => e.errno === 116);
+		await assert.rejects(cA.lcreate(dirFidA, "pwn.txt", 2, 0o644), (e: P9ClientError) => e.errno === 116);
+		assert.equal(existsSync(joinPath(outside, "pwn.txt")), false);
+		srv.close();
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("Tattach reusing an open fid closes its previous handle", async () => {
+	let closed = 0;
+	const base = new MemoryFs({ "a.txt": "hello" });
+	const wrapped: Fs = {
+		getattr: (p) => base.getattr(p),
+		readdir: (p) => base.readdir(p),
+		async open(p, flags) {
+			const f = await base.open(p, flags);
+			return {
+				...f,
+				close() {
+					closed++;
+					return f.close?.();
+				},
+			};
+		},
+	};
+	const v = new FakeVsock();
+	const srv = serve9p(v);
+	const exp = srv.add(wrapped);
+	const c = new Client(v.open());
+	await c.mount(exp.name);
+	const fid = await c.open("a.txt", 0);
+	assert.equal(closed, 0);
+	// Re-attaching onto the same fid must close the previously open file handle
+	await c.attach(exp.name, fid);
+	await tick(10);
+	assert.equal(closed, 1, "previous open handle closed on Tattach overwrite");
+	srv.close();
 });

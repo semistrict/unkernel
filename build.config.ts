@@ -56,6 +56,8 @@ const WASM = process.env.UNKERNEL_BUNDLE || "vendor/build/bundle/unkernel.wasm";
 const GL_DIR = process.env.UNKERNEL_GL || "vendor/build/gl-wasm";
 const GL_FILES = ["virgl.mjs", "virgl.wasm"];
 const VK_WASM = process.env.UNKERNEL_VK || "vendor/build/vk/kwvk-naga.wasm";
+const SQLITE_WASM = "js/core/node-shim/sqlite3.wasm";
+const TLS_WASM = "js/core/node-shim/kw_tls.wasm";
 
 /**
  * Worker entries and the module that starts each one with
@@ -98,6 +100,8 @@ const WORKERS: WorkerSpec[] = [
 	{ name: "node", starter: "js/node/worker.ts", entry: "js/node/worker-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"], nested: ["cpu"] },
 	{ name: "wasi", starter: "js/node/wasi.ts", entry: "js/node/wasi-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
 	{ name: "webwasi", starter: "js/web/wasi.ts", entry: "js/web/web-wasi-entry.ts", platform: "browser", wrap: (s: string) => `inlineWasiUrl(${s})`, entries: ["web.mjs"] },
+	{ name: "js", starter: "js/node/js.ts", entry: "js/node/js-entry.ts", platform: "node", wrap: nodeWorkerUrl, entries: ["node.mjs", "cli.mjs"] },
+	{ name: "webjs", starter: "js/web/js.ts", entry: "js/web/web-js-entry.ts", platform: "browser", wrap: (s: string) => `inlineJsUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "webcpu", starter: "js/web/cpu.ts", entry: "js/web/web-cpu-entry.ts", platform: "browser", wrap: (s: string) => `inlineCpuUrl(${s})`, entries: ["web.mjs"] },
 	{ name: "web", starter: "js/web/worker.ts", entry: "js/web/web-worker-entry.ts", platform: "browser", wrap: (s: string) => `inlineWorkerUrl(${s})`, entries: ["web.mjs"], nested: ["webcpu"] },
 ];
@@ -109,7 +113,7 @@ const WORKER_MARK = "/*unkernel-worker:";
 const workerMark = (name: string) => `${WORKER_MARK}${name}*/`;
 
 // rolldown comes with obuild (not a direct dependency): resolve it from there.
-type RolldownChunk = { type: string; fileName: string; code?: string; imports?: string[]; dynamicImports?: string[] };
+type RolldownChunk = { type: string; fileName: string; code?: string; imports?: string[]; dynamicImports?: string[]; moduleIds: string[] };
 type Rolldown = (opts: Record<string, unknown>) => Promise<{
 	generate(o: Record<string, unknown>): Promise<{ output: RolldownChunk[] }>;
 	close(): Promise<void>;
@@ -186,6 +190,12 @@ async function bundleWorker(pkgDir: string, w: WorkerSpec, codes: Map<string, st
 	const chunk = output[0]!;
 	if (output.length !== 1 || chunk.type !== "chunk" || chunk.code === undefined)
 		throw new Error(`${entry}: expected one chunk, got ${output.map((o) => o.fileName).join(", ")}`);
+	if (w.name === "node" || w.name === "web") {
+		const ownerModules = new Set(["create-kernel.ts", "worker-host.ts", "gl.ts", "vk.ts", "va.ts"]
+			.map((f) => path.join(pkgDir, "js", "core", f)));
+		const carried = chunk.moduleIds.filter((id) => ownerModules.has(path.normalize(id)));
+		if (carried.length) throw new Error(`${entry}: the kernel worker contains owner modules: ${carried.map((id) => path.relative(pkgDir, id)).join(", ")}`);
+	}
 	const bad = [...chunk.imports ?? [], ...chunk.dynamicImports ?? []].filter((i) => !node || (!i.startsWith("node:") && !builtinModules.includes(i)));
 	if (bad.length) throw new Error(`${entry}: the worker bundle imports ${bad.join(", ")}; it may import ${node ? "only Node built-ins" : "nothing"}`);
 	if (chunk.code.includes("import.meta")) throw new Error(`${entry}: the worker bundle uses import.meta, which means nothing when it runs from a string`);
@@ -238,6 +248,8 @@ export default defineBuildConfig({
 			for (const f of GL_FILES) await copyFile(path.resolve(ctx.pkgDir, GL_DIR, f), path.join(dist, f));
 			if ((await stat(path.resolve(ctx.pkgDir, VK_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, VK_WASM), path.join(dist, "kwvk-naga.wasm"));
 			else console.warn(`unkernel: ${VK_WASM} is missing (vk/naga): dist/ has no Vulkan translator, createKernel({ vk }) fails at the guest's first Vulkan instance`);
+			if ((await stat(path.resolve(ctx.pkgDir, SQLITE_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, SQLITE_WASM), path.join(dist, "sqlite3.wasm"));
+			if ((await stat(path.resolve(ctx.pkgDir, TLS_WASM)).catch(() => null))?.isFile()) await copyFile(path.resolve(ctx.pkgDir, TLS_WASM), path.join(dist, "kw_tls.wasm"));
 			// The files an entry loads (itself and its chunks) and its bare imports.
 			const reach = async (entry: string) => {
 				const files = new Map<string, string>(), bare: Array<[string, string]> = [];

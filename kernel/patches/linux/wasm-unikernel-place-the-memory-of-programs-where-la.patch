@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ramon Nogueira <ramon@echophase.com>
+Date: Sat, 26 Dec 2026 22:26:52 +0200
+Subject: [PATCH] wasm: unikernel: place the memory of programs where large
+ folios fit
+
+musl's malloc() has a mapping of its own for each larger block. Side by side,
+as mappings are placed from the top down, they are not aligned, and a fault
+gets the largest folio that fits: new ones of 128 KiB took five faults each.
+---
+ arch/wasm/include/asm/pgtable.h |  5 +++--
+ arch/wasm/kernel/uk_mmu.c       | 32 ++++++++++++++++++++++++++++++--
+ 2 files changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -535,9 +535,10 @@ unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders);
+ #define arch_reuses_folios uk_mm_in_window
+ pte_t uk_ptep_clear_flush_for_copy(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
+ #define ptep_clear_flush_for_copy uk_ptep_clear_flush_for_copy
+-#define UK_MMU_BRK_STEP		SZ_1M
++#define UK_MMU_LARGEST_FOLIO	SZ_1M	/* which still fits into most mappings */
++#define HAVE_ARCH_UNMAPPED_AREA_TOPDOWN
+ #define arch_brk_align(mm, brk)	\
+-	(uk_mm_in_window(mm) ? ALIGN(brk, UK_MMU_BRK_STEP) : PAGE_ALIGN(brk))
++	(uk_mm_in_window(mm) ? ALIGN(brk, UK_MMU_LARGEST_FOLIO) : PAGE_ALIGN(brk))
+ 
+ /* In a section of the lazy MMU mode, the host is told of new entries side by side at once. */
+ void uk_mmu_end_batch(void);
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -35,6 +35,7 @@
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+ #include <linux/random.h>
++#include <linux/sched/mm.h>
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
+ #include <linux/smp.h>
+@@ -47,6 +48,7 @@
+ #include <asm/wasm.h>
+ 
+ #define UK_MMU_AUXV_PAIRS	13
++#define UK_MMU_SMALLEST_ORDER	2	/* of a large folio of anonymous memory */
+ 
+ /* A change to the host's copy of a program's page tables. */
+ struct uk_mmu_change {
+@@ -227,15 +229,41 @@ unsigned long uk_anon_orders(struct vm_area_struct *vma, unsigned long orders)
+ }
+ 
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+-/* From four pages, the smallest folio, to 1 MiB, which still fits into most mappings. */
+ static int __init uk_mmu_init_orders(void)
+ {
+-	huge_anon_orders_always |= GENMASK(get_order(SZ_1M), 2);
++	huge_anon_orders_always |= GENMASK(get_order(UK_MMU_LARGEST_FOLIO), UK_MMU_SMALLEST_ORDER);
+ 	return 0;
+ }
+ late_initcall(uk_mmu_init_orders);
+ #endif
+ 
++/*
++ * Folios are aligned in a program's addresses too. So a mapping with room for
++ * one begins where the largest does that fits into it: malloc() has one for
++ * each of its larger blocks.
++ */
++unsigned long arch_get_unmapped_area_topdown(struct file *file, unsigned long addr,
++					     unsigned long len, unsigned long pgoff,
++					     unsigned long flags, vm_flags_t vm_flags)
++{
++	if (!file && !addr && !(flags & MAP_FIXED) && uk_mm_in_window(current->mm) &&
++	    len >= PAGE_SIZE << UK_MMU_SMALLEST_ORDER && len < UK_MMU_TASK_SIZE) {
++		struct vm_unmapped_area_info info = {
++			.flags = VM_UNMAPPED_AREA_TOPDOWN,
++			.length = len,
++			.low_limit = PAGE_SIZE,
++			.high_limit = current->mm->mmap_base,
++			.align_mask = min(rounddown_pow_of_two(len), UK_MMU_LARGEST_FOLIO) - PAGE_SIZE,
++		};
++		unsigned long found = vm_unmapped_area(&info);
++
++		if (!offset_in_page(found))
++			return found;
++	}
++	return generic_get_unmapped_area_topdown(file, addr, len, pgoff, flags,
++						 legacy_to_vma_flags(vm_flags));
++}
++
+ /*
+  * Linux allows the running program an access, and so does the host's copy
+  * then. On its own CPU, which has @prog's table: @pfn is what that says now.

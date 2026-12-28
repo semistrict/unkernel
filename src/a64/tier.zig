@@ -85,24 +85,26 @@ pub const Blocks = struct {
             // the block's own start: those end it, so a loop re-enters it
             // without a lookup (see `run`).
             if (end and n + 1 < max_block) {
-                if (ops.sideExit(d.op.h)) |hx| {
-                    if (d.op.imm != pc) {
-                        d.op.h = hx;
+                if (ops.sideExit(d.h())) |hx| {
+                    if (d.imm != pc) {
+                        d.lo = (d.lo & ~@as(u64, 0xff)) | @intFromEnum(hx);
                         end = false;
                     }
-                } else if (d.op.h == .b or d.op.h == .bl) {
-                    const t = d.op.imm;
+                } else if (d.h() == .b or d.h() == .bl) {
+                    const t = d.imm;
                     if (t & ~page_mask == vpage and t != pc) {
-                        if (d.op.h == .bl) {
+                        if (d.h() == .bl) {
                             const link = (next -% vpage); // 4..4096: may be the next page
-                            d.op = .{ .h = .bl_f, .d = @truncate(link), .e = @truncate(link >> 8), .imm = t };
-                        } else d.op = .{ .h = .b_f, .imm = t };
+                            d.lo = ops.opLo(.bl_f, 0, 0, 0, @truncate(link), @truncate(link >> 8), 0, 0);
+                        } else d.lo = @intFromEnum(ops.H.b_f);
                         cur = t;
                         end = false;
                     }
                 }
             }
-            o[n] = d.op;
+            // Two 8-byte stores (assigning an Op stores it byte by byte).
+            const slot: *[2]u64 = @ptrCast(&o[n]);
+            slot.* = .{ d.lo, d.imm };
             n += 1;
             if (end or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
         }
@@ -177,8 +179,14 @@ inline fn epochNow() u64 {
     return @as(*const volatile u64, &code_epoch.v).*;
 }
 
+/// Static linear-memory address of `code_epoch.v`, constant for the lifetime
+/// of a kernel instance (used by compiled SMP `poll()` outside unit tests).
+pub inline fn epochAddr() u64 {
+    return @intFromPtr(&code_epoch.v);
+}
+
 /// Called by kw_cpu_init and kw_host_reset: this CPU has seen every change
-/// so far; compiled code finds the epoch through a64.epoch_ptr.
+/// so far; unit tests redirect `a64.epoch_ptr` to a fake epoch.
 pub fn epochInit(cpu: *Cpu) void {
     if (!multi_cpu) return;
     cpu.priv.a64.seen_epoch = epochNow();
@@ -258,7 +266,8 @@ pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
 /// kw_run: blocks run compiled (`-Dkwemu-jit`, once hot: jit.C.ready) or
 /// through `runOps`. Compiled code returns "done" (pc set; a side exit
 /// refunds the rest of its block here, a region's own side exits did it
-/// themselves) or hands op k of `lastBlock` back: `runOps` then finishes
+/// themselves; after an SVC, jc.code_syscall: return KW_EV_SYSCALL) or
+/// hands op k of `lastBlock` back: `runOps` then finishes
 /// that pass from op k of the same decode, with slot 32 set back to 0 first
 /// (compiled code stores pc there at its exit, and the ops read the slot as
 /// XZR). A compiled block's further self-loop passes enter its code again,
@@ -273,12 +282,17 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         cpu.icount +%= start - left;
     }
     _ = epochCheck(cpu); // an exception return: a context synchronisation
+    regs.pc = c.untag(regs.pc); // which ignores the top byte as a branch does
     const irq = cpu.irq_pending;
     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, 0);
     const x: [*]u64 = @ptrCast(&regs.x);
+    if (jc.enabled) cpu.priv.jit.run_regs = @intFromPtr(regs);
+    defer if (jc.enabled) {
+        cpu.priv.jit.run_regs = 0;
+    };
     const h = &cpu.priv.hart;
     const s: c.St = .{ .r = regs, .h = h, .m = cpu };
-    const arena = cpu.opArena(Op);
+    var arena = cpu.opArena(Op);
     // JIT: pool entry of the region entered last, and whether its code left
     // through an exit (not a hand-back) towards the block looked up next.
     var xs: u32 = 0;
@@ -328,7 +342,8 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         }
         kwemu.count(cpu, "blocks", 1);
         kwemu.count(cpu, "block_insns", b.ninsn);
-        left -= b.ninsn;
+        const charged = b.ninsn;
+        left -= charged;
         var blk = b;
         var first: [*]const Op = arena + cpu.opIndex(blk.op);
         var o = first;
@@ -338,29 +353,55 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         if (jc.enabled) {
             const go = jit.C.ready(cpu, blk);
             if (go == .again) {
-                // It compiled, and a flush came during the compile: blk may
-                // be gone. Nothing of it ran; take it back and look it up
-                // again (jitcore.zig, windowClose).
-                left += blk.ninsn;
+                // It compiled, and a flush came during the compile, or the
+                // caches grew instead (the block table and the op arena
+                // moved): blk may be gone. Nothing of it ran; take it back
+                // and look it up again (jitcore.zig, windowClose and
+                // `compile`).
+                left += charged;
+                arena = cpu.opArena(Op);
                 continue;
             }
             if (go == .compiled) {
-                const jl = @min(left, jc.max_jl);
-                const ret = jc.enter(cpu, blk, x, jl);
-                // The module that returned (with chaining, maybe not blk's).
-                xs = jc.lastSlot(cpu);
-                left = left - jl + (ret >> 8);
-                // A region charges every further member in full before it
-                // runs (like blk above); `code` refers to the last one.
-                blk = jc.lastBlock(cpu);
+                var entered = blk;
+                var jl: u64 = undefined;
+                var ret: u64 = undefined;
+                while (true) {
+                    jl = @min(left, jc.max_jl);
+                    ret = jc.enter(cpu, entered, x, jl);
+                    // The module that returned (with chaining, maybe not blk's).
+                    xs = jc.lastSlot(cpu);
+                    left = left - jl + (ret >> 8);
+                    // A region charges every further member in full before it
+                    // runs (like blk above); `code` refers to the last one.
+                    blk = jc.lastBlock(cpu);
+                    // A page-window probe of blk's self-loop (its own module)
+                    // missed and filled the TLB before the pass ran
+                    // (jc.code_retry): enter it again at once, charged as
+                    // above; no interrupt or epoch check, as nothing ran.
+                    if (ret & 0xff != jc.code_retry) break;
+                    if (kwemu.stats_on) jit.C.countNext(cpu, jitStats(cpu, entered, blk, jl -% (ret >> 8), jc.code_retry), blk, blk, xs);
+                    left -= blk.ninsn;
+                    entered = blk;
+                }
                 first = arena + cpu.opIndex(blk.op);
                 const code: u32 = @intCast(ret & 0xff);
                 if (kwemu.stats_on) {
-                    xk = jitStats(cpu, b, blk, jl -% (ret >> 8), code);
+                    xk = jitStats(cpu, entered, blk, jl -% (ret >> 8), code);
                     xb = blk;
                 }
                 if (code >= jc.code_done) {
-                    if (code >= jc.code_side) left += blk.ninsn - (code - jc.code_side + 1);
+                    if (code >= jc.code_syscall) {
+                        if (code < jc.code_side) {
+                            // SVC, the block's last instruction, retired
+                            // in compiled code (charged with the block; pc
+                            // past it): what trapEvent does for it.
+                            h.trap = .syscall;
+                            cpu.priv.smc = 0;
+                            return event(cpu, .syscall, 0, 0, 0);
+                        }
+                        left += blk.ninsn - (code - jc.code_side + 1);
+                    }
                     left_region = true;
                     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
                     _ = epochCheck(cpu);
@@ -368,6 +409,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 }
                 // Handed back before op `code`: the ops finish the pass.
                 jc.handedBack(cpu);
+                // A failed FP check is no page-window hand-back, and the
+                // reverse (both may hand op 0 back).
+                const fp_fail = jc.fpHandBack(cpu, xs);
+                jc.ivHandBack(cpu, xs, blk, code, fp_fail);
                 o = first + code;
                 cap = 0;
                 if (kwemu.stats_on) {
@@ -378,6 +423,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 }
             } else if (blk.jx.st != jc.never) {
                 cap = @min(left, blk.jx.st);
+                // A self-loop's passes per entry, for page windows (SIMD);
+                // a block that is none pays one compare (jc.ivEnter).
+                if (jc.simd_ok) jc.ivEnter(blk, jit.selfLoop, first);
                 if (kwemu.stats_on) axReason(cpu, Ax.countdown);
             }
         }
@@ -386,7 +434,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const r = opexec.runOps(o, x, cpu, blk.end_pc, blk.pc, blk.ninsn, cap);
         const passes = cap - r.left;
         left -= passes;
-        if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
+        if (jc.enabled and passes != 0) {
+            if (jc.simd_ok and blk.jx.st != jc.never and blk.jx.st < jc.compiled and blk.jx.hits != jc.iv_not_loop) jc.ivCount(blk, 0, passes);
+            jc.loopDone(blk, passes);
+        }
         if (kwemu.stats_on and jc.enabled) countdownHist(cpu, blk, passes);
         if (r.next == .done or r.next == .side) {
             if (r.next == .side) {
@@ -603,7 +654,7 @@ pub fn fpForm(raw: u32) usize {
 pub fn axReset(cpu: *Cpu) void {
     if (!kwemu.stats_on) return;
     ar(cpu, Ar.nursery_resets, 1);
-    for (&cpu.priv.blocks) |*b| {
+    for (cpu.blocks()) |*b| {
         if (b.pc == std.math.maxInt(u64) or b.op == kwemu.op_gone) continue;
         const n = @as(u64, b.n) + (@as(u64, b.ninsn) + 3) / 4;
         if (b.op < cpu.priv.nursery) {
