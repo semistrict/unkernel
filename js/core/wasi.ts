@@ -99,6 +99,8 @@ function realtimeNs(): bigint {
 }
 
 
+const onCloudflare = typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
+
 /**
  * Browsers raise a nested setTimeout() below 4 ms to 4 ms (about 5 ms between
  * wakes, measured in Chrome and Safari workers, 2026-11-24), and an idle
@@ -113,7 +115,7 @@ const SHORT_WAIT_MS = 4;
 
 function shortWait(done: () => void, ms: number): void {
 	if (shortWaitWord === undefined) {
-		if (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") {
+		if (onCloudflare) {
 			shortWaitWord = null;
 		} else {
 			try {
@@ -137,13 +139,26 @@ let yieldChannel: MessageChannel | undefined;
 /** Waiting yields, oldest first: one message, so one task, each (as with a channel per yield). */
 const yieldWaiters: (() => void)[] = [];
 
+/**
+ * Cloudflare Workers stop the clock while JavaScript runs, and then the guest has no ticks. It catches up now and then,
+ * but only a timer is sure to move it: to when the timer was due, and if that has passed already nobody waits for it.
+ * Half a tick is less than the guest mostly runs from one yield to the next. Where the clock has moved by itself, as it
+ * does in workerd alone, there is nothing to make up for.
+ */
+const STOPPED_CLOCK_MS = 5;
+let clockAfterYield = -1;
+
+function yieldToCloudflare(): Promise<void> {
+	return new Promise((r) => setTimeout(() => {
+		clockAfterYield = performance.now();
+		r();
+	}, performance.now() === clockAfterYield ? STOPPED_CLOCK_MS : 0));
+}
+
 export function yieldToEventLoop(): Promise<void> {
+	if (onCloudflare) return yieldToCloudflare();
 	const setImm = (globalThis as { setImmediate?: (cb: () => void) => void }).setImmediate;
 	if (typeof setImm === "function") return new Promise((r) => setImm(r));
-	// Cloudflare Workers forbids reusing a module-global MessageChannel across DO/request I/O contexts.
-	if (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") {
-		return new Promise((r) => setTimeout(r, 0));
-	}
 	if (!yieldChannel) {
 		const ch = new MessageChannel();
 		const port1 = ch.port1 as RefPort;
@@ -521,6 +536,9 @@ export class WasiHost {
 				let wait = Infinity;
 				for (const s of subs)
 					if (s.tag === EVENTTYPE_CLOCK) wait = Math.min(wait, Number(s.deadline! - w.clockNs(s.clock!)) / 1e6);
+				// It drops the part after the point, and a timer of 0 ms does not move its clock: this would ask again and
+				// again, until the clock catches up.
+				if (onCloudflare) wait = Math.ceil(wait);
 				return new Promise<number>((resolve, reject) => {
 					let timer: ReturnType<typeof setTimeout> | null = null;
 					let settled = false;

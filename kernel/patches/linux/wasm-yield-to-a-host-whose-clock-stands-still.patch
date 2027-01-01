@@ -1,0 +1,64 @@
+Subject: [PATCH] wasm: yield to a host whose clock stands still
+
+The kernel lets the host run once 20 ms have passed, and takes a tick when it
+is due, both by the host's clock. Cloudflare Workers stop that clock while
+JavaScript runs, against timing attacks: it moves when the event loop gets to
+a timer. A program that computes, or works on files that the host reads and
+writes at once, then kept the CPU until the host killed the guest: no tick, no
+other task, no console and no answer to anybody. A checkout by git took all of
+the five minutes of CPU time that there are.
+
+Let the host run as well after a number of polls for which the clock read the
+same. A clock that runs is hardly ever that coarse.
+---
+ arch/wasm/kernel/irq.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -227,8 +227,28 @@ static DEFINE_PER_CPU(u64, kw_last_yield_ns_pcpu);
+ static u64 kw_last_yield_ns;
+ #endif
+ 
++/*
++ * Polls of a clock that reads the same, until the host gets to run anyway. Some
++ * hosts stop the clock while their code runs: on Cloudflare Workers it moves
++ * when the event loop gets to a timer, and KW_YIELD_NS would never pass, nor a
++ * tick come. A poll stands for 4096 rounds of a program's loops, or
++ * KW_RESCHED_POLL calls of cond_resched(), which take a millisecond or three:
++ * with this many the host gets to run about as often as by KW_YIELD_NS.
++ */
++#define KW_STILL_POLLS		8
++
++static DEFINE_PER_CPU(u64, kw_polled_ns);
++static DEFINE_PER_CPU(unsigned int, kw_still_polls);
++
++/* Is it time to let the host run? For each poll, with the clock it read. */
+ bool kw_yield_due(u64 now)
+ {
++	if (now != raw_cpu_read(kw_polled_ns)) {
++		raw_cpu_write(kw_polled_ns, now);
++		raw_cpu_write(kw_still_polls, 0);
++	} else if (raw_cpu_inc_return(kw_still_polls) >= KW_STILL_POLLS) {
++		return true;
++	}
+ 	return now - kw_last_yield_ns >= KW_YIELD_NS;
+ }
+ 
+@@ -241,6 +261,7 @@ u64 kw_yield_now(void)
+ 	__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
+ 	now = wasm_cpu_clock_get_monotonic();
+ 	kw_last_yield_ns = now;
++	raw_cpu_write(kw_still_polls, 0);
+ 	return now;
+ }
+ 
+@@ -281,7 +302,7 @@ static noinline void kw_resched_take_irqs(void)
+ 
+ /*
+  * __cond_resched(), before it looks at need_resched: take what is pending,
+- * as an interrupt arriving here, and yield to the host at most every
++ * as an interrupt arriving here, and yield to the host about every
+  * KW_YIELD_NS (on UP and on CPU 0 of SMP). A loop that stays in the kernel
+  * would otherwise never see the tick that sets need_resched, so that its
+  * cond_resched() never let another task run; and without shared memory
