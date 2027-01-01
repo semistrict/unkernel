@@ -133,3 +133,4 @@ workqueue-a-worker-can-be-moved-before-it-has-first-.patch
 wasm-unikernel-every-program-from-a-file-has-an-addr.patch
 kwtcp-the-CPU-of-a-server-that-is-one-thread-waits-.patch
 wasm-unikernel-verify-user-ownership-in-MAP_FIXED-and.patch
+wasm-yield-to-a-host-whose-clock-stands-still.patch
