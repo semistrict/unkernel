@@ -373,7 +373,7 @@ diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
 +++ b/arch/wasm/kernel/uk_exec.c
 @@ -45,6 +45,8 @@
  
- #define UK_LOAD_CHUNK	SZ_256K
+ #define UK_LOAD_CHUNK	SZ_32K	/* found in fragmented memory too, unlike larger ones */
  
 +static atomic64_t uk_image_next_id = ATOMIC64_INIT(0);
 +

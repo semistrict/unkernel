@@ -518,7 +518,7 @@ new file mode 100644
 +/* Below the arguments. Wasm keeps return addresses and most locals elsewhere. */
 +#define UK_STACK_SIZE	SZ_1M
 +
-+#define UK_LOAD_CHUNK	SZ_256K
++#define UK_LOAD_CHUNK	SZ_32K	/* found in fragmented memory too, unlike larger ones */
 +
 +/* Magic, version, a custom section, its size (LEB128, any length), its name. */
 +static bool uk_is_program(const char *buf)
