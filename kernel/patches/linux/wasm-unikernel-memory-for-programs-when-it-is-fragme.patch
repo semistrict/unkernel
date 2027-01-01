@@ -29,7 +29,7 @@ diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
  #define UK_STACK_SIZE	SZ_1M
 +#define UK_STACK_MIN	SZ_512K
  
- #define UK_LOAD_CHUNK	SZ_256K
+ #define UK_LOAD_CHUNK	SZ_32K	/* found in fragmented memory too, unlike larger ones */
  
 @@ -173,8 +178,9 @@ static struct uk_program *uk_load_program(struct linux_binprm *bprm)
  	data = uk_space_alloc(&prog->space, max_t(size_t, info.mem_size, 1));
