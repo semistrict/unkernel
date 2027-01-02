@@ -2,7 +2,7 @@
 // Copyright (C) 2026 unkernel contributors
 //
 // Load-time SFI verifier for untrusted software-MMU Wasm64 guest binaries
-// (`rekernel.mmu` ABI v2, emitted by `rekernel/src/wasm_mmu.zig`), which are
+// (`rekernel.mmu` ABI v3, emitted by `rekernel/src/wasm_mmu.zig`), which are
 // linked for the one address that they have in an address space of their own.
 //
 // Enforces before `WebAssembly.compile()` that NO execution path can:
@@ -11,7 +11,7 @@
 //      single-page bounds (no cross-page OOB, no >= 4 GiB, no 64-bit wrap,
 //      no CoW write-to-RO bypass, no stale cached PB across kernel/fault/call).
 //   2. Tamper with `env.pt` (memory 1), `env.kw_uk_tls`, or `$g_mmu_epoch`, or
-//      measure or grow linear memory / define extra memories / run active data or `start`.
+//      measure or grow linear memory 0 / grow `env.pt` / define extra memories / run active data or `start`.
 //   3. Escape indirect call isolation (`call_indirect`): table 0 is private,
 //      bounded, never imported/exported, and can ONLY ever hold defined
 //      (verified) module functions — never imported kernel/host functions.
@@ -19,13 +19,19 @@
 //
 // Universal: no node: imports, no DOM.
 
-export const MMU_VERIFY_ABI_VERSION = 2;
+export const MMU_VERIFY_ABI_VERSION = 3;
 const MMU_SECTION_NAME = "rekernel.mmu";
 const DYLINK_SECTION_NAME = "dylink.0";
 const DYLINK_MEM_INFO = 1;
-/** Of `env.pt`, the page table of an address space: 4 MiB pt_read + 4 MiB pt_write. */
-export const PT_PAGES = 128;
-const PT_WRITE_OFFSET = 4 * 1024 * 1024;
+/**
+ * `env.pt`, the page table of an address space, has an entry of 8 bytes for each page: the PFN to read it, and the one
+ * to write to it. It has at least this many pages of 64 KiB, and grows with what the program maps (`programs.ts`).
+ * Entry 0 is always empty: a program that looks up what may be behind the table's end takes that instead.
+ */
+export const PT_MIN_PAGES = 1;
+export const PT_MAX_PAGES = 128;
+export const PT_ENTRY_SHIFT = 3;
+export const PT_WRITE_OFFSET = 4;
 const PAGE_SIZE = 4096;
 const PAGE_MASK = 0xfff;
 const MAX_TABLE_SIZE = 1 << 20; // 1M slots max
@@ -750,8 +756,8 @@ function isFaultWrapperBody(body: Uint8Array, ft: FuncType, fFault: number, gMmu
  * Check if a defined function body is a pure single-page translation helper (`f_xlate_r` / `f_xlate_w`):
  *   (param i64) (result i64)
  *   locals: 1 x i32 (loc 1)
- *   local.get 0; i32.wrap_i64; i32.const 12; i32.shr_u; i32.const 2; i32.shl;
- *   i32.load mem=1 offset=(0 | 0x400000); local.tee 1; i32.eqz;
+ *   local.get 0; i32.wrap_i64; i32.const 12; i32.shr_u; i32.const 3; i32.shl;
+ *   i32.load mem=1 offset=(0 | 4); local.tee 1; i32.eqz;
  *   local.get 0; i64.const 32; i64.shr_u; i32.wrap_i64; i32.or;
  *   if void; local.get 0; i32.const (0|1); call <faultWrapper|fFault>; local.set 1; end;
  *   local.get 1; i64.extend_i32_u; i64.const 12; i64.shl;
@@ -770,7 +776,7 @@ function detectXlateHelperBody(body: Uint8Array, ft: FuncType, faultWrappers: Se
 		if (r.byte() !== 0xa7) return undefined; // i32.wrap_i64
 		if (r.byte() !== 0x41 || r.sleb32() !== 12) return undefined; // i32.const 12
 		if (r.byte() !== 0x76) return undefined; // i32.shr_u
-		if (r.byte() !== 0x41 || r.sleb32() !== 2) return undefined; // i32.const 2
+		if (r.byte() !== 0x41 || r.sleb32() !== PT_ENTRY_SHIFT) return undefined; // i32.const 3
 		if (r.byte() !== 0x74) return undefined; // i32.shl
 		if (r.byte() !== 0x28) return undefined; // i32.load
 		const ma = readMemArg(r);
@@ -966,8 +972,8 @@ function scanFunction(fi: number, body: Uint8Array, ctx: ModuleCtx): FunctionSca
 			case 0x25: case 0x26: // table.get, table.set
 				check(r.uleb32(), ctx.nTables, "table index");
 				break;
-			case 0x3f: // memory.size: of the machine's, which are not the program's
-				refuse("forbidden memory.size in MMU guest");
+			case 0x3f: // memory.size: not of the machine's, but of the page table
+				if (r.uleb32() !== 1) refuse("forbidden memory.size in MMU guest");
 				break;
 			case 0x40:
 				refuse("forbidden memory.grow in MMU guest");
@@ -1882,6 +1888,10 @@ function verifyFunction(fi: number, body: Uint8Array, catches: boolean, ctx: Mod
 				const cond = pop();
 				const v2 = pop(); // chosen when cond == 0
 				const v1 = pop(); // chosen when cond != 0
+				if (v1.k === "vpn_off" && v2.k === "const" && v2.v === 0n) {
+					push(v1); // The entry of `va`, or if that is behind the table's end, the one that is always empty.
+					break;
+				}
 				// Recognize emitGroupInit: select(0i64, pa | pa_const_off | pfn_shl, bad_cond)
 				const candInfo: { vaId: number; write: boolean; nonZero: boolean; fixedOff: number | null } | undefined =
 					(v2.k === "pa" && v2.faultEpoch === faultEpoch)
@@ -2049,6 +2059,10 @@ function verifyFunction(fi: number, body: Uint8Array, catches: boolean, ctx: Mod
 				r.uleb32();
 				popN(2);
 				break;
+			case 0x3f: // memory.size
+				r.uleb32();
+				push(UNK);
+				break;
 			case 0x41: // i32.const
 				push(makeConst(r.sleb32()));
 				break;
@@ -2194,7 +2208,7 @@ function verifyFunction(fi: number, body: Uint8Array, catches: boolean, ctx: Mod
 			case 0x74: { // i32.shl
 				const b = pop();
 				const a = pop();
-				if (a.k === "vpn_shift" && b.k === "const" && b.v === 2n) {
+				if (a.k === "vpn_shift" && b.k === "const" && b.v === BigInt(PT_ENTRY_SHIFT)) {
 					push({ k: "vpn_off", vaId: a.vaId });
 				} else {
 					push(UNK);
@@ -2718,8 +2732,8 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 								throw new MmuVerifyError(`memory 0 must be env.memory (shared mem64), got ${field} flags=0x${lflags.toString(16)}`);
 							}
 						} else if (nImpMemories === 1) {
-							if (field !== "pt" || lflags !== 0x03 || min !== BigInt(PT_PAGES) || max !== BigInt(PT_PAGES)) {
-								throw new MmuVerifyError(`memory 1 must be env.pt (shared 128-page mem32), got ${field} flags=0x${lflags.toString(16)} ${min}..${max}`);
+							if (field !== "pt" || lflags !== 0x03 || min !== BigInt(PT_MIN_PAGES) || max !== BigInt(PT_MAX_PAGES)) {
+								throw new MmuVerifyError(`memory 1 must be env.pt (shared mem32 of ${PT_MIN_PAGES}..${PT_MAX_PAGES} pages), got ${field} flags=0x${lflags.toString(16)} ${min}..${max}`);
 							}
 						} else {
 							throw new MmuVerifyError(`too many memory imports (${mod}.${field})`);
@@ -2837,7 +2851,7 @@ export function verifyMmuModule(bytes: Uint8Array): MmuVerifyResult {
 	}
 
 	if (memSize < 0) throw new MmuVerifyError("missing dylink.0 custom section");
-	if (mmuVersion !== MMU_VERIFY_ABI_VERSION) throw new MmuVerifyError("missing rekernel.mmu v2 custom section");
+	if (mmuVersion !== MMU_VERIFY_ABI_VERSION) throw new MmuVerifyError(`missing rekernel.mmu v${MMU_VERIFY_ABI_VERSION} custom section`);
 	if (nImpMemories !== 2) throw new MmuVerifyError(`expected exactly 2 imported memories (env.memory, env.pt), got ${nImpMemories}`);
 	if (fFault < 0) throw new MmuVerifyError("missing required env.kw_uk_mmu_fault import");
 	if (nDefGlobals < 1 || !lastDefGlobalIsZeroMutI64) {

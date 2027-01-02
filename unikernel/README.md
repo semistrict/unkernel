@@ -125,6 +125,10 @@ program otherwise. `crt/crt0_program.c` is where programs start, and
 
 - They are processes, with threads, signals, `posix_spawn()`, `execve()`,
   `mprotect()`, and mappings of files, shared and private.
+- The table of a process (`js/core/page-table.ts`) is memory of the host: 64 KiB
+  for each 32 MiB of addresses up to the highest in use. So the heap, the stack
+  and then the mappings follow the program's data, with 16 MiB for `brk()`, and
+  a mapping at a high address of the program's choice costs up to 8 MiB.
 - `fork()` is copy-on-write, and works in any thread and in the child of a
   `vfork_call()`. A Wasm stack cannot be copied, nor returned to twice, so the
   toolchain gives the functions that `fork()` may be behind a second version:

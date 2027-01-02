@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { MmuVerifyError, PROGRAM_EXPORTS, verifyMmuModule } from "../js/core/mmu-verify.ts";
+import { PageTable } from "../js/core/page-table.ts";
 import { ProgramHost } from "../js/core/programs.ts";
 import {
 	G_EPOCH,
@@ -49,7 +50,7 @@ function assertAccepted(bytes: Uint8Array<ArrayBuffer>): void {
 function loadConstant(address: number[], pageOff: number, tee: number[] = []): number[] {
 	return [
 		...address, ...tee,
-		0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+		0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 		0x04, 0x40, 0x05,
 		0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, pageOff), 0x1a,
 		0x0b,
@@ -78,7 +79,7 @@ describe("MMU load-time verifier: valid instrumented patterns", () => {
 
 				// 2. Wrap-safe base + offset (`va = base + 16`, check `(base | va) >> 32`)
 				0x20, 0, 0x22, 8, 0x42, 16, 0x7c, 0x21, 5,
-				0x20, 5, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 5, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x20, 5, 0x20, 8, 0x84, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x20, 2, 0x41, ...sleb(0xfff), 0x71, 0x22, 3, 0x41, 3, 0x6a, 0x41, 12, 0x76, 0x72,
 				0x04, 0x40, 0x05,
@@ -144,7 +145,7 @@ describe("MMU load-time verifier: valid instrumented patterns", () => {
 			],
 			targetCode: [
 				// Valid v128.load (16 bytes -> addend = 15)
-				0x20, 0, 0xa7, 0x22, 3, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x22, 3, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x20, 3, 0x41, ...sleb(0xfff), 0x71, 0x22, 4, 0x41, 15, 0x6a, 0x41, 12, 0x76, 0x72,
 				0x04, 0x40, 0x05,
@@ -152,7 +153,7 @@ describe("MMU load-time verifier: valid instrumented patterns", () => {
 				0x0b,
 
 				// Valid atomic i32.atomic.rmw.add (pt_write, offset=0)
-				0x20, 0, 0xa7, 0x22, 3, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x22, 3, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET), 0x22, 1, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x05,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x20, 3, 0x41, ...sleb(0xfff), 0x71, 0xad, 0x84,
@@ -162,7 +163,7 @@ describe("MMU load-time verifier: valid instrumented patterns", () => {
 				// Valid page-chunked memory.fill with clamped chunk
 				0x42, ...sleb(4096), 0x20, 0, 0x42, ...sleb(0xfff), 0x83, 0x7d, 0x22, 5,
 				0x20, 6, 0x56, 0x04, 0x40, 0x20, 6, 0x21, 5, 0x0b,
-				0x20, 0, 0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET), 0x22, 1, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x20, 0, 0x41, 1, 0x10, 7, 0x21, 1, 0x0b,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x20, 0, 0xa7, 0x41, ...sleb(0xfff), 0x71, 0xad, 0x84,
@@ -225,7 +226,7 @@ describe("MMU load-time verifier: Attack Class 2 — forged addresses, wraparoun
 		assertRejected(buildMmuModule({
 			targetLocals: [[2, VAL_I32]], // 1: p, 2: va32
 			targetCode: [
-				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				// Only checks p == 0, omits (va >> 32)!
 				0x04, 0x40, 0x05,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x20, 2, 0x41, ...sleb(0xfff), 0x71, 0xad, 0x84,
@@ -239,7 +240,7 @@ describe("MMU load-time verifier: Attack Class 2 — forged addresses, wraparoun
 		assertRejected(buildMmuModule({
 			targetLocals: [[2, VAL_I32]],
 			targetCode: [
-				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x05,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x20, 2, 0x41, ...sleb(0xfff), 0x71, 0xad, 0x84,
@@ -254,7 +255,7 @@ describe("MMU load-time verifier: Attack Class 2 — forged addresses, wraparoun
 			targetLocals: [[1, VAL_I32]],
 			targetCode: [
 				...address,
-				0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x04, 0x40, 0x05,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, pageOff), 0x1a,
 				0x0b, 0x42, 0,
@@ -288,7 +289,7 @@ describe("MMU load-time verifier: Attack Class 2 — forged addresses, wraparoun
 			targetLocals: [[1, VAL_I32]],
 			targetCode: [
 				0x42, ...sleb(0x10_0000 + 4092),
-				0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x04, 0x40, 0x05,
 				// Bakes 4092 into PA AND ALSO passes 4092 in memarg.offset -> 8184 (next physical page!)
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x42, ...sleb(4092), 0x84,
@@ -304,7 +305,7 @@ describe("MMU load-time verifier: Attack Class 3 — write-to-RO / CoW bypass", 
 		assertRejected(buildMmuModule({
 			targetLocals: [[2, VAL_I32]],
 			targetCode: [
-				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74,
+				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 3, 0x74,
 				0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45, // pt_read!
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x05,
@@ -313,6 +314,13 @@ describe("MMU load-time verifier: Attack Class 3 — write-to-RO / CoW bypass", 
 				0x0b, 0x42, 0,
 			],
 		}), /write using read-only pt_read/);
+	});
+
+	it("rejects a translation by another entry than that of the address, or the empty one", () => {
+		assertRejected(buildMmuModule({
+			targetLocals: [[3, VAL_I32], [1, VAL_I64]],
+			targetCode: [...emitValidPbInit(0, 1, 2, 3, 4, true, 64, 8), 0x20, 4, 0x50, 0x04, 0x40, 0x05, 0x20, 4, 0x41, 1, 0x36, ...memarg(2, 0, 0), 0x0b, 0x42, 0],
+		}), /unverified memory 0/);
 	});
 
 	it("rejects writing through a read-only PB", () => {
@@ -331,7 +339,7 @@ describe("MMU load-time verifier: Attack Class 3 — write-to-RO / CoW bypass", 
 		assertRejected(buildMmuModule({
 			targetLocals: [[2, VAL_I32]],
 			targetCode: [
-				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74,
+				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 3, 0x74,
 				0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45, // pt_read!
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x05,
@@ -347,7 +355,7 @@ describe("MMU load-time verifier: Attack Class 3 — write-to-RO / CoW bypass", 
 			targetLocals: [[1, VAL_I32], [1, VAL_I64]], // 1:p, 2:chunk
 			targetCode: [
 				0x42, ...sleb(4096), 0x20, 0, 0x42, ...sleb(0xfff), 0x83, 0x7d, 0x21, 2,
-				0x20, 0, 0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x20, 0, 0x41, 0, 0x10, 7, 0x21, 1, 0x0b,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x20, 0, 0xa7, 0x41, ...sleb(0xfff), 0x71, 0xad, 0x84,
@@ -363,7 +371,7 @@ describe("MMU load-time verifier: Attack Class 4 — cross-page OOB & chunk-clam
 		assertRejected(buildMmuModule({
 			targetLocals: [[2, VAL_I32]],
 			targetCode: [
-				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x05,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x20, 2, 0x41, ...sleb(0xfff), 0x71, 0xad, 0x84,
@@ -377,7 +385,7 @@ describe("MMU load-time verifier: Attack Class 4 — cross-page OOB & chunk-clam
 		assertRejected(buildMmuModule({
 			targetLocals: [[3, VAL_I32]],
 			targetCode: [
-				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x20, 2, 0x41, ...sleb(0xfff), 0x71, 0x22, 3, 0x41, 3, 0x6a, 0x41, 12, 0x76, 0x72, // only 4 bytes!
 				0x04, 0x40, 0x05,
@@ -434,7 +442,7 @@ describe("MMU load-time verifier: Attack Class 4 — cross-page OOB & chunk-clam
 				0x42, ...sleb(4096), 0x20, 0, 0x42, ...sleb(0xfff), 0x83, 0x7d, 0x22, 2,
 				// if (len < chunk) { chunk = 0x10000000; } <-- hijack!
 				0x20, 3, 0x56, 0x04, 0x40, 0x42, ...sleb(0x1000_0000), 0x21, 2, 0x0b,
-				0x20, 0, 0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET), 0x22, 1, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x20, 0, 0x41, 1, 0x10, 7, 0x21, 1, 0x0b,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x20, 0, 0xa7, 0x41, ...sleb(0xfff), 0x71, 0xad, 0x84,
@@ -452,12 +460,12 @@ describe("MMU load-time verifier: Attack Class 4 — cross-page OOB & chunk-clam
 				// chunk = 4096 - (dst & 0xfff); tmp = 4096 - (src & 0xfff)
 				0x42, ...sleb(4096), 0x20, 0, 0x42, ...sleb(0xfff), 0x83, 0x7d, 0x21, 4,
 				// Translate dst -> pushes pa_dst onto stack!
-				0x20, 0, 0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET), 0x22, 3, 0x45,
+				0x20, 0, 0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET), 0x22, 3, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x20, 0, 0x41, 1, 0x10, 7, 0x21, 3, 0x0b,
 				0x20, 3, 0xad, 0x42, 12, 0x86, 0x20, 0, 0xa7, 0x41, ...sleb(0xfff), 0x71, 0xad, 0x84,
 				// Translate src (CAN FAULT, invalidating pa_dst!)
-				0x20, 1, 0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 3, 0x45,
+				0x20, 1, 0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 3, 0x45,
 				0x20, 1, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x04, 0x40, 0x20, 1, 0x41, 0, 0x10, 7, 0x21, 3, 0x0b,
 				0x20, 3, 0xad, 0x42, 12, 0x86, 0x20, 1, 0xa7, 0x41, ...sleb(0xfff), 0x71, 0xad, 0x84,
@@ -548,7 +556,7 @@ describe("MMU load-time verifier: Attack Class 5 — stale translations, epochs,
 			targetCode: [
 				0x42, ...sleb(0x10_0000), 0x21, 2,
 				0x03, 0x40, // loop
-				0x20, 2, 0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 2, 0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x04, 0x40, 0x05,
 				0x20, 1, 0xad, 0x42, 12, 0x86, 0x28, ...memarg(2, 0, 0), 0x1a,
 				0x0b,
@@ -710,20 +718,19 @@ describe("MMU load-time verifier: Attack Class 7 — unauthorized imports, PT/TL
 		}), /forbidden atomic on memory 1/);
 	});
 
-	it("rejects global.set on env.kw_uk_tls, memory.size and memory.grow", () => {
+	it("rejects global.set on env.kw_uk_tls, memory.grow, and memory.size but that of env.pt", () => {
 		assertRejected(buildMmuModule({
 			targetCode: [0x42, 0, 0x24, G_TLS, 0x42, 0],
 		}), /forbidden global\.set on env\.kw_uk_tls/);
 
-		assertRejected(buildMmuModule({
-			targetCode: [0x42, 1, 0x40, 0, 0x1a, 0x42, 0], // memory.grow 0
-		}), /forbidden memory\.grow/);
-
-		for (const memory of [0, 1]) {
+		for (const [memory, pages] of [[0, [0x42, 1]], [1, [0x41, 1]]] as const) {
 			assertRejected(buildMmuModule({
-				targetCode: [0x3f, memory, 0x1a, 0x42, 0], // memory.size
-			}), /forbidden memory\.size/);
+				targetCode: [...pages, 0x40, memory, 0x1a, 0x42, 0], // memory.grow
+			}), /forbidden memory\.grow/);
 		}
+		const memorySize = (memory: number) => buildMmuModule({ targetCode: [0x3f, memory, 0x1a, 0x42, 0] });
+		assertRejected(memorySize(0), /forbidden memory\.size/);
+		verifyMmuModule(memorySize(1));
 	});
 
 	it("rejects structural violations (extra memory, active data, start, exported memory/epoch, bad exports/version)", () => {
@@ -737,8 +744,9 @@ describe("MMU load-time verifier: Attack Class 7 — unauthorized imports, PT/TL
 		assertRejected(buildMmuModule({ exportEpoch: true }), /forbidden export of internal \$g_mmu_epoch/);
 		assertRejected(buildMmuModule({ omitInitDataExport: true }), /missing required export __rk_init_data/);
 		assertRejected(buildMmuModule({ badCloneSig: true }), /_rk_call_clone has invalid signature/);
-		assertRejected(buildMmuModule({ mmuVersion: 1 }), /unsupported MMU ABI version 1/);
-		assertRejected(buildMmuModule({ omitMmuSection: true }), /missing rekernel\.mmu v2/);
+		assertRejected(buildMmuModule({ mmuVersion: 2 }), /unsupported MMU ABI version 2/);
+		assertRejected(buildMmuModule({ ptMin: 2 }), /memory 1 must be env\.pt/);
+		assertRejected(buildMmuModule({ omitMmuSection: true }), /missing rekernel\.mmu v3/);
 		assertRejected(buildMmuModule({ omitDylink: true }), /missing dylink\.0/);
 		assertRejected(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00]), /invalid wasm magic/, false);
 	});
@@ -809,7 +817,7 @@ describe("MMU load-time verifier: Attack Class 8 — abstract-domain, stack-desy
 	});
 
 	it("rejects vaId aliasing across unrelated locals merged at if/else", () => {
-		const ptW = (loc: number) => [0x20, loc, 0xa7, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET)];
+		const ptW = (loc: number) => [0x20, loc, 0xa7, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, PT_WRITE_OFFSET)];
 		assertRejected(buildMmuModule({
 			targetLocals: [[2, VAL_I64]], // 1: X, 2: Y
 			targetCode: [
@@ -1027,7 +1035,7 @@ describe("MMU load-time verifier: Attack Class 9 — bytes that the engine reads
 			extraTypes: Array.from({ length: 64 - 9 + 1 }, () => ({ params: [], results: [VAL_I64] })),
 			targetLocals: [[3, VAL_I32]], // 1: p, 2: va32, 3: off
 			targetCode: [
-				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
+				0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45,
 				0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 				0x20, 2, 0x41, ...sleb(0xfff), 0x71, 0x22, 3, 0x41, 3, 0x6a, 0x41, 12, 0x76, 0x72,
 				0x04, VAL_I64, 0x42, 0, 0x05,
@@ -1134,8 +1142,57 @@ function promisingCall(f: unknown, params: number[]): (...args: unknown[]) => Pr
 	return WebAssembly.promising(exports.c as (...args: unknown[]) => number) as (...args: unknown[]) => Promise<number>;
 }
 
+describe("PageTable", () => {
+	const PART = 8192; // pages, for each 64 KiB of the table
+	/** What a program finds for a page: whence it reads it, and where it writes to it. */
+	const entry = (table: PageTable, page: number) => Array.from(new Uint32Array(table.memory.buffer, 8 * page, 2));
+
+	it("has the pages of the program, and grows with it", () => {
+		const table = new PageTable();
+		assert.equal(table.size, PART);
+		assert.equal(table.memory.buffer.byteLength, 65536);
+		table.map(7, 2, 300, true);
+		table.map(PART - 1, 3, 0xffff_fff0, false); // the end of it is not there yet
+		table.grow(PART);
+		assert.equal(table.size, PART);
+		table.grow(2 * PART + 1);
+		assert.equal(table.size, 3 * PART);
+		assert.deepEqual([6, 7, 8, 9].map((page) => entry(table, page)), [[0, 0], [300, 300], [301, 301], [0, 0]]);
+		assert.deepEqual([PART - 1, PART].map((page) => entry(table, page)), [[0xffff_fff0, 0], [0, 0]]);
+		table.map(3 * PART - 1, 1, 9, true);
+		assert.deepEqual(entry(table, 3 * PART - 1), [9, 9]);
+		table.grow(4 * 2 ** 30 / 4096);
+		assert.equal(table.memory.buffer.byteLength, 8 << 20);
+		assert.throws(() => table.grow(table.size + 1), RangeError);
+	});
+
+	it("has nothing for page 0, whose entry stands for all behind its end", () => {
+		const table = new PageTable();
+		table.map(0, 2, 300, true);
+		assert.deepEqual([0, 1].map((page) => entry(table, page)), [[0, 0], [301, 301]]);
+	});
+
+	it("loses pages, or only that the program can write to them", () => {
+		const table = new PageTable();
+		table.grow(3 * PART);
+		const pages = [1, PART - 1, PART, 2 * PART + 5, 3 * PART - 1];
+		const all = () => pages.map((page) => entry(table, page));
+		for (const page of pages) table.map(page, 1, 5, true);
+		table.clear(PART - 1, 2, true);
+		assert.deepEqual(all(), [[5, 5], [5, 0], [5, 0], [5, 5], [5, 5]]);
+		table.clear(0, Infinity, true);
+		assert.deepEqual(all(), pages.map(() => [5, 0]));
+		table.map(PART, 1, 6, true);
+		table.clear(PART, PART, false);
+		assert.deepEqual(all(), [[5, 0], [5, 0], [0, 0], [5, 0], [5, 0]]);
+		table.map(PART, 1, 6, true);
+		table.clear(0, Infinity, false);
+		assert.ok(new Uint8Array(table.memory.buffer).every((byte) => byte === 0));
+	});
+});
+
 describe("ProgramHost", () => {
-	const ENOEXEC = -8, EAGAIN = -11, EINVAL = -22, ENOSYS = -38;
+	const ENOEXEC = -8, EAGAIN = -11, ENOMEM = -12, EINVAL = -22, ENOSYS = -38;
 	const KEY = 1024n, INFO = 2048n, EXPORTS = 3072n, FILE = 4096n;
 	const global = () => new WebAssembly.Global({ value: "i64", mutable: true }, 0n);
 
@@ -1214,6 +1271,10 @@ describe("ProgramHost", () => {
 
 		const pt = host.call("wasm_mmu_create")();
 		assert.ok(pt > 0);
+		const grow = host.call("wasm_mmu_grow");
+		assert.ok(grow(pt, 0) < grow(pt, 20_000));
+		assert.equal(grow(pt, 2 ** 20 + 1), ENOMEM);
+		assert.equal(grow(pt + 1, 0), EINVAL);
 		assert.equal(await host.start(handle, pt + 1, EXPORTS), EINVAL, "without its page table");
 		assert.equal(await host.start(handle, pt, EXPORTS), 0, host.logs.join("\n"));
 		assert.ok(host.functions().every((f) => typeof f === "function"));
