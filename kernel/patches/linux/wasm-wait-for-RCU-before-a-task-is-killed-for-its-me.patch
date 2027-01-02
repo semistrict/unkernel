@@ -1,0 +1,55 @@
+Subject: [PATCH] wasm: wait for RCU before a task is killed for its memory
+
+Inodes and dentries are freed after a grace period, which takes a few ticks. In
+that time a program that goes through many files can have left more of them than
+a machine of 48 MiB has to spare: a second "git status" in a repository of
+42,000 files was killed, while 17 MiB waited to be freed and the swap was empty.
+
+Wait for that memory in an OOM notifier, and have the allocation tried again if
+it was worth it.
+---
+ arch/wasm/mm/init.c | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/arch/wasm/mm/init.c b/arch/wasm/mm/init.c
+--- a/arch/wasm/mm/init.c
++++ b/arch/wasm/mm/init.c
+@@ -6,6 +6,8 @@
+ #include <linux/memory_hotplug.h>
+ #include <linux/mm.h>
+ #include <linux/export.h>
++#include <linux/oom.h>
++#include <linux/rcupdate.h>
+ #include <asm/page.h>
+ #include <asm/pgalloc.h>
+ 
+@@ -60,3 +62,29 @@ static const pgprot_t protection_map[16] = {
+ 	[VM_SHARED | VM_EXEC | VM_WRITE | VM_READ]	= PAGE_SHARED_EXEC
+ };
+ DECLARE_VM_GET_PAGE_PROT
++
++/*
++ * Before a task is killed for its memory: what waits for a grace period of RCU
++ * is free already. That takes a few ticks, in which a program that goes through
++ * many files can leave it most of a small machine's memory, in inodes.
++ */
++static int kw_oom_wait_for_rcu(struct notifier_block *nb, unsigned long unused,
++			       void *freed)
++{
++	unsigned long before = global_zone_page_state(NR_FREE_PAGES), after;
++
++	rcu_barrier();
++	after = global_zone_page_state(NR_FREE_PAGES);
++	/* A few pages can be from anywhere, and would be again the next time. */
++	if (after > before + totalram_pages() / 128)
++		*(unsigned long *)freed += after - before;
++	return NOTIFY_OK;
++}
++
++static struct notifier_block kw_oom_nb = { .notifier_call = kw_oom_wait_for_rcu };
++
++static int __init kw_oom_init(void)
++{
++	return register_oom_notifier(&kw_oom_nb);
++}
++subsys_initcall(kw_oom_init);

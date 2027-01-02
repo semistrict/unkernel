@@ -135,3 +135,4 @@ kwtcp-the-CPU-of-a-server-that-is-one-thread-waits-.patch
 wasm-unikernel-verify-user-ownership-in-MAP_FIXED-and.patch
 wasm-yield-to-a-host-whose-clock-stands-still.patch
 wasm-unikernel-the-host-s-table-of-a-program-grows-wi.patch
+wasm-wait-for-RCU-before-a-task-is-killed-for-its-me.patch
