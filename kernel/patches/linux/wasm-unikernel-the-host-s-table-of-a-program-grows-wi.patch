@@ -1,0 +1,238 @@
+Subject: [PATCH] wasm/unikernel: the host's table of a program grows with it
+
+A program whose code looks its addresses up has a table in the host, with
+two entries of 4 bytes for each page: 8 MiB for 4 GiB of addresses. The
+program had its data at the bottom of them and its stack and mappings at
+the top, so the host needed all of it. Most of that is never touched, but
+some hosts count it all the same: in an isolate of a Cloudflare Worker,
+which has 128 MB for everything, ten processes that sleep were too many.
+
+Put the stack behind the heap, and mappings behind that, from the bottom
+up. The host's table begins with 64 KiB, for 32 MiB of addresses, which
+is enough for most programs, and grows with their mappings
+(wasm_mmu_grow()): arch_get_unmapped_area() sees all of them. For an
+address behind its end the program takes entry 0, or traps, which ends it
+with SIGSEGV as the fault did. So nothing may be mapped at address 0.
+
+brk() has room for 16 MiB. What malloc() needs beyond that it maps.
+
+Programs in windows of the host's addresses have them where they were.
+---
+ arch/wasm/include/asm/pgtable.h   |  1 +
+ arch/wasm/include/asm/processor.h |  1 +
+ arch/wasm/include/asm/unikernel.h |  2 +
+ arch/wasm/include/asm/wasm.h      |  6 +++
+ arch/wasm/kernel/uk_exec.c        | 63 ++++++++++++++++++++++++++++---
+ arch/wasm/kernel/uk_mmu.c         | 26 ++++++++++++-
+ 6 files changed, 92 insertions(+), 7 deletions(-)
+
+diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
+--- a/arch/wasm/include/asm/pgtable.h
++++ b/arch/wasm/include/asm/pgtable.h
+@@ -558,6 +558,7 @@ void uk_set_ptes_for_copy(struct vm_fault *vmf, struct vm_area_struct *vma, unsi
+ #define set_ptes_for_copy uk_set_ptes_for_copy
+ #define UK_MMU_SMALLEST_ORDER	2	/* of a large folio */
+ #define UK_MMU_LARGEST_FOLIO	SZ_2M	/* what a large page of the host is */
++#define HAVE_ARCH_UNMAPPED_AREA
+ #define HAVE_ARCH_UNMAPPED_AREA_TOPDOWN
+ #define arch_brk_align(mm, brk)	\
+ 	(uk_mm_in_window(mm) ? ALIGN(brk, UK_MMU_LARGEST_FOLIO) : PAGE_ALIGN(brk))
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+--- a/arch/wasm/include/asm/processor.h
++++ b/arch/wasm/include/asm/processor.h
+@@ -28,6 +28,7 @@
+ /* The addresses of a wasm64 program from a file (uk_mmu.c), where its linker put its data too. */
+ #define UK_MMU_TASK_SIZE	(_AC(1, UL) << 32)
+ #define UK_MMU_DATA_BASE	0x00100000UL
++/* Of one in a window. Others have as few addresses as they can (uk_lay_out()). */
+ #define UK_MMU_MMAP_BASE	0xD0000000UL
+ #define UK_MMU_STACK_TOP	0xF0000000UL
+ #define arch_get_mmap_end(addr, len, flags) \
+diff --git a/arch/wasm/include/asm/unikernel.h b/arch/wasm/include/asm/unikernel.h
+--- a/arch/wasm/include/asm/unikernel.h
++++ b/arch/wasm/include/asm/unikernel.h
+@@ -89,6 +89,7 @@ struct uk_program {
+ 	int cpu;			/* whose host thread has the two below, or UK_ANY_CPU */
+ 	int handle;			/* the host's, of the program's own instance */
+ 	int pt_handle;			/* the host's copy of the page tables (wasm_mmu_create()) */
++	unsigned long reach;		/* the end of the addresses that the copy is for */
+ 	unsigned long stack;		/* its first thread's, from the lowest address */
+ 	size_t stack_size;
+ 	size_t data_size;		/* .data and .bss */
+@@ -158,6 +159,7 @@ void uk_mmu_remap(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep);
+ void uk_mmu_flush_range(struct mm_struct *mm, unsigned long start,
+ 			unsigned long end);
+ void uk_mmu_wrprotect(struct mm_struct *mm);
++int uk_program_grow(struct mm_struct *mm, unsigned long end);
+ #ifdef CONFIG_SMP
+ bool kw_user_try_enter(void);
+ void kw_user_enter(void);
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+--- a/arch/wasm/include/asm/wasm.h
++++ b/arch/wasm/include/asm/wasm.h
+@@ -202,6 +202,12 @@ int wasm_mmu_create(void)
+ 	__unkernel_import(wasm_mmu_create);
+ void wasm_mmu_destroy(int pt_handle)
+ 	__unkernel_import(wasm_mmu_destroy);
++/*
++ * It is for the first @count pages at least from now on. Returns how many it is
++ * for. An access of the program behind them may be a trap, and no fault.
++ */
++int wasm_mmu_grow(int pt_handle, unsigned int count)
++	__unkernel_import(wasm_mmu_grow);
+ /*
+  * The @count pages from @vpn are those of the RAM from @pfn, to read or to
+  * write too. A page is 4 KiB here (WASM_MMU_SHIFT), whatever the kernel's are.
+diff --git a/arch/wasm/kernel/uk_exec.c b/arch/wasm/kernel/uk_exec.c
+--- a/arch/wasm/kernel/uk_exec.c
++++ b/arch/wasm/kernel/uk_exec.c
+@@ -38,6 +38,7 @@
+  */
+ #define UK_STACK_SIZE	SZ_1M
+ #define UK_STACK_MIN	SZ_512K
++#define UK_HEAP_ROOM	SZ_16M	/* of brk(), where addresses are few */
+ 
+ #define UK_LOAD_CHUNK	SZ_32K	/* found in fragmented memory too, unlike larger ones */
+ 
+@@ -134,6 +135,34 @@ static long uk_call_on(int cpu, long (*fn)(void *), void *arg)
+ 	return work_on_cpu(cpu, fn, arg);
+ }
+ 
++struct uk_growth {
++	struct uk_program *prog;
++	unsigned long end;
++};
++
++/* On prog->cpu: the host's copy of its page tables is for all addresses below @end. */
++static long uk_grow_here(void *arg)
++{
++	const struct uk_growth *g = arg;
++	int count;
++
++	if (g->end > UK_MMU_TASK_SIZE)
++		return -ENOMEM;
++	count = wasm_mmu_grow(g->prog->pt_handle, PAGE_ALIGN(g->end) >> WASM_MMU_SHIFT);
++	if (count < 0)
++		return count;
++	g->prog->reach = (unsigned long)count << WASM_MMU_SHIFT;
++	return 0;
++}
++
++/* The program of @mm may have something anywhere below @end. Nobody else changes its mappings. */
++int uk_program_grow(struct mm_struct *mm, unsigned long end)
++{
++	struct uk_growth g = { mm->context.program, end };
++
++	return end <= g.prog->reach ? 0 : uk_call_on(g.prog->cpu, uk_grow_here, &g);
++}
++
+ static long uk_close_image(void *arg)
+ {
+ 	struct uk_image *image = arg;
+@@ -169,6 +198,10 @@ static int uk_start_program(struct uk_program *prog, int handle)
+ 		goto err_handle;
+ 	prog->handle = handle;
+ 	prog->pt_handle = ret;
++	/* The child of a fork() has the parent's addresses. */
++	ret = uk_grow_here(&(struct uk_growth){ prog, prog->reach });
++	if (ret)
++		goto err_pt;
+ 	ret = wasm_program_start(handle, prog->pt_handle, &exports);
+ 	if (ret < 0)
+ 		goto err_pt;
+@@ -348,16 +381,32 @@ static int uk_map(unsigned long start, unsigned long end)
+ 	return IS_ERR_VALUE(addr) ? (int)addr : 0;
+ }
+ 
++/*
++ * Where @prog's mappings go, and its stack, the top of which this returns. The
++ * host keeps a table of all addresses up to the highest that is in use, unless
++ * it has windows: so the stack follows the heap there, and then comes what the
++ * program maps, from the bottom up. malloc() maps what the heap has no room for.
++ */
++static unsigned long uk_lay_out(struct mm_struct *mm, struct uk_program *prog)
++{
++	mm->task_size = UK_MMU_TASK_SIZE;
++	mm->mmap_legacy_base = SZ_1G;
++	if (uk_in_window(prog)) {
++		mm->mmap_base = UK_MMU_MMAP_BASE;
++		return UK_MMU_STACK_TOP;
++	}
++	mm_flags_clear(MMF_TOPDOWN, mm);
++	mm->mmap_base = UK_MMU_DATA_BASE + prog->data_size + UK_HEAP_ROOM + prog->stack_size;
++	return mm->mmap_base;
++}
++
+ /* The program's data and its stack, at whose top exec put the arguments. */
+ static int uk_map_program(struct linux_binprm *bprm, struct uk_program *prog)
+ {
+ 	struct mm_struct *mm = current->mm;
++	unsigned long stack_top = uk_lay_out(mm, prog);
+ 	int ret;
+ 
+-	mm->task_size = UK_MMU_TASK_SIZE;
+-	mm->mmap_base = UK_MMU_MMAP_BASE;
+-	mm->mmap_legacy_base = SZ_1G;
+-
+ 	mm->start_data = UK_MMU_DATA_BASE;
+ 	mm->end_data = UK_MMU_DATA_BASE + prog->data_size;
+ 	mm->start_brk = mm->brk = mm->end_data;
+@@ -366,11 +415,13 @@ static int uk_map_program(struct linux_binprm *bprm, struct uk_program *prog)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = setup_arg_pages(bprm, UK_MMU_STACK_TOP, EXSTACK_DEFAULT);
++	ret = uk_program_grow(mm, stack_top);
++	if (!ret)
++		ret = setup_arg_pages(bprm, stack_top, EXSTACK_DEFAULT);
+ 	if (ret)
+ 		return ret;
+ 	/* All of the stack from the start: fork() uses what is free of it. */
+-	prog->stack = UK_MMU_STACK_TOP - prog->stack_size;
++	prog->stack = stack_top - prog->stack_size;
+ 	return uk_map(prog->stack, bprm->vma->vm_start);
+ }
+ 
+diff --git a/arch/wasm/kernel/uk_mmu.c b/arch/wasm/kernel/uk_mmu.c
+--- a/arch/wasm/kernel/uk_mmu.c
++++ b/arch/wasm/kernel/uk_mmu.c
+@@ -9,7 +9,9 @@
+  * - A table that the program's code looks every address up in (a software MMU,
+  *   rekernel's wasm_mmu.zig). It and the program's instance belong to the
+  *   host thread of one CPU, prog->cpu: the program's tasks stay there, and the
+- *   other CPUs ask it for every change.
++ *   other CPUs ask it for every change. The table takes memory of the host for
++ *   all addresses up to prog->reach, so the program's are as low as they can be
++ *   (uk_lay_out()), and the table grows with its mappings.
+  * - A window (WASM_PROG_WINDOW): a range of the host's own addresses, whose
+  *   pages are pages of the RAM, so that the host's MMU does the work. The
+  *   host's CPUs are threads that share the windows. The tasks run on all of
+@@ -330,6 +332,28 @@ unsigned long arch_get_unmapped_area_topdown(struct file *file, unsigned long ad
+ 						 legacy_to_vma_flags(vm_flags));
+ }
+ 
++/*
++ * From the bottom up, as programs that are not in windows have their mappings.
++ * The host's copy is for what they get. Nothing is at address 0: that entry of
++ * the copy stands for what is behind its end.
++ */
++unsigned long arch_get_unmapped_area(struct file *file, unsigned long addr, unsigned long len,
++				     unsigned long pgoff, unsigned long flags,
++				     vm_flags_t vm_flags)
++{
++	struct mm_struct *mm = current->mm;
++	int ret;
++
++	addr = generic_get_unmapped_area(file, addr, len, pgoff, flags,
++					 legacy_to_vma_flags(vm_flags));
++	if (!mm->context.program || offset_in_page(addr))
++		return addr;
++	if (!addr)
++		return -EPERM;
++	ret = uk_program_grow(mm, addr + len);
++	return ret ? ret : addr;
++}
++
+ /*
+  * Linux allows the running program an access, and so does the host's copy
+  * then. On its own CPU, which has @prog's table: @pfn is what that says now.

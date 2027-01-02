@@ -8,7 +8,7 @@ export const VAL_F32 = 0x7d;
 export const VAL_F64 = 0x7c;
 export const VAL_V128 = 0x7b;
 export const VAL_FUNCREF = 0x70;
-export const PT_WRITE_OFFSET = 4 * 1024 * 1024;
+export const PT_WRITE_OFFSET = 4;
 
 export function uleb(v: number | bigint): number[] {
 	let x = typeof v === "bigint" ? v : BigInt(v >>> 0);
@@ -53,7 +53,7 @@ export function dylinkSection(memSize: number): number[] {
 	return customSection("dylink.0", [1, ...uleb(memInfo.length), ...memInfo]);
 }
 
-export function mmuSection(version = 2): number[] {
+export function mmuSection(version = 3): number[] {
 	return customSection("rekernel.mmu", [version]);
 }
 
@@ -91,7 +91,7 @@ export const G_EPOCH = 2;
  *   func 0: env.kw_uk_mmu_fault : type 0
  *   func 1: env.kw_uk_preempt   : type 1
  *   mem  0: env.memory (shared mem64 min=16 max=65536)
- *   mem  1: env.pt     (shared mem32 min=128 max=128)
+ *   mem  1: env.pt     (shared mem32 min=1 max=128)
  *   glob 0: env.__stack_pointer (i64 mut)
  *   glob 1: env.kw_uk_tls       (i64 mut)
  *   glob 2 (defined): $g_mmu_epoch (i64 mut = 0)
@@ -118,6 +118,7 @@ export interface MmuModuleOpts {
 	omitFaultImport?: boolean;
 	tableLimits?: { min: number; max?: number; exportTable?: boolean };
 	defineExtraMemory?: boolean;
+	ptMin?: number;
 	tags?: number[]; // type indices
 	extraDefinedGlobals?: number[][];
 	omitEpochGlobal?: boolean;
@@ -160,9 +161,9 @@ export function buildMmuModule(opts: MmuModuleOpts = {}): Uint8Array<ArrayBuffer
 	}
 	imports.push([...str("env"), ...str("kw_uk_preempt"), 0x00, 1]);
 	if (opts.extraImports) imports.push(...opts.extraImports);
-	// Memories: env.memory (shared mem64: flags=0x07), env.pt (shared mem32: flags=0x03 min=128 max=128)
+	// Memories: env.memory (shared mem64: flags=0x07), env.pt (shared mem32: flags=0x03 min=1 max=128)
 	imports.push([...str("env"), ...str("memory"), 0x02, 0x07, ...uleb(16), ...uleb(65536)]);
-	imports.push([...str("env"), ...str("pt"), 0x02, 0x03, ...uleb(128), ...uleb(128)]);
+	imports.push([...str("env"), ...str("pt"), 0x02, 0x03, ...uleb(opts.ptMin ?? 1), ...uleb(128)]);
 	// Globals: __stack_pointer (0), kw_uk_tls (1)
 	imports.push([...str("env"), ...str("__stack_pointer"), 0x03, VAL_I64, 1]);
 	imports.push([...str("env"), ...str("kw_uk_tls"), 0x03, VAL_I64, 1]);
@@ -280,7 +281,7 @@ export function buildMmuModule(opts: MmuModuleOpts = {}): Uint8Array<ArrayBuffer
 
 	const out: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 	if (!opts.omitDylink) out.push(...dylinkSection(opts.memSize ?? 0));
-	if (!opts.omitMmuSection) out.push(...mmuSection(opts.mmuVersion ?? 2));
+	if (!opts.omitMmuSection) out.push(...mmuSection(opts.mmuVersion));
 	out.push(...section(1, typeSecBody));
 	out.push(...section(2, impSecBody));
 	out.push(...section(3, funcSecBody));
@@ -314,9 +315,9 @@ export function buildMmuModule(opts: MmuModuleOpts = {}): Uint8Array<ArrayBuffer
 /** Helper to emit a valid single-page 32-bit load on `locVa` (using `locP` i32, `locVa32` i32, `locOff` i32). */
 export function emitValidLoad32(locVa: number, locP: number, locVa32: number, locOff: number, fFaultWrap = 7): number[] {
 	return [
-		// va32 = i32.wrap_i64(va); p = pt_read[(va32 >> 12) << 2]
+		// va32 = i32.wrap_i64(va); p = pt_read[va32 >> 12]
 		0x20, ...uleb(locVa), 0xa7, 0x22, ...uleb(locVa32),
-		0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, ...uleb(locP), 0x45,
+		0x41, 12, 0x76, 0x41, 3, 0x74, 0x28, ...memarg(2, 1, 0), 0x22, ...uleb(locP), 0x45,
 		// | i32.wrap_i64(va >> 32)
 		0x20, ...uleb(locVa), 0x42, 32, 0x88, 0xa7, 0x72,
 		// | (((va32 & 0xfff) + 3) >> 12)
@@ -332,7 +333,10 @@ export function emitValidLoad32(locVa: number, locP: number, locVa32: number, lo
 	];
 }
 
-/** Helper to emit a valid grouped PB init into `locPb` from `locVa` (span = `span`, write = `isWrite`). */
+/**
+ * Helper to emit a valid grouped PB init into `locPb` from `locVa` (span = `span`, write = `isWrite`). `pt` may end
+ * before the entry of `locVa`, and then it takes that at `behind`.
+ */
 export function emitValidPbInit(
 	locVa: number,
 	locP: number,
@@ -341,11 +345,14 @@ export function emitValidPbInit(
 	locPb: number,
 	isWrite: boolean,
 	span: number,
+	behind = 0,
 ): number[] {
 	return [
-		// va32 = i32.wrap_i64(va); p = pt[(va32 >> 12) << 2]
+		// va32 = i32.wrap_i64(va); p = pt[select((va32 >> 12) << 3, behind, (va32 >> 25) < memory.size)]
 		0x20, ...uleb(locVa), 0xa7, 0x22, ...uleb(locVa32),
-		0x41, 12, 0x76, 0x41, 2, 0x74, 0x28, ...memarg(2, 1, isWrite ? PT_WRITE_OFFSET : 0), 0x21, ...uleb(locP),
+		0x41, 12, 0x76, 0x41, 3, 0x74,
+		0x41, ...sleb(behind), 0x20, ...uleb(locVa32), 0x41, 25, 0x76, 0x3f, 1, 0x49, 0x1b,
+		0x28, ...memarg(2, 1, isWrite ? PT_WRITE_OFFSET : 0), 0x21, ...uleb(locP),
 		// select(0i64, (p << 12) | off, (p == 0) | (va >> 32) | ((off + (span - 1)) >> 12))
 		0x42, 0,
 		0x20, ...uleb(locP), 0xad, 0x42, 12, 0x86,
@@ -372,7 +379,7 @@ export function buildExecveAdversarialBinaries(): Array<{ name: string; bytes: U
 			bytes: buildMmuModule({
 				targetLocals: [[3, VAL_I32]], // 1: p, 2: va32, 3: off
 				targetCode: [
-					0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 2, 0x74,
+					0x20, 0, 0xa7, 0x22, 2, 0x41, 12, 0x76, 0x41, 3, 0x74,
 					0x28, ...memarg(2, 1, 0), 0x22, 1, 0x45, // pt_read!
 					0x20, 0, 0x42, 32, 0x88, 0xa7, 0x72,
 					0x20, 2, 0x41, ...sleb(0xfff), 0x71, 0x22, 3, 0x41, 3, 0x6a, 0x41, 12, 0x76, 0x72,

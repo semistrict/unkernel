@@ -21,7 +21,8 @@
 // Universal: no node: imports, no DOM.
 
 import { STACK_DROPPED } from "./wasi.ts";
-import { PROGRAM_EXPORTS, PT_PAGES, isAllowedMmuEnvFunc, verifyMmuModule } from "./mmu-verify.ts";
+import { PROGRAM_EXPORTS, isAllowedMmuEnvFunc, verifyMmuModule } from "./mmu-verify.ts";
+import { PageTable } from "./page-table.ts";
 
 // The kernel's, not WASI's.
 const ENOENT = -2;
@@ -44,9 +45,6 @@ const CACHE_BYTES = 256 << 20;
 /** Instances that the function table gets room for at once: growing copies the engine's table. */
 const INSTANCES_ADDED = 800;
 
-const PT_VPN_COUNT = 0x100000; // 4 GiB / 4 KiB
-const PT_CHUNK_SHIFT = 14; // 16384 entries = 64 KiB per chunk (64 chunks)
-
 /** A compiled program, or one being read or compiled. */
 interface Program {
 	readonly key: string;
@@ -67,18 +65,6 @@ interface Running {
 	program: Program;
 	/** Where the function table has its PROGRAM_EXPORTS, once it has an instance. */
 	slots?: number;
-}
-
-/** Per-mm 8 MiB flat 4 KiB page table (memory 1: pt_read + pt_write). */
-interface PtTable {
-	memory: WebAssembly.Memory;
-	i32: Int32Array;
-	u32: Uint32Array;
-	/** 64-bit bitmasks of touched 64 KiB chunks so full flushes stay lazy. */
-	rMaskLo: number;
-	rMaskHi: number;
-	wMaskLo: number;
-	wMaskHi: number;
 }
 
 /** The signal for what ended a Wasm stack, as Linux has it for the same fault; undefined if it was no trap. */
@@ -308,7 +294,7 @@ export class ProgramHost {
 	#cache = new Map<string, Program>();
 	#running = new Map<number, Running>();
 	#nextHandle = 1;
-	#pts = new Map<number, PtTable>();
+	#pts = new Map<number, PageTable>();
 	#nextPt = 1;
 	/** Connected CPU worker peers for zero-copy WebAssembly.Module sharing on SMP fork(). */
 	#peers = new Set<ProgPeer>();
@@ -586,18 +572,8 @@ export class ProgramHost {
 			},
 			wasm_mmu_create: (): number => {
 				try {
-					const memory = new WebAssembly.Memory({ initial: PT_PAGES, maximum: PT_PAGES, shared: true });
-					const id = this.#nextPt++;
-					this.#pts.set(id, {
-						memory,
-						i32: new Int32Array(memory.buffer),
-						u32: new Uint32Array(memory.buffer),
-						rMaskLo: 0,
-						rMaskHi: 0,
-						wMaskLo: 0,
-						wMaskHi: 0,
-					});
-					return id;
+					this.#pts.set(this.#nextPt, new PageTable());
+					return this.#nextPt++;
 				} catch {
 					return ENOMEM;
 				}
@@ -605,59 +581,22 @@ export class ProgramHost {
 			wasm_mmu_destroy: (ptHandle: number): void => {
 				this.#pts.delete(ptHandle);
 			},
-			wasm_mmu_map_range: (ptHandle: number, vpn: number, count: number, pfn: number, write: number): void => {
+			wasm_mmu_grow: (ptHandle: number, size: number): number => {
 				const pt = this.#pts.get(ptHandle);
-				const start = vpn >>> 0;
-				const end = Math.min(start + (count >>> 0), PT_VPN_COUNT);
-				if (!pt || start >= end) return;
-				for (let i = start; i < end; i++) {
-					const entry = ((pfn >>> 0) + i - start) | 0;
-					Atomics.store(pt.i32, i, entry);
-					Atomics.store(pt.i32, PT_VPN_COUNT + i, write ? entry : 0);
+				if (!pt) return EINVAL;
+				try {
+					pt.grow(size >>> 0);
+				} catch {
+					return ENOMEM;
 				}
-				for (let c = start >>> PT_CHUNK_SHIFT; c <= (end - 1) >>> PT_CHUNK_SHIFT; c++) {
-					const bit = 1 << (c & 31);
-					if (c < 32) pt.rMaskLo |= bit;
-					else pt.rMaskHi |= bit;
-					if (!write) continue;
-					if (c < 32) pt.wMaskLo |= bit;
-					else pt.wMaskHi |= bit;
-				}
+				return pt.size;
+			},
+			wasm_mmu_map_range: (ptHandle: number, vpn: number, count: number, pfn: number, write: number): void => {
+				this.#pts.get(ptHandle)?.map(vpn >>> 0, count >>> 0, pfn >>> 0, !!write);
 			},
 			wasm_mmu_clear_range: (ptHandle: number, vpn: number, count: number, writeOnly: number): void => {
-				const pt = this.#pts.get(ptHandle);
-				if (!pt) return;
-				const start = Math.min(vpn >>> 0, PT_VPN_COUNT);
-				const end = count === 0 ? PT_VPN_COUNT : Math.min(start + (count >>> 0), PT_VPN_COUNT);
-				if (start >= end) return;
-				const c0 = start >>> PT_CHUNK_SHIFT;
-				const c1 = (end - 1) >>> PT_CHUNK_SHIFT;
-				for (let c = c0; c <= c1; c++) {
-					const bit = 1 << (c & 31);
-					const cStart = c << PT_CHUNK_SHIFT;
-					const cEnd = cStart + (1 << PT_CHUNK_SHIFT);
-					const lo = Math.max(start, cStart);
-					const hi = Math.min(end, cEnd);
-					const full = lo === cStart && hi === cEnd;
-					if (!writeOnly) {
-						const hasR = c < 32 ? (pt.rMaskLo & bit) !== 0 : (pt.rMaskHi & bit) !== 0;
-						if (hasR) {
-							pt.u32.fill(0, lo, hi);
-							if (full) {
-								if (c < 32) pt.rMaskLo &= ~bit;
-								else pt.rMaskHi &= ~bit;
-							}
-						}
-					}
-					const hasW = c < 32 ? (pt.wMaskLo & bit) !== 0 : (pt.wMaskHi & bit) !== 0;
-					if (hasW) {
-						pt.u32.fill(0, PT_VPN_COUNT + lo, PT_VPN_COUNT + hi);
-						if (full) {
-							if (c < 32) pt.wMaskLo &= ~bit;
-							else pt.wMaskHi &= ~bit;
-						}
-					}
-				}
+				// None: all pages.
+				this.#pts.get(ptHandle)?.clear(vpn >>> 0, count >>> 0 || Infinity, !!writeOnly);
 			},
 		};
 	}
